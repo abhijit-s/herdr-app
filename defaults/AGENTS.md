@@ -435,6 +435,10 @@ layout's look and a block can differ:
   like Ghostty's `adjust-cell-width` as a percentage (`-5%` is 0.95; the
   same cells with `cell_rounding` `"nearest"`). Glyphs are placed in their
   cells as Ghostty places them.
+- `terminal_padding`: space around the terminal grid, in pixels at zoom 1.
+  In tab panes with a square frame, full-screen programs on the alternate
+  screen extend each edge cell's background through the adjoining padding.
+  A terminal also displayed in an agent block keeps its existing padding colors.
 - `terminal_scroll_speed`: wheel and trackpad multiplier (default 1, clamped
   to 0.1..5), including mouse reports to programs. Small moves accumulate.
 - `font` / `font_size`: the terminals', the Files preview's and the Changes
@@ -506,6 +510,10 @@ The tab block says how each pane of the shown tab is wrapped:
   mod keeps its divider on the terminal-facing edge and reads the frame
   position from `layout()`.
 - `lone: true` frames a tab's only pane too (default: only when split).
+  Set `"focus_lone": false` in the pane frame to keep the regular border
+  when the tab has one pane or a pane is zoomed. The header and the rest
+  of the frame still show. By default the focus line shows whenever a
+  framed pane has the keyboard.
 - Each layout has its own, so one can stay bare while another makes
   every pane a card.
 

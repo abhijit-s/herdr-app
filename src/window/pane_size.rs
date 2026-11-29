@@ -29,6 +29,37 @@ pub(super) fn frame_inset(frame: &PaneFrame) -> f32 {
     width(false).max(width(true))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TabFrame<'a> {
+    pub(super) style: &'a PaneFrame,
+    show_focus: bool,
+}
+
+impl<'a> TabFrame<'a> {
+    pub(super) fn new(style: &'a PaneFrame, panes: usize, shown: &Node) -> Option<Self> {
+        let split = panes > 1;
+        (style.lone || split).then_some(Self {
+            style,
+            show_focus: style.focus_lone.unwrap_or(true) || (split && !shown.is_pane()),
+        })
+    }
+
+    /// A floating pane's frame: always framed, its focus line always shown.
+    pub(super) fn float(style: &'a PaneFrame) -> Self {
+        Self { style, show_focus: true }
+    }
+
+    pub(super) fn border(self, focused: bool) -> Option<(f32, &'a str)> {
+        frame_border(self.style, focused && self.show_focus)
+    }
+
+    /// `frame_inset` for this tab: the focus line counts only where it shows.
+    pub(super) fn inset(self) -> f32 {
+        let width = |focused| self.border(focused).map_or(0.0, |(width, _)| width);
+        width(false).max(width(true))
+    }
+}
+
 pub(super) fn header_height(header: &Header) -> f32 {
     header.height.unwrap_or(HEADER_HEIGHT)
 }
@@ -149,14 +180,14 @@ fn block_bounds(n: &Node, bounds: Bounds<Pixels>, target: &str, frame: Option<&P
     found
 }
 
-fn pane_size(n: &Node, size: Size<Pixels>, target: &str, frame: Option<&PaneFrame>, focused: &HashSet<String>, zoom: f32) -> Option<Size<Pixels>> {
-    let bounds = block_bounds(n, Bounds::new(Point::default(), size), target, frame, focused, zoom)?;
+fn pane_size(n: &Node, size: Size<Pixels>, target: &str, frame: Option<TabFrame<'_>>, focused: &HashSet<String>, zoom: f32) -> Option<Size<Pixels>> {
+    let bounds = block_bounds(n, Bounds::new(Point::default(), size), target, frame.map(|f| f.style), focused, zoom)?;
     let n = n.find(target)?;
     let (y, x) = padding(n);
     let mut size = inset(bounds.size, 2.0 * x * zoom, 2.0 * y * zoom);
     if let Some(frame) = frame.filter(|_| n.is_pane()) {
-        let border = frame_inset(frame) * zoom;
-        let header = frame.header.as_ref().filter(|h| !h.hover()).map_or(0.0, header_height) * zoom;
+        let border = frame.inset() * zoom;
+        let header = frame.style.header.as_ref().filter(|h| !h.hover()).map_or(0.0, header_height) * zoom;
         size = inset(size, 2.0 * border, 2.0 * border + header);
     }
     Some(size)
@@ -195,7 +226,7 @@ impl AppWindow {
     fn displayed_area(&self, shown: &Node, panes: usize, pane: &str, focused: &HashSet<String>) -> Option<Size<Pixels>> {
         let (context, area) = self.context_area()?;
         let frame = match context.content() {
-            Some(Content::Context { pane: Some(frame), .. }) if frame.lone || panes > 1 => Some(frame),
+            Some(Content::Context { pane: Some(frame), .. }) => TabFrame::new(frame, panes, shown),
             _ => None,
         };
         let zoom = settings::ui_scale();
@@ -279,10 +310,13 @@ impl AppWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_border, pane_size};
-    use crate::layout::{Line, Node, PaneFrame};
+    use super::{TabFrame, frame_border, pane_size};
+    use crate::layout::{Axis, Content, Line, Node, PaneFrame};
+    use crate::model::Tab;
     use crate::settings;
     use gpui::px;
+    use serde_json::json;
+    use std::collections::HashSet;
 
     fn frame(border: f32, focus: f32) -> PaneFrame {
         let line = |width: f32, color: &str| Some(Line { width, color: color.into() });
@@ -314,7 +348,7 @@ mod tests {
     fn moving_the_focus_never_resizes_a_framed_pane() {
         let root: Node = serde_json::from_str(r#"{"id":"r","type":"row","children":[{"id":"a","type":"block","content":{"terminal":"a"}},{"id":"b","type":"block","content":{"terminal":"b"}}]}"#).unwrap();
         let area = gpui::size(px(800.0), px(600.0));
-        let size = |f: &PaneFrame, focused: &str| pane_size(&root, area, "a", Some(f), &[focused.to_owned()].into(), 1.0).unwrap();
+        let size = |f: &PaneFrame, focused: &str| pane_size(&root, area, "a", TabFrame::new(f, 2, &root), &[focused.to_owned()].into(), 1.0).unwrap();
         for (f, width, inset) in [(frame(1.0, 1.0), None, 1.0), (frame(1.0, 1.0), Some(3.0), 3.0), (frame(1.0, 2.0), None, 2.0), (frame(2.0, 1.0), None, 2.0)] {
             with_focus_width(width, || {
                 let (on, off) = (size(&f, "a"), size(&f, "b"));
@@ -322,5 +356,62 @@ mod tests {
                 assert_eq!(on.height, px(600.0 - 2.0 * inset), "{width:?}: inset by the wider border");
             });
         }
+    }
+
+    #[test]
+    fn a_single_pane_uses_the_resting_border_and_keeps_its_header() {
+        let mut style: PaneFrame = serde_json::from_value(json!({
+            "lone": true,
+            "focus_lone": false,
+            "focus": { "width": 3, "color": "accent" },
+            "header": { "height": 10, "content": { "mod": "pane" } }
+        })).unwrap();
+        let tab = Tab::new("tab", "", "a", "t1");
+        let size = gpui::size(px(100.), px(80.));
+        let focused = HashSet::from(["a".into()]);
+        let inner = |frame: TabFrame<'_>| pane_size(&tab.root, size, "a", Some(frame), &focused, 1.).unwrap();
+
+        let frame = TabFrame::new(&style, 1, tab.shown()).unwrap();
+        assert!(frame.border(true).is_none());
+        assert_eq!(inner(frame), gpui::size(px(100.), px(70.)));
+
+        style.border = Some(Line { width: 3., color: "border".into() });
+        let frame = TabFrame::new(&style, 1, tab.shown()).unwrap();
+        assert_eq!(frame.border(true).unwrap().1, "border");
+        assert_eq!(inner(frame), gpui::size(px(94.), px(64.)));
+
+        style.focus_lone = None;
+        let frame = TabFrame::new(&style, 1, tab.shown()).unwrap();
+        assert_eq!(frame.border(true).unwrap().1, "accent");
+        assert_eq!(inner(frame), gpui::size(px(94.), px(64.)));
+    }
+
+    #[test]
+    fn the_focus_line_can_show_only_in_an_unzoomed_split() {
+        let mut style: PaneFrame = serde_json::from_value(json!({
+            "focus_lone": false,
+            "focus": { "width": 3, "color": "accent" }
+        })).unwrap();
+        let mut tab = Tab::new("tab", "", "a", "t1");
+        let other = Node::block("b", Content::Terminal { terminal: "t2".into() });
+        assert!(tab.root.split("a", Axis::Row, other, "row".into()));
+        let size = gpui::size(px(100.), px(80.));
+        let focused = HashSet::from(["a".into()]);
+        let inner = |shown: &Node, frame: TabFrame<'_>| pane_size(shown, size, "a", Some(frame), &focused, 1.).unwrap();
+
+        let frame = TabFrame::new(&style, 2, tab.shown()).unwrap();
+        assert_eq!(frame.border(true).unwrap().1, "accent");
+        assert!(frame.border(false).is_none());
+        assert_eq!(inner(tab.shown(), frame), gpui::size(px(44.), px(74.)));
+
+        tab.zoomed = Some("a".into());
+        let frame = TabFrame::new(&style, 2, tab.shown()).unwrap();
+        assert!(frame.border(true).is_none());
+        assert_eq!(inner(tab.shown(), frame), size);
+
+        style.focus_lone = None;
+        let frame = TabFrame::new(&style, 2, tab.shown()).unwrap();
+        assert_eq!(frame.border(true).unwrap().1, "accent");
+        assert_eq!(inner(tab.shown(), frame), gpui::size(px(94.), px(74.)));
     }
 }

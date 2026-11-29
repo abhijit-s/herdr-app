@@ -165,6 +165,7 @@ fn scroll_state_changed(previous: Option<u64>, current: Option<u64>) -> bool {
 
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
+    extend_padding: bool,
     vt: Vt,
     core: Arc<Core>,
     channel: Option<u32>,
@@ -451,6 +452,7 @@ impl TerminalView {
             text_zoom: None,
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
+                extend_padding: false,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
                 core: core.clone(),
                 channel: None,
@@ -849,6 +851,17 @@ impl TerminalView {
                 cx.update(flush_output_clock);
             })
             .detach();
+        }
+    }
+
+    pub(crate) fn set_padding_extension(view: &Entity<Self>, extend: bool, cx: &mut App) {
+        let redraw = {
+            let mut grid = view.read(cx).grid.borrow_mut();
+            std::mem::replace(&mut grid.extend_padding, extend) != extend && grid.vt.rendered_alt_screen()
+        };
+        if redraw {
+            let id = view.entity_id();
+            cx.defer(move |cx| cx.notify(id));
         }
     }
 
@@ -2651,13 +2664,13 @@ fn row_ops(row: &[vt::Cell], metrics: &CellMetrics, text_size: f32, cursor: Opti
     let mut ops = Vec::new();
     let mut x = 0;
     while x < row.len() {
-        let Some(bg) = row[x].bg else {
+        let Some(bg) = row[x].painted_bg() else {
             x += 1;
             continue;
         };
         let start = x;
-        let selected = row[x].selected;
-        while x < row.len() && row[x].bg == Some(bg) && row[x].selected == selected {
+        let selected = row[x].selection_bg.is_some();
+        while x < row.len() && row[x].painted_bg() == Some(bg) && row[x].selection_bg.is_some() == selected {
             x += 1;
         }
         ops.push(RowOp::Bg { from: start, to: x, color: hsla(bg), selected });
@@ -2706,7 +2719,7 @@ fn row_ops(row: &[vt::Cell], metrics: &CellMetrics, text_size: f32, cursor: Opti
             while x < row.len() {
                 let d = &row[x];
                 let same = !d.wide
-                    && (!ligatures || d.bg == c.bg)
+                    && (!ligatures || d.painted_bg() == c.painted_bg())
                     && d.fg == c.fg
                     && d.bold == c.bold
                     && d.italic == c.italic
@@ -2879,6 +2892,41 @@ fn settle_jumps(grid: Rc<RefCell<Grid>>, view: WeakEntity<TerminalView>, settle:
         .detach();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+fn padding_runs(frame: &vt::Frame, mut paint: impl FnMut(GridEdge, std::ops::Range<usize>, Hsla)) {
+    use GridEdge::*;
+    let Some(first) = frame.rows.first().filter(|row| frame.alt_screen && !row.is_empty()) else { return };
+    let rows = frame.rows.len();
+    let cols = first.len();
+    for (edge, len) in [(Top, cols), (Bottom, cols), (Left, rows), (Right, rows)] {
+        let background = |i: usize| match edge {
+            Top => first.get(i),
+            Bottom => frame.rows[rows - 1].get(i),
+            Left => frame.rows.get(i).and_then(|row| row.first()),
+            Right => frame.rows.get(i).and_then(|row| row.last()),
+        }.and_then(|cell| cell.bg);
+        let mut from = 0;
+        while from < len {
+            let color = background(from);
+            let mut end = from + 1;
+            while end < len && background(end) == color {
+                end += 1;
+            }
+            if let Some(color) = color {
+                paint(edge, from..end, hsla(color));
+            }
+            from = end;
+        }
+    }
+}
+
 fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, view: &WeakEntity<TerminalView>, focused: bool, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
@@ -2896,6 +2944,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, view: &WeakEntit
     let (cell, text_size) = (g.cell, g.font);
     let (pad_x, pad_y) = pad();
     let scale = window.scale_factor();
+    let frame = g.vt.frame();
+    let extend_padding = g.extend_padding && frame.alt_screen;
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let origin_in = |bounds: Bounds<Pixels>, rows: u16| {
         // Rows rarely fill the height exactly: split what's left above and below.
@@ -2912,7 +2962,6 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, view: &WeakEntit
         let landing = Bounds::from_corners(bounds.origin + (to.origin - at.origin), bounds.bottom_right() + (to.bottom_right() - at.bottom_right()));
         origin - origin_in(landing, grid_size(landing.size, cell).1)
     });
-    let frame = g.vt.frame();
     let placements = g.vt.placements();
     let mut images = Vec::new();
     let mut keep = std::collections::HashSet::new();
@@ -2960,6 +3009,37 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, view: &WeakEntit
         }
     };
     paint_images(ImageLayer::BelowBackground, window);
+    if extend_padding {
+        // Match the base quad at the pane edges and the cell quads at the grid edges.
+        let snap_outer = |v: Pixels| {
+            let device = f32::from(v) * scale;
+            px((device.abs() - 0.5).ceil().copysign(device) / scale)
+        };
+        let pane = Bounds::from_corners(
+            point(snap_outer(bounds.left()), snap_outer(bounds.top())),
+            point(snap_outer(bounds.right()), snap_outer(bounds.bottom())),
+        );
+        let cols = frame.rows.first().map_or(0, |row| row.len());
+        let grid_end = at(cols, frame.rows.len());
+        let (left, right, top, bottom) = (pane.left(), pane.right(), pane.top(), pane.bottom());
+        padding_runs(&frame, |edge, run, color| {
+            let (start, end) = (run.start, run.end);
+            let (a, b) = match edge {
+                GridEdge::Top | GridEdge::Bottom => {
+                    let x0 = if start == 0 { left } else { at(start, 0).x };
+                    let x1 = if end == cols { right } else { at(end, 0).x };
+                    let (y0, y1) = if edge == GridEdge::Top { (top, origin.y) } else { (grid_end.y, bottom) };
+                    (point(x0, y0), point(x1, y1))
+                }
+                GridEdge::Left => (point(left, at(0, start).y), point(origin.x, at(0, end).y)),
+                GridEdge::Right => (point(grid_end.x, at(0, start).y), point(right, at(0, end).y)),
+            };
+            if a.x < b.x && a.y < b.y {
+                let b = snap_box(Bounds::from_corners(a, b)).intersect(&pane);
+                window.paint_quad(fill(b, color));
+            }
+        });
+    }
 
     // Each row's drawing is built once and painted again while the row is the
     // same: an agent's spinner line, or a line of output scrolling the screen,
@@ -6685,6 +6765,41 @@ mod tests {
         assert_eq!(steps(-0.1), -3);
         assert_eq!(steps(1.5), 4, "a fast spin's tick, its half line dropped");
         assert_eq!(steps(0.0), 0);
+    }
+
+    #[test]
+    fn alternate_screen_padding_takes_each_edge_cells_background() {
+        use super::*;
+        use GridEdge::*;
+        let mut vt = Vt::new(3, 3);
+        let runs = |vt: &mut Vt| {
+            let mut runs = Vec::new();
+            padding_runs(&vt.frame(), |edge, cells, color| runs.push((edge, cells, color)));
+            runs
+        };
+        let paint = b"\x1b[1;1H\x1b[48;2;12;34;56m  \x1b[0m\x1b[2;1H\x1b[42m \x1b[0m\x1b[3;3H\x1b[38;2;65;43;21;7m \x1b[0m";
+        vt.write(paint);
+        assert!(runs(&mut vt).is_empty());
+
+        vt.write(b"\x1b[?1049h");
+        vt.write(paint);
+        let expected = vec![
+            (Top, 0..2, hsla(Rgb(12, 34, 56))),
+            (Bottom, 2..3, hsla(Rgb(65, 43, 21))),
+            (Left, 0..1, hsla(Rgb(12, 34, 56))),
+            (Left, 1..2, hsla(vt::theme().palette16[2])),
+            (Right, 2..3, hsla(Rgb(65, 43, 21))),
+        ];
+        assert_eq!(runs(&mut vt), expected);
+
+        vt.select_at(Some(vt::CellPosition { row: 0, col: 0 }), None, "cell").unwrap();
+        let selected = vt.frame();
+        assert!(selected.rows[0][0].selection_bg.is_some());
+        assert_ne!(selected.rows[0][0].painted_bg(), selected.rows[0][0].bg);
+        assert_eq!(runs(&mut vt), expected);
+
+        vt.write(b"\x1b[?1049l");
+        assert!(runs(&mut vt).is_empty());
     }
 
     #[test]

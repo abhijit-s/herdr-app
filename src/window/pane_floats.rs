@@ -87,7 +87,7 @@ impl AppWindow {
             let on = focused.contains(&f.pane.id);
             el = el.overflow_hidden().border_1().border_color(c(if on { "accent" } else { "border" }));
         }
-        el.child(self.render_node(&f.pane, focused, frame, rendered_dividers, cx)).into_any_element()
+        el.child(self.render_node(&f.pane, focused, frame.map(pane_size::TabFrame::float), rendered_dividers, cx)).into_any_element()
     }
 
     /// A float's rect in px inside the tab area: at least `MIN_COLS` × `MIN_ROWS`
