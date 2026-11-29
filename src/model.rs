@@ -252,7 +252,9 @@ impl Tab {
             }
         };
         let hold = format!("\u{0}trade-{a}");
-        put(a, Node { id: hold.clone(), ..nb });
+        let mut held = nb;
+        held.id = hold.clone();
+        put(a, held);
         put(b, na);
         if let Some(n) = self.find_mut(&hold) {
             n.id = b.to_owned();
@@ -582,6 +584,12 @@ impl Model {
     pub fn split_tree(&mut self, target: &str, axis: Axis, block: Node) -> Option<Node> {
         let machine = self.space_of(target).and_then(|s| s.machine.clone());
         let container = self.fresh_id_on("s", machine.as_deref());
+        self.split_tree_in(target, axis, block, container)
+    }
+
+    /// `split_tree` with the id the new split takes, when there is one.
+    pub fn split_tree_in(&mut self, target: &str, axis: Axis, block: Node, container: String) -> Option<Node> {
+        let machine = self.space_of(target).and_then(|s| s.machine.clone());
         let new_pane = block.id.clone();
         let tab = self.tab_of(target)?;
         let mut order = pane_order(&tab.root);

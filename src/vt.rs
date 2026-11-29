@@ -1828,6 +1828,10 @@ impl Vt {
         self.rendered_alt
     }
 
+    pub(crate) fn might_render_alt(&self) -> bool {
+        self.rendered_alt || self.shared.captured_alt || self.alt_screen()
+    }
+
     pub fn alt_screen(&self) -> bool {
         active_screen_is_alt(self.term)
     }
@@ -2085,7 +2089,7 @@ impl Vt {
     /// Ends a synchronized update held past `MAX_HOLD`: the program stalled in it.
     fn expire_hold(&mut self) {
         if let Some(since) = self.shared.held_since
-            && since.elapsed() > MAX_HOLD
+            && since.elapsed() >= MAX_HOLD
         {
             let cfg = GhosttyTerminalModeConfig { mode: SYNC_OUTPUT, value: false };
             unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &cfg as *const _ as *const c_void) };
@@ -2178,7 +2182,7 @@ impl Vt {
             self.rendered_alt = self.shared.captured_alt;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
-            Frame { rows, cursor, cursor_cell, bg: bg_default, alt_screen: self.rendered_alt, search_spans: self.search_spans.clone() }
+            Frame { rows, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
         }
     }
 

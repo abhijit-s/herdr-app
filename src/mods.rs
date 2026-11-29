@@ -102,9 +102,9 @@ fn edited_note(clone: &str) {
     SYNC_NOTES.lock().unwrap().push(clone.to_owned());
 }
 
-fn edited_name(parent: &Path, name: &str, suffix: &str) -> String {
-    (1..).map(|i| if i == 1 { format!("{name}-edited") } else { format!("{name}-edited-{i}") })
-        .find(|n| !parent.join(format!("{n}{suffix}")).exists()).unwrap()
+pub(crate) fn available_name(parent: &Path, base: &str, suffix: &str, reserved: impl Fn(&str) -> bool) -> String {
+    (1..).map(|i| if i == 1 { base.to_owned() } else { format!("{base}-{i}") })
+        .find(|name| !reserved(name) && std::fs::symlink_metadata(parent.join(format!("{name}{suffix}"))).is_err()).unwrap()
 }
 
 fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8])]) -> std::io::Result<()> {
@@ -129,7 +129,7 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
         }
         if target.exists() {
             if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
-                let clone = edited_name(mods, name, "");
+                let clone = available_name(mods, &format!("{name}-edited"), "", |_| false);
                 std::fs::rename(&target, mods.join(&clone))?;
                 edited_note(&clone);
             } else {
@@ -180,9 +180,15 @@ pub fn sync_layouts(home: &Path, layouts: &[(&str, &str)]) -> std::io::Result<()
                 continue;
             };
             if current != *was && current != hash {
-                let clone = edited_name(&dir, name, ".json");
+                let reserved = crate::settings::saved_layout_names(home);
+                let clone = available_name(&dir, &format!("{name}-edited"), ".json", |name| {
+                    reserved.as_ref().is_some_and(|names| names.contains(name))
+                });
                 copy_layout_state(home, name, &clone)?;
                 std::fs::rename(&path, dir.join(format!("{clone}.json")))?;
+                if let Err(error) = crate::settings::copy_layout_options(home, name, &clone) {
+                    tracing::warn!("cannot copy layout options from {name} to {clone}: {}", error.error);
+                }
                 edited_note(&clone);
             }
         }
@@ -195,7 +201,14 @@ pub fn sync_layouts(home: &Path, layouts: &[(&str, &str)]) -> std::io::Result<()
 fn layout_fingerprint(text: &str) -> String {
     let canonical = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok().map(|mut v| {
         crate::layout_sync::normalize(&mut v);
+        let options = v.get("options").and_then(Value::as_object).cloned();
         v.sort_all_objects();
+        if let Some(options) = options {
+            v["options"] = Value::Object(options.into_iter().map(|(key, mut option)| {
+                option.sort_all_objects();
+                (key, option)
+            }).collect());
+        }
         v.to_string()
     });
     fingerprint(canonical.as_deref().unwrap_or(text).as_bytes())
@@ -821,11 +834,13 @@ thread_local! {
 
 pub struct Snapshot {
     pub layout: Value,
+    pub layout_options: Value,
     pub spaces: Value,
     pub machines: Value,
     pub agents: Value,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
     pub panes: Value,
+    program_backgrounds: HashMap<String, crate::vt::Rgb>,
     pub terminals: Value,
     pub focused: Value,
     /// The focus history (`focus_history.rs`), newest first.
@@ -846,16 +861,20 @@ pub struct Snapshot {
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), terminals: json!([]), focused: Value::Null, places: json!([]), floats: json!({}), window: Value::Null, spacing: Value::Null, actions: json!([]), menu_items: json!([]) }
+        Snapshot { layout: Value::Null, layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, places: json!([]), floats: json!({}), window: Value::Null, spacing: Value::Null, actions: json!([]), menu_items: json!([]) }
     }
 }
 
 /// Replaces one part of the snapshot; returns whether it changed.
 fn publish(key: &'static str, set: impl FnOnce(&mut Snapshot) -> (Value, Value)) -> bool {
-    let changed = SNAPSHOT.with(|s| {
-        let (old, new) = set(&mut s.borrow_mut());
+    publish_changed(key, |snapshot| {
+        let (old, new) = set(snapshot);
         old != new
-    });
+    })
+}
+
+fn publish_changed(key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -> bool {
+    let changed = SNAPSHOT.with(|s| set(&mut s.borrow_mut()));
     if changed {
         bump_revision(key);
     }
@@ -880,7 +899,17 @@ pub fn bump_revision(key: &str) {
 
 pub fn publish_layout(layout: &Node) -> bool {
     let v = serde_json::to_value(layout).unwrap_or(Value::Null);
-    publish("layout", |s| (std::mem::replace(&mut s.layout, v.clone()), v))
+    fn keys(layout: &Value) -> impl Iterator<Item = &String> {
+        layout.get("options").and_then(Value::as_object).into_iter().flat_map(|options| options.keys())
+    }
+    publish_changed("layout", |snapshot| {
+        let old = std::mem::replace(&mut snapshot.layout, v);
+        // Object equality ignores the order that Settings shows.
+        old != snapshot.layout || keys(&old).ne(keys(&snapshot.layout))
+    })
+}
+pub fn publish_layout_options(v: Value) -> bool {
+    publish("layoutOptions", |s| (std::mem::replace(&mut s.layout_options, v.clone()), v))
 }
 pub fn publish_spacing(v: Value) -> bool {
     publish("spacing", |s| (std::mem::replace(&mut s.spacing, v.clone()), v))
@@ -926,6 +955,38 @@ pub fn track_pane_view(pane: String, view: &gpui::Entity<crate::terminal::Termin
 
 pub fn untrack_pane_view(pane: &str) {
     PANE_VIEWS.with_borrow_mut(|views| { views.remove(pane); });
+}
+
+pub fn publish_program_backgrounds(backgrounds: HashMap<String, crate::vt::Rgb>) -> bool {
+    let changed = SNAPSHOT.with_borrow_mut(|s| {
+        if s.program_backgrounds == backgrounds {
+            return false;
+        }
+        s.program_backgrounds = backgrounds;
+        true
+    });
+    if changed {
+        bump_revision("panes");
+    }
+    changed
+}
+
+pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>) -> bool {
+    let changed = SNAPSHOT.with_borrow_mut(|s| {
+        if s.program_backgrounds.get(pane).copied() == color {
+            return false;
+        }
+        if let Some(color) = color {
+            s.program_backgrounds.insert(pane.to_owned(), color);
+        } else {
+            s.program_backgrounds.remove(pane);
+        }
+        true
+    });
+    if changed {
+        bump_revision("panes");
+    }
+    changed
 }
 
 pub fn publish_panes(v: Value) -> bool {
@@ -1105,6 +1166,8 @@ fn with_scrolls(base: std::sync::Arc<Value>, scrolls: PaneScrolls) -> std::sync:
             return part.clone();
         }
         let mut panes = (*base).clone();
+        // A background change bumps the `panes` revision, so `base` is new then too.
+        SNAPSHOT.with_borrow(|s| with_program_backgrounds(&mut panes, &s.program_backgrounds));
         for (i, scroll) in &scrolls {
             panes[*i]["scroll"] = scroll.map_or(Value::Null, crate::terminal::ScrollMetrics::json);
         }
@@ -1156,6 +1219,15 @@ fn shared_part(key: &'static str, f: fn(&Snapshot) -> &Value) -> std::sync::Arc<
         parts.insert(key, (revision, part.clone()));
         part
     })
+}
+
+/// Each pane's `program_background`: what its program paints the alternate screen's edges, or null.
+fn with_program_backgrounds(panes: &mut Value, backgrounds: &HashMap<String, crate::vt::Rgb>) {
+    for pane in panes.as_array_mut().into_iter().flatten() {
+        let id = pane["pane"].as_str().unwrap_or_default();
+        let background = backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
+        pane["program_background"] = json!(background);
+    }
 }
 
 /// Reads in callbacks and child views count too: keep their dependencies until the copy unloads.
@@ -1763,6 +1835,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("recentPlaces", reader(reads.clone(), "places", |s| &s.places))
         .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
         .function("layoutSpacing", reader(reads.clone(), "spacing", |s| &s.spacing))
+        .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
         .function("modActions", reader(reads.clone(), "actions", |s| &s.actions))
         .function("menuItems", reader(reads.clone(), "menu_items", |s| &s.menu_items))
@@ -2430,6 +2503,18 @@ mod tests {
     }
 
     #[test]
+    fn panes_expose_program_background_without_a_window_scope() {
+        std::thread::spawn(|| {
+            publish_panes(json!([{"pane":"p1"}, {"pane":"p2"}]));
+            assert!(publish_pane_program_background("p1", Some(crate::vt::Rgb(24, 87, 149))));
+            assert_eq!(*panes_part(|s| &s.panes), json!([
+                {"pane":"p1", "program_background":"#185795"},
+                {"pane":"p2", "program_background":null},
+            ]));
+        }).join().unwrap();
+    }
+
+    #[test]
     fn equal_snapshots_do_not_refresh_readers() {
         std::thread::spawn(|| {
             let reads = Rc::new(RefCell::new(LiveReads::default()));
@@ -2513,7 +2598,7 @@ mod tests {
             let base = shared_part("panes", panes);
             let at = |from_bottom| Some(ScrollMetrics { total: 100, offset: 80 - from_bottom, len: 20, from_bottom });
             let end = with_scrolls(base.clone(), vec![(0, at(0))]);
-            assert_eq!(*end, json!([{"pane":"p1","scroll":{"total":100,"offset":80,"len":20,"from_bottom":0}},{"pane":"m1"}]), "a pane without a terminal view gets no scroll");
+            assert_eq!(*end, json!([{"pane":"p1","program_background":null,"scroll":{"total":100,"offset":80,"len":20,"from_bottom":0}},{"pane":"m1","program_background":null}]), "a pane without a terminal view gets no scroll");
             assert!(std::sync::Arc::ptr_eq(&end, &with_scrolls(base.clone(), vec![(0, at(0))])), "the same numbers share one copy");
             let up = with_scrolls(base.clone(), vec![(0, at(10))]);
             assert_eq!(up[0]["scroll"]["from_bottom"], json!(10), "numbers moved without a new revision are read again");
@@ -2967,17 +3052,29 @@ mod tests {
         let mut file: Node = serde_json::from_str(shipped).unwrap();
         file.size = Some(Size::Px { px: 400.0 });
         std::fs::write(dir.join("main.json"), crate::layout_sync::text_of(&file)).unwrap();
+        let path = root.join("settings.json");
+        std::fs::write(&path, r#"{"layouts":{"main":{"compact":true},"main-edited":{"keep":false}},"extra":17}"#).unwrap();
         let mut shown = file.clone();
         shown.size = Some(Size::Px { px: 500.0 });
         let mut state = State::between(&file, &shown);
         state.file = serde_json::to_value(&file).ok();
         std::fs::write(dir.join(".state/main.json"), serde_json::to_string(&state).unwrap()).unwrap();
         sync_layouts(&root, &[("main", shipped)]).unwrap();
-        let mut rescued: Node = serde_json::from_str(&std::fs::read_to_string(dir.join("main-edited.json")).unwrap()).unwrap();
-        let mut clicks: State = serde_json::from_str(&std::fs::read_to_string(dir.join(".state/main-edited.json")).unwrap()).unwrap();
+        let mut rescued: Node = serde_json::from_str(&std::fs::read_to_string(dir.join("main-edited-2.json")).unwrap()).unwrap();
+        let mut clicks: State = serde_json::from_str(&std::fs::read_to_string(dir.join(".state/main-edited-2.json")).unwrap()).unwrap();
         clicks.forget_since_saved(&rescued);
         clicks.apply(&mut rescued);
         assert_eq!(rescued.size, Some(Size::Px { px: 500.0 }));
+        let settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(settings, json!({"layouts":{"main":{"compact":true},"main-edited":{"keep":false},"main-edited-2":{"compact":true}},"extra":17}));
+
+        std::fs::write(dir.join("main.json"), crate::layout_sync::text_of(&file)).unwrap();
+        let oversized_copy = json!({"layouts":{"main":{"keep":"x".repeat(crate::mod_files::LIMIT as usize * 3 / 4)}}}).to_string();
+        std::fs::write(&path, &oversized_copy).unwrap();
+        sync_layouts(&root, &[("main", shipped)]).unwrap();
+        assert!(dir.join("main-edited.json").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("main.json")).unwrap(), shipped);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), oversized_copy);
         std::fs::remove_dir_all(root).unwrap();
     }
 

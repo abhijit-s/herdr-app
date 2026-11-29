@@ -155,6 +155,17 @@ those files or the generated guide. The app rewrites them on start.
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
   scrolling, including mouse reports. Set them in settings.json or the
   layout's look; the layout wins.
+- Layout containers can round their corners with `corners` and square pane
+  frames follow the curve. See the installed guide for the four radii,
+  outside color and when the corners stay square.
+- Give a tab block a solid background and set its `pane.corners` against
+  that same color to round each pane. The focus line and program fill follow
+  the curve. A lone pane still rounds when its frame is hidden.
+  An enclosing container cover takes precedence.
+- A layout can declare switches and short choices with root `options`.
+  Settings > Layout shows them for the active layout. Choices live in
+  `settings.json` under `layouts.<layout name>`. Mods read the resolved
+  values with `layoutOptions()` and re-render when they change.
 - Home defaults to `~/.config/herdr-app`; `HERDR_APP_HOME` selects another.
 - `worktrees.directory` in settings.json sets the shipped New worktree destination,
   e.g. `{"worktrees":{"directory":"~/Developer/worktrees"}}`. Default:

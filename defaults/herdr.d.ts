@@ -352,6 +352,9 @@ export interface PaneInfo {
   header_info?: HeaderInfo | null;
   /** History scroll for a terminal pane's attached view; null for mod panes / alt-screen. Live. */
   scroll?: PaneScroll | null;
+  /** Solid program background as #rrggbb under an opted-in header, including
+   *  the pane's veil. Null when the app draws the usual header. Live. */
+  program_background: string | null;
 }
 
 /** `PaneInfo.header_info`. */
@@ -455,7 +458,10 @@ export function recentPlaces(): Place[];
  *  Unknown names warn and fall back to "menu". This replaces the menu, not its items.
  *  Opens a pointer popup with mod.json overlay width/height (default 220 wide, at most 420 tall: it fits
  *  its items). Its props().height is the room inside it, within the window, for scrolling a long list.
- *  Root `link_handlers?: string[]` selects terminal link mods in order. */
+ *  Root `link_handlers?: string[]` selects terminal link mods in order.
+ *  Root `options` declares options for Settings > Layout in file order.
+ *  A tab block's `content.pane.corners` takes `{ radii: [number, number, number, number], outside: string }`.
+ *  The outside color must match the tab block's opaque solid background. */
 export function layout(): unknown;
 
 /** The shown layout's spacing, as layout.spacing sets it (with its clicks), or null when no
@@ -463,6 +469,11 @@ export function layout(): unknown;
  *  Each field is as written, absent when unset: `pane_gap`, `area_padding` (number or [y, x]),
  *  `area_gap`, `terminal_padding` ([x, y]). A reader redraws only when these change. */
 export function layoutSpacing(): { pane: boolean; area: boolean; pane_gap?: number; area_padding?: number | [number, number]; area_gap?: number; terminal_padding?: [number, number] } | null;
+
+/** The active layout's declared defaults with valid choices from settings.json
+ *  applied. Only declared keys of supported kinds are returned.
+ *  Live, without reloading the mod. */
+export function layoutOptions(): Record<string, boolean | string>;
 
 /** The names of every layout in layouts/ (main first). */
 export function layouts(): string[];
@@ -924,7 +935,7 @@ export function modSchemas(): { mod: string; title: string; settings: Record<str
  *  that moment (`cursor_trail`, `cursor_trail_style`, `cursor_arrival`, `cursor_arrival_size`, `cursor_arrival_intensity`,
  *  `cursor_trail_duration_ms`, `cursor_trail_color`), drawn as a pane draws it; it draws frames
  *  only while the effect runs. `props` takes nothing yet. */
-export const CursorPreview: { new(id: string, props: import("gpui-kit").HostValue): import("gpui-kit").NativeElement };
+export const CursorPreview: { new: (id: string, props: import("gpui-kit").HostValue) => import("gpui-kit").NativeElement };
 
 /** About how wide `text` is in `fontPx` text, as `fitHeaderInfo` estimates it (wide
  *  characters, Chinese, Japanese and Korean (CJK) and emoji, twice): for sizing what sits beside the info. */
