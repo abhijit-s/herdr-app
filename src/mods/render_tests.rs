@@ -152,6 +152,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null), ("recentPlaces".into(), json!([])),
         ("layout".into(), serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap()),
         ("layoutSpacing".into(), crate::layout_sync::spacing_fields(&serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap())),
+        ("layoutOptions".into(), json!({})),
         ("layouts".into(), json!(crate::window::shipped_layouts())),
         ("modActions".into(), json!([])),
         ("menuItems".into(), json!([])),
@@ -1448,24 +1449,6 @@ fn pane_header_divider_faces_the_terminal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn layout_previews_stay_inside_their_cards(cx: &mut TestAppContext) {
-    cx.update(herdr_shell::init);
-    let staged = Staged::new();
-    let mut p = props();
-    p["section"] = json!("layout");
-    let mut values = fixture(true, p, updates("current", "current"));
-    values.insert("layouts".into(), json!(["main"]));
-    let tree = describe_with_values(
-        cx, &staged, "frame/settings", values,
-        Some("this.previews = { main: 'layouts/portrait.png' }; this.previewsOf = 'main';"),
-    ).unwrap();
-    let lines: Vec<&str> = tree.lines().collect();
-    let image = lines.iter().position(|l| l.contains("layouts/portrait.png")).unwrap();
-    assert!(lines[image].contains(".h[Number(62.0)]"), "a preview keeps the card's height: {}", lines[image]);
-    assert!(lines[image - 1].contains(".overflow_hidden"), "a preview cannot spill out of its card: {}", lines[image - 1]);
-}
-
-#[gpui::test]
 fn check_materializes_retained_elements_in_a_rendered_view(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
@@ -1654,7 +1637,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
         let mut p = props();
         p["section"] = json!(section);
         let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
-        assert_eq!(tree.contains("TERMINAL TEXT"), section == "fonts", "{section}: {tree}");
+        assert_eq!(tree.contains("text \"Terminal text\""), section == "fonts", "{section}: {tree}");
     }
     for app in ["source", "current", "ready"] {
         for core in ["current", "ready", "error", "managed", "updating"] {

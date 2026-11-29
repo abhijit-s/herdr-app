@@ -32,12 +32,12 @@ impl AppWindow {
         })
     }
 
-    /// A tab: its tiled panes, and its floating ones above them. A tab without
-    /// floats draws exactly as before.
-    pub(super) fn render_tab(&self, tab: &Tab, focused: &HashSet<String>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+    /// A tab: its tiled panes in `frame` and `scope`, and its floating ones above
+    /// them, which round no corners. A tab without floats draws exactly as before.
+    pub(super) fn render_tab(&self, tab: &Tab, focused: &HashSet<String>, frame: Option<pane_size::TabFrame<'_>>, scope: corners::Scope<'_>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let tiled = match self.slide.as_ref().filter(|s| s.shows(&tab.id)) {
-            Some(slide) => self.render_slide(slide, focused, self.pane_frame(), rendered_dividers, cx),
-            None => self.render_node(tab.shown(), focused, self.pane_frame(), rendered_dividers, cx),
+            Some(slide) => self.render_slide(slide, focused, frame, scope, rendered_dividers, cx),
+            None => self.render_node(tab.shown(), focused, frame, scope, rendered_dividers, cx),
         };
         if tab.floating.is_empty() {
             return tiled;
@@ -87,7 +87,7 @@ impl AppWindow {
             let on = focused.contains(&f.pane.id);
             el = el.overflow_hidden().border_1().border_color(c(if on { "accent" } else { "border" }));
         }
-        el.child(self.render_node(&f.pane, focused, frame.map(pane_size::TabFrame::float), rendered_dividers, cx)).into_any_element()
+        el.child(self.render_node(&f.pane, focused, frame.map(pane_size::TabFrame::float), corners::Scope::Disabled, rendered_dividers, cx)).into_any_element()
     }
 
     /// A float's rect in px inside the tab area: at least `MIN_COLS` × `MIN_ROWS`

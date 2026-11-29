@@ -36,6 +36,11 @@ pub(super) struct TabFrame<'a> {
 }
 
 impl<'a> TabFrame<'a> {
+    /// Floating panes count: a tab of one tiled pane and a float frames both.
+    pub(super) fn for_tab(style: &'a PaneFrame, tab: &Tab) -> Option<Self> {
+        Self::new(style, tab.panes().len(), tab.shown())
+    }
+
     pub(super) fn new(style: &'a PaneFrame, panes: usize, shown: &Node) -> Option<Self> {
         let split = panes > 1;
         (style.lone || split).then_some(Self {

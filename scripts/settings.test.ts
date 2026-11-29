@@ -49,6 +49,38 @@ const modWrites: any[] = [];
 // While set, a write lands on disk but modSettings() still gives what Herdr read before it.
 const modLag: { on: boolean; seen: Record<string, Record<string, any>> } = { on: false, seen: {} };
 const modDefaults = (mod: string) => Object.fromEntries(Object.entries(modSchemaList.find((m) => m.mod === mod)?.settings ?? {}).map(([k, s]: [string, any]) => [k, s.default]));
+// What layouts() lists.
+let layoutList = ["win98"];
+// A layout that declares options (its root `options`), as layout() gives it.
+const optionsLayout = () => ({
+  options: {
+    zebra: { kind: "switch", label: "Zebra", default: false },
+    apple: { kind: "switch", label: "Apple", default: true },
+    mode: { kind: "choice", label: "Sidebar button", default: "rail", choices: [
+      { value: "rail", label: "Rail" }, { value: "hide", label: "Hide" },
+    ] },
+  },
+});
+
+// settings.json as `raw`, and layouts/example.json shown with its options.
+function resetDisk(raw: string | null, { fail, readFail, race }: Pick<typeof disk, "fail" | "readFail" | "race"> = {}) {
+  Object.assign(disk, { raw, writes: 0, fail, readFail, race, beforeWrite: undefined, toasts: [] });
+  Object.assign(layoutDisk, { name: "example", shown: optionsLayout(), runs: [] });
+}
+
+// Holds the next settings.json write until released, saying when it started.
+function delayNextWrite() {
+  let signalStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  disk.beforeWrite = () => {
+    disk.beforeWrite = undefined;
+    signalStarted();
+    return released;
+  };
+  return { started, release };
+}
 const values: Record<string, any> = {
   modSchemas: () => modSchemaList,
   modSettings: (mod: string) => ({ ...modDefaults(mod), ...(modLag.on ? modLag.seen[mod] : modDisk[mod]) }),
@@ -68,7 +100,7 @@ const values: Record<string, any> = {
   toastLooks: () => looksNow,
   // Herdr's cursor effect preview: an element that remembers its id and props.
   CursorPreview: { new: (id: string, props: any) => { const el = element(); el.calls.cursorPreview = [id, props]; return el; } },
-  themes: () => themeList, layouts: () => ["win98"], setShared: (key: string, value: any) => { sharedDisk[key] = value; },
+  themes: () => themeList, layouts: () => layoutList, layoutOptions: () => ({}), setShared: (key: string, value: any) => { sharedDisk[key] = value; },
   settings: () => ({ theme_dark: "ayu-mirage", theme_light: "ayu-light", ...composed }), window: () => windowNow, props: () => propsNow,
   // Pages search reads besides Text and Look: a build from source that checks nothing.
   updates: () => ({ app: { version: "0.1.0", updates: false }, core: { version: "0.1.17" }, checks: false }), telemetry: () => null,
@@ -97,7 +129,12 @@ const values: Record<string, any> = {
       return;
     }
     disk.writes++;
+    if (disk.beforeWrite) await disk.beforeWrite();
     if (disk.fail) throw new Error(disk.fail);
+    if (disk.race !== undefined) {
+      disk.raw = disk.race;
+      disk.race = undefined;
+    }
     if (expected !== disk.raw) throw new Error("changed since read");
     disk.raw = text;
   },
@@ -111,7 +148,7 @@ let cardPreviewOf = (template: string | null): any => {
 // What headerInfoPreview gives for a template.
 let previewOf = (template: string): any => ({ text: template, segments: [{ sep: "", text: template, ask: false }] });
 // settings.json as the mod sees it through readTextFile / writeTextFile.
-const disk: { raw: string | null; writes: number; fail?: string; readFail?: string; toasts: any[] } = { raw: null, writes: 0, toasts: [] };
+const disk: { raw: string | null; writes: number; fail?: string; readFail?: string; race?: string; beforeWrite?: () => Promise<void>; toasts: any[] } = { raw: null, writes: 0, toasts: [] };
 // Timers the Settings window starts, and a click's context that records them.
 type FakeTimer = { ms: number; f: (cx: any) => void; every: boolean; cancelled: boolean; cancel(): void; is_done(): boolean };
 const timers: FakeTimer[] = [];
@@ -211,14 +248,16 @@ test("scale steps stay in the range Rust publishes, in hundredths", () => {
   expect(scaleStep(Number.NaN, 1, -0.05, [0.75, 1.5])).toBe(0.95);
 });
 
-/** Runs `edit` through the Settings window's change() on `raw`; the toasts it posts. */
+function settled(invoke: (cx: unknown) => void) {
+  return new Promise<void>((done) => {
+    invoke({ spawn: (task: (cx: unknown) => Promise<void>) => task({ notify: done }) });
+  });
+}
+
 async function change(raw: string | null, edit: (q: Record<string, any>) => void, fail?: string, readFail?: string) {
-  Object.assign(disk, { raw, writes: 0, fail, readFail, toasts: [] });
+  resetDisk(raw, { fail, readFail });
   const view = new Settings();
-  let done: () => void;
-  const finished = new Promise<void>((resolve) => (done = resolve));
-  view.change(edit, { spawn: (f: (cx: any) => Promise<void>) => f({ notify: () => done() }) });
-  await finished;
+  await settled((cx) => view.change(edit, cx));
   return { view, toasts: disk.toasts };
 }
 
@@ -227,6 +266,140 @@ test("a change writes settings.json, keeping what else it holds", async () => {
   expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, dock_bounce: true });
   expect(view.person).toEqual({ font_size: 15, dock_bounce: true });
   expect(toasts).toEqual([]);
+});
+
+type Choice = (value: string, cx: unknown) => void;
+
+function captureChoice(view: InstanceType<typeof Settings>, render: () => void) {
+  let choose!: Choice;
+  view.layoutOptionPicker = (_t: unknown, _id: string, _options: unknown, _selected: unknown, action: Choice) => {
+    choose = action;
+    return element();
+  };
+  render();
+  return (value: string) => settled((cx) => choose(value, cx));
+}
+
+async function clickFirstOption(raw: string, race?: string, clicks = 1) {
+  resetDisk(raw, { race });
+  const view = new Settings();
+  const labels: string[] = [];
+  const actions: ((event: unknown, cx: unknown) => void)[] = [];
+  view.row = (_t: unknown, label: string) => { labels.push(label); return element(); };
+  view.toggle = (_t: unknown, _id: string, _on: boolean, action: (event: unknown, cx: unknown) => void) => {
+    actions.push(action);
+    return element();
+  };
+  captureChoice(view, () => view.layoutOptionRows({}));
+  expect(labels).toEqual(["Zebra", "Apple", "Sidebar button"]);
+  await Promise.all(Array.from({ length: clicks }, () => settled((cx) => actions[0](null, cx))));
+}
+
+function layoutChoice(view: InstanceType<typeof Settings>) {
+  view.row = () => element();
+  view.toggle = () => element();
+  return captureChoice(view, () => view.layoutOptionRows({}));
+}
+
+// Every node of a drawn tree, and its text.
+function* nodesOf(node: any): Iterable<any> {
+  yield node;
+  for (const child of node?.nodes ?? []) yield* nodesOf(child);
+}
+const textsOf = (node: any) => [...nodesOf(node)].filter((n) => typeof n === "string");
+// The part of the layout picker holding layout `name`'s tile.
+const activeLayout = (tree: Element, name: string) => {
+  const part = tree.nodes.find((item) => find(item, `st-l-${name}`));
+  expect(part).toBeDefined();
+  return part!;
+};
+
+test("the Layout card follows a pick and brings its options with it", () => {
+  resetDisk(null);
+  const titles = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`other-${i}`, `Other ${i}`]));
+  layoutList = ["example", ...Object.keys(titles)];
+  try {
+    const view = new Settings();
+    view.previews = {};
+    view.layoutTitles = titles;
+    const cx = { spawn() {}, notify() {} };
+    const first = view.layoutPicker({}, cx);
+    const firstActive = activeLayout(first, "example");
+    expect(textsOf(firstActive)).toContain("Zebra");
+    expect(find(firstActive, "st-opt-zebra")).toBeDefined();
+    expect(find(firstActive, "st-l-other-0")).toBeUndefined();
+    expect(textsOf(first)).toContain("11");
+    const next = find(first, "st-l-other-0");
+    expect(next).toBeDefined();
+    next.calls.on_click[0](null, cx);
+    expect(layoutDisk.runs.at(-1)).toEqual(["layout.switch", { name: "other-0" }]);
+    // Herdr switches: the shown layout is other-0, which declares no options.
+    Object.assign(layoutDisk, { name: "other-0", shown: { title: "Other 0" } });
+
+    const second = view.layoutPicker({}, cx);
+    const active = activeLayout(second, "other-0");
+    expect(textsOf(active)).toContain("Other 0");
+    expect(textsOf(active)).toContain("This layout has no options.");
+    expect(find(second, "st-opt-zebra")).toBeUndefined();
+    expect(find(active, "st-l-example")).toBeUndefined();
+    expect(textsOf(second)).toContain("11");
+
+    layoutList = ["example", "other-0", "other-1"];
+    expect(textsOf(view.layoutPicker({}, cx))).toContain("2");
+  } finally {
+    layoutList = ["win98"];
+  }
+});
+
+test("an option click can save when settings.json is empty", async () => {
+  resetDisk("");
+  await layoutChoice(new Settings())("hide");
+  expect(JSON.parse(disk.raw!)).toEqual({ layouts: { example: { mode: "hide" } } });
+  expect(disk.toasts).toEqual([]);
+});
+
+test("overlapping clicks keep the layout each control was rendered for", async () => {
+  resetDisk('{"layouts":{"example":{"mode":"rail"},"other":{"mode":"hide"}},"keep":1}');
+  const view = new Settings();
+  const example = layoutChoice(view);
+  const write = delayNextWrite();
+  const pending = example("hide");
+  await write.started;
+  layoutDisk.name = "other";
+  const other = layoutChoice(view);
+  const second = other("rail");
+  write.release();
+  await Promise.all([pending, second]);
+  expect(JSON.parse(disk.raw!)).toEqual({ layouts: { example: { mode: "hide" }, other: { mode: "rail" } }, keep: 1 });
+  expect(disk.toasts).toEqual([]);
+});
+
+test("an option click retries a conflict and preserves unrelated choices", async () => {
+  const raw = '{"layouts":{"example":{"retired":"keep"},"other":{"mode":"full"}},"outside":1}';
+  const raced = '{"layouts":{"example":{"retired":"keep"},"other":{"mode":"full"}},"outside":2}';
+  await clickFirstOption(raw, raced);
+  expect(disk.writes).toBe(2);
+  expect(JSON.parse(disk.raw!)).toEqual({
+    layouts: { example: { retired: "keep", zebra: true }, other: { mode: "full" } },
+    outside: 2,
+  });
+  expect(disk.toasts).toEqual([]);
+});
+
+test("two switch clicks before reload flip the latest saved value twice", async () => {
+  await clickFirstOption('{"layouts":{"example":{"zebra":"retired","keep":1}}}', undefined, 2);
+  expect(JSON.parse(disk.raw!)).toEqual({ layouts: { example: { zebra: false, keep: 1 } } });
+  expect(disk.writes).toBeGreaterThanOrEqual(2);
+  expect(disk.toasts).toEqual([]);
+});
+
+test("an option click leaves malformed settings maps alone", async () => {
+  for (const raw of ['{"layouts":[]}', '{"layouts":{"example":[]}}']) {
+    await clickFirstOption(raw);
+    expect(disk.raw).toBe(raw);
+    expect(disk.writes).toBe(0);
+    expect(disk.toasts[0].body).toContain("must be an object");
+  }
 });
 
 test("a broken settings.json is never written over, and says so", async () => {
@@ -424,7 +597,7 @@ test("slide time and most panes show only with pane motion on, step within their
   expect(step({ ...on, pane_motion_max_panes: 1 }, "st-pane_motion_max_panes-minus")).toEqual({ ...on, pane_motion_max_panes: 1 });
   expect(step({ ...on, pane_motion_max_panes: 64 }, "st-pane_motion_max_panes-plus")).toEqual({ ...on, pane_motion_max_panes: 64 });
   const shown = texts(search("slide").root).join("|");
-  expect(shown).toContain("Appearance › Panes|PANES|Pane");
+  expect(shown).toContain("Appearance › Panes|Panes|Pane");
 });
 
 test("cursor effects sit on their own Cursor page, each writing its choice and leaving the default out", () => {
@@ -441,7 +614,7 @@ test("cursor effects sit on their own Cursor page, each writing its choice and l
   // Nothing about the cursor is left on the Panes page.
   expect(() => click({}, {}, "st-ct-When focus moves", ["choicePicker"], "panes")).toThrow();
   const shown = texts(search("cursor_arrival").root).join("|");
-  expect(shown).toContain("Appearance › Cursor|CURSOR EFFECTS|Arrival");
+  expect(shown).toContain("Appearance › Cursor|Cursor effects|Arrival");
 });
 
 test("the cursor style picker writes its shape, leaves block out, and shows the preview", () => {
@@ -456,7 +629,7 @@ test("the cursor style picker writes its shape, leaves block out, and shows the 
   const preview = (person: Record<string, any>) => click(person, {}, "st-cursor-preview", ["choicePicker", "shown?"], "cursor");
   expect(preview({ cursor_style: "block" })).toBeUndefined();
   expect(preview({ cursor_style: "beam" })).toBeDefined();
-  expect(texts(search("cursor_style").root).join("|")).toContain("Appearance › Cursor|CURSOR EFFECTS|Cursor| |style|");
+  expect(texts(search("cursor_style").root).join("|")).toContain("Appearance › Cursor|Cursor effects|Cursor| |style|");
 });
 
 test("trail style shows only while the trail is on; the arrival effect always", () => {
@@ -656,7 +829,7 @@ test("name panes automatically sits on the Panes page, writes true and leaves of
   expect(on({})).toBe(false);
   expect(on({ pane_auto_names: false })).toBe(false);
   const shown = texts(search("pane_auto_names").root).join("|");
-  expect(shown).toContain("Appearance › Panes|PANES|Name");
+  expect(shown).toContain("Appearance › Panes|Panes|Name");
   expect(shown).toContain("pane|_|auto|_|names");
 });
 
@@ -878,7 +1051,7 @@ test("spacing reads the tab block's pane gap, its container's padding and gap, a
 
 /** The Look page's Spacing group, `shown` being layoutSpacing() and `file` the layout's file; clicks `id`. */
 async function spacingClick(shown: any, file: any, id?: string) {
-  Object.assign(layoutDisk, { name: "mine", raw: file === null ? null : JSON.stringify(file), shown, writes: 0, runs: [] });
+  Object.assign(layoutDisk, { name: "mine", raw: file === null ? null : JSON.stringify(file), shown, writes: 0, runs: [], layoutReads: 0 });
   const view = new Settings();
   await view.loadLayoutFile();
   const group = view.spacing(new Proxy({}, { get: () => "#000000" }), {});
@@ -1160,7 +1333,7 @@ test("search shows only matching settings, under their page and heading", () => 
   expect(find(root, "st-found-window")).toBeUndefined();
   expect(shown).toContain("Text › Terminal grid");
   expect(shown).toContain("rounding");
-  expect(shown).toContain("TERMINAL GRID");
+  expect(shown).toContain("|Terminal grid|");
   expect(shown).not.toContain("Ligatures");
   expect(shown).not.toContain("SIZE");
   // The row's settings.json key shows, marked where it matched.

@@ -2,9 +2,18 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, telemetry, settings, layoutSpacing, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window, headerInfoPreview, cardInfoPreview, modSchemas, modSettings, setModSetting, toastLooks, CursorPreview } from "herdr";
+import { hc, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, layoutSpacing, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window, headerInfoPreview, cardInfoPreview, modSchemas, modSettings, setModSetting, toastLooks, CursorPreview } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
+
+// What search leaves out of a page: a card skips it rather than drawing an empty row.
+const HIDDEN = new WeakSet();
+const hidden = () => {
+  const el = div();
+  HIDDEN.add(el);
+  return el;
+};
+const shows = (el) => Boolean(el) && !HIDDEN.has(el);
 
 /**
  * The next `ui_zoom` / `ui_text_scale` after a stepper click: from what Herdr
@@ -691,9 +700,10 @@ export default class Settings extends View {
     });
     this.person = {};
     this.raw = null;
-    this.previews = {}; // layout name -> its "preview" picture
+    this.previews = Object.create(null);
     this.previewsOf = "";
     this.layoutFile = null; // the shown layout's file: { name, tree }
+    this.layoutTitles = Object.create(null);
     this.showData = false;
     this.machineList = null;
     this.machineLoading = false;
@@ -749,18 +759,23 @@ export default class Settings extends View {
     return `${appHome()}/settings.json`;
   }
 
-  // Each layout file may name a picture of itself (`"preview"` on its root).
+  // Each layout file may name itself and a picture of itself.
   loadPreviews(names, cx) {
-    this.previewsOf = names.join("\n");
+    const key = names.join("\n");
+    this.previewsOf = key;
     cx.spawn(async (cx) => {
-      const found = {};
+      const previews = Object.create(null);
+      const titles = Object.create(null);
       for (const name of names) {
         try {
-          const preview = JSON.parse((await readTextFile(`${appHome()}/layouts/${name}.json`)) ?? "{}").preview;
-          if (typeof preview === "string" && preview) found[name] = preview;
+          const { title, preview } = JSON.parse((await readTextFile(`${appHome()}/layouts/${name}.json`)) ?? "{}");
+          if (typeof preview === "string" && preview) previews[name] = preview;
+          if (typeof title === "string" && title.trim()) titles[name] = title.trim();
         } catch {}
       }
-      this.previews = found;
+      if (this.previewsOf !== key) return;
+      this.previews = previews;
+      this.layoutTitles = titles;
       cx.notify();
     });
   }
@@ -1068,12 +1083,12 @@ export default class Settings extends View {
   // A piece of a page that isn't a row (a picker, a list) but is a setting:
   // search finds it by `title`, `about` and `keys`, and shows it unmarked.
   block(title, about, keys, el) {
-    return this.searchHit(title, about, keys) === false ? div() : el;
+    return this.searchHit(title, about, keys) === false ? hidden() : el;
   }
 
   // Notes and spacing between settings: not shown in search results.
   plain(el) {
-    return this.filtering() ? div() : el;
+    return this.filtering() ? hidden() : el;
   }
 
   // Text with `spans` marked. `wrap`: it may run over lines, so each word is its
@@ -1098,54 +1113,94 @@ export default class Settings extends View {
   foundRow(t, title, about, control, keys, hit) {
     return h_flex()
       .w_full()
-      .gap(16)
+      .min_h(52)
+      .px(16)
       .py(12)
+      .gap(12)
       .items_center()
-      .border_b(1)
-      .border_color(t.border)
+      .flex_wrap()
       .child(
         v_flex()
-          .flex_1()
+          .flex_grow(1)
+          .flex_basis(130)
           .min_w(0)
           .gap(3)
-          .child(div().text_size(14).text_color(t.foreground).child(this.marked(t, title, hit.title, false)))
-          .when(Boolean(about), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(typeof about === "string" ? this.marked(t, about, hit.about, true) : about)))
+          .child(div().text_size(13.5).text_color(t.foreground).child(this.marked(t, title, hit.title, false)))
+          .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(typeof about === "string" ? this.marked(t, about, hit.about, true) : about)))
           .when(keys.length > 0, (el) =>
             el.child(h_flex().gap(8).flex_wrap().children(keys.map((k, i) => div().font_family(DEFAULT_FONT).text_size(11.5).text_color(t.muted).child(this.marked(t, k, hit.keys[i], false)))))),
       )
-      .child(div().flex_none().child(control));
+      .child(div().flex_none().max_w_full().child(control));
+  }
+
+  // A group (a heading over a card of settings) that search filters: `rows`
+  // builds them once the heading is known, so each is indexed under it. While
+  // searching it shows only its matching rows, without the caption, and
+  // nothing when none match.
+  cardGroup(t, title, rows, caption) {
+    (this.place ??= { page: this.section, heading: "" }).heading = title;
+    if (this.filtering() && !this.matched.headings.has(`${this.place.page}|${title}`)) return hidden();
+    const shown = rows().filter(shows);
+    if (!shown.length) return hidden();
+    return this.group(t, title, shown, this.filtering() ? null : caption);
+  }
+
+  // A page's groups, spaced as upstream's pages space theirs; hidden ones take no room.
+  stack(children) {
+    return v_flex().w_full().gap(26).children(children.filter(shows));
   }
 
   // Pieces ---------------------------------------------------------------
 
-  heading(t, text) {
-    (this.place ??= { page: this.section, heading: "" }).heading = text;
-    if (this.filtering() && !this.matched.headings.has(`${this.place.page}|${text}`)) return div();
-    return div().pt(6).pb(8).text_size(12).font_semibold().text_color(t.dim).child(text.toUpperCase());
+  heading(t, text, count) {
+    return h_flex().items_center().gap(6).px(2).pb(8).text_size(13).font_semibold().text_color(t.foreground)
+      .child(text)
+      .when(count !== undefined, (el) => el.child(div().text_color(t.muted).font_medium().child(String(count))));
+  }
+
+  caption(t, text) {
+    return div().px(2).pt(8).text_size(12).line_height("17px").text_color(t.muted).child(text);
+  }
+
+  rows(t, rows) {
+    return v_flex().w_full().children(rows.filter(shows).map((row, i) => i ? row.border_t(1).border_color(t.border) : row));
+  }
+
+  card(t, rows) {
+    return this.rows(t, rows).rounded(11).border_1().border_color(t.border).bg(t.surface);
+  }
+
+  group(t, title, rows, caption) {
+    return v_flex().w_full()
+      .child(this.heading(t, title))
+      .child(this.card(t, rows))
+      .when(Boolean(caption), (el) => el.child(this.caption(t, caption)));
   }
 
   // One setting: what it is on the left, the control on the right. `keys`: the
   // settings.json names it writes, which search finds and shows.
   row(t, title, about, control, keys) {
     const hit = this.searchHit(title, about, keys);
-    if (hit === false) return div();
+    if (hit === false) return hidden();
     if (hit) return this.foundRow(t, title, about, control, [keys ?? []].flat().filter(Boolean), hit);
     return h_flex()
       .w_full()
-      .gap(16)
+      .min_h(52)
+      .px(16)
       .py(12)
+      .gap(12)
       .items_center()
-      .border_b(1)
-      .border_color(t.border)
+      .flex_wrap()
       .child(
         v_flex()
-          .flex_1()
+          .flex_grow(1)
+          .flex_basis(130)
           .min_w(0)
           .gap(3)
-          .child(div().text_size(14).text_color(t.foreground).child(title))
-          .when(Boolean(about), (el) => el.child(div().text_size(12.5).line_height("18px").text_color(t.dim).child(about))),
+          .child(div().text_size(13.5).text_color(t.foreground).child(title))
+          .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(about))),
       )
-      .child(div().flex_none().child(control));
+      .child(div().flex_none().max_w_full().child(control));
   }
 
   button(t, id, label, onClick) {
@@ -1224,7 +1279,8 @@ export default class Settings extends View {
         .child(
           col()
             .flex_1()
-            .child(row().h(11).gap(2).p(2).border_b(1).border_color(t.border).child(div().w(20).rounded(2).bg(t.accent)).child(div().w(16).rounded(2).bg(t.raised)).child(div().w(16).rounded(2).bg(t.raised)))
+            .min_w(0)
+            .child(row().h(11).gap(2).p(2).overflow_hidden().border_b(1).border_color(t.border).child(div().w(20).rounded(2).bg(t.accent)).child(div().w(16).rounded(2).bg(t.raised)).child(div().w(16).rounded(2).bg(t.raised)))
             .child(row().flex_1().p(4).gap(3).child(term()).child(term())),
         );
     if (name === "terminals") {
@@ -1240,54 +1296,135 @@ export default class Settings extends View {
     return frame(col()).child(row().h(11).border_b(1).border_color(t.border)).child(row().flex_1().p(4).child(term()));
   }
 
+  pickerTile(t, selected) {
+    return v_flex().gap(4).p(3).rounded(8).border_2()
+      .border_color(selected ? t.accent : "#00000000")
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover));
+  }
+
+  layoutTitle(name) {
+    return this.layoutTitles?.[name] || (Object.hasOwn(LOOKS, name) ? LOOKS[name] : name);
+  }
+
+  layoutThumbnail(t, name, height) {
+    const preview = this.previews[name];
+    return div().w_full().h(height).overflow_hidden()
+      .child(preview ? image(preview).w_full().h(height).rounded(6).border_1().border_color(t.border) : this.preview(t, name));
+  }
+
+  layoutTile(t, name, selected, title) {
+    return this.pickerTile(t, selected)
+      .id(`st-l-${name}`)
+      .role("button")
+      .accessibility_label(selected ? `${title}, in use` : title)
+      .tooltip(title)
+      .on_click((_e, cx) => {
+        run("layout.switch", { name });
+        cx.notify();
+      });
+  }
+
   layoutPicker(t, cx) {
     const current = shared("layout") ?? "main";
     // Shipped looks in the welcome's order, then the person's own; new files show up by themselves.
     const shipped = Object.keys(LOOKS);
     const rank = (n) => (shipped.includes(n) ? shipped.indexOf(n) : shipped.length);
     const names = [...layouts()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-    if (names.join("\n") !== this.previewsOf) this.loadPreviews(names, cx);
-    return h_flex()
+    const details = names.includes(current) ? names : [...names, current];
+    if (details.join("\n") !== this.previewsOf) this.loadPreviews(details, cx);
+    const others = names.filter((name) => name !== current);
+    const title = layout()?.title?.trim() || this.layoutTitle(current);
+    const options = this.layoutOptionRows(t);
+    const active = h_flex().w_full().px(16).py(14).gap(16).items_center().flex_wrap()
+      .child(this.layoutTile(t, current, true, title).w(162).max_w_full().child(this.layoutThumbnail(t, current, 86)))
+      .child(v_flex().flex_grow(1).flex_basis(125).min_w(0).gap(5)
+        .child(h_flex().items_center().flex_wrap().gap(8)
+          .child(div().text_size(15).font_semibold().text_color(t.foreground).child(title))
+          .child(div().px(7).py(2).rounded(6).bg(t.hover).text_size(11).font_medium().text_color(t.accent).child("In use")))
+        .when(!options, (el) => el.child(div().text_size(12).text_color(t.muted).child("This layout has no options."))));
+    return v_flex().w_full().gap(26)
+      .child(this.group(t, "Layout", options ? [active, options] : [active]))
+      .when(others.length > 0, (el) => el.child(v_flex().w_full()
+        .child(this.heading(t, "Other layouts", others.length))
+        .child(h_flex().w_full().flex_wrap().gap(6)
+          .children(others.map((name) => {
+            const title = this.layoutTitle(name);
+            return this.layoutTile(t, name, false, title)
+              .w(98)
+              .max_w_full()
+              .child(this.layoutThumbnail(t, name, 50))
+              .child(div().w_full().truncate().text_size(12).text_color(t.muted).child(title));
+          })))));
+  }
+
+  layoutOptionRows(t) {
+    const shown = layout();
+    const entries = Object.entries(shown?.options ?? {}).filter(([, option]) => option.kind === "switch" || option.kind === "choice");
+    if (!entries.length) return null;
+
+    const name = shared("layout");
+    const title = shown.title?.trim() || this.layoutTitle(name);
+    const active = layoutOptions();
+    const change = (key, edit, cx) => this.change((p) => {
+      const layouts = p.layouts;
+      const previous = layouts && Object.hasOwn(layouts, name) ? layouts[name] : undefined;
+      const ensureMap = (object, path) => {
+        if (object !== undefined && (!object || typeof object !== "object" || Array.isArray(object)))
+          throw new Error(`${path} must be an object`);
+      };
+      ensureMap(layouts, "layouts");
+      ensureMap(previous, `layouts.${name}`);
+      const saved = previous && Object.hasOwn(previous, key) ? previous[key] : undefined;
+      p.layouts = { ...layouts, [name]: { ...previous, [key]: edit(saved) } };
+    }, cx);
+
+    const rows = entries.map(([key, option]) => {
+      const id = `st-opt-${key}`;
+      const value = Object.hasOwn(active, key) ? active[key] : option.default;
+      const choose = (value, cx) => change(key, () => value, cx);
+      const control = option.kind === "switch"
+        ? this.toggle(t, id, value, (_e, cx) => change(key, (saved) => !(typeof saved === "boolean" ? saved : option.default), cx))
+        : this.layoutOptionPicker(t, id, option.choices, value, choose);
+      return this.row(t, option.label, option.description, control, `layouts.${name}.${key}`);
+    });
+    // While searching, no options header over options that don't match.
+    if (this.filtering() && !rows.some(shows)) return null;
+    return v_flex()
       .w_full()
+      .child(h_flex().px(16).pt(10).gap(8).flex_wrap().items_center()
+        .child(div().text_size(12).font_medium().text_color(t.muted).child(`${title} options`))
+        .child(div().text_size(12).text_color(t.muted).child("Only affects this layout.")))
+      .child(this.rows(t, rows));
+  }
+
+  layoutOptionPicker(t, id, choices, selected, choose) {
+    return h_flex()
+      .max_w(256)
       .flex_wrap()
-      .gap(8)
+      .p(2)
+      .gap(2)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
       .children(
-        names.map((name) => {
-          const on = name === current;
-          return v_flex()
-            .id(`st-l-${name}`)
-            .w(124)
-            .gap(6)
-            .p(6)
-            .rounded(10)
-            .border_2()
-            .border_color(on ? t.accent : "#00000000")
-            .bg(on ? t.raised : "#00000000")
+        choices.map(({ value, label }, index) =>
+          div()
+            .id(`${id}-${index}`)
+            .max_w(240)
+            .truncate()
+            .tooltip(label)
+            .px(12)
+            .py(4)
+            .rounded(6)
+            .text_size(13)
             .cursor_pointer()
-            .hover((s) => s.bg(t.raised))
-            .on_click((_e, cx) => {
-              run("layout.switch", { name });
-              cx.notify();
-            })
-            .child(
-              div()
-                .h(62)
-                .w_full()
-                .overflow_hidden()
-                .child(
-                  this.previews[name]
-                    ? image(this.previews[name]).w_full().h(62).rounded(6).border_1().border_color(t.border)
-                    : this.preview(t, name),
-                ),
-            )
-            .child(
-              h_flex()
-                .gap(5)
-                .items_center()
-                .child(div().text_size(12.5).text_color(on ? t.foreground : t.muted).child(LOOKS[name] ?? name))
-                .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent))),
-            );
-        }),
+            .when(selected === value, (el) => el.bg(t.raised).text_color(t.foreground).border_1().border_color(t.border))
+            .when(selected !== value, (el) => el.text_color(t.muted).hover((s) => s.text_color(t.foreground)))
+            .on_click((_e, cx) => choose(value, cx))
+            .child(label),
+        ),
       );
   }
 
@@ -1550,20 +1687,21 @@ export default class Settings extends View {
         .child(h_flex().w(34).h(22).flex_none().p(3).gap(2).items_end().rounded(5).border_1().border_color(t.border).bg(c.background ?? t.background).children(["ansi1", "ansi2", "ansi3", "ansi4"].map((k) => div().w(4).h(4).rounded(2).bg(c[k] ?? t.dim))))
         .child(v_flex().min_w(0).child(div().text_size(11).text_color(on ? sel.text : t.dim).child(title)).child(div().truncate().text_size(13.5).text_color(on ? sel.text : t.foreground).when(on, (el) => el.font_semibold()).child(name.replace(/-/g, " ")))));
     };
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Theme"))
-      .child(this.row(t, "Appearance", "Light or dark, or as your system is now.", this.choicePicker(t, "st-ap", "appearance", APPEARANCES), "appearance"))
-      .child(this.plain(div().pt(12).pb(10).text_size(12.5).text_color(t.dim).child("For the layout you're in: each layout keeps its own light and dark theme.")))
-      .child(
-        h_flex()
-          .w_full()
-          .gap(8)
-          .child(tab("dark", "Dark theme", "Colours for the layout you're in, when dark.", s.theme_dark))
-          .child(tab("light", "Light theme", "Colours for the layout you're in, when light.", s.theme_light)),
-      )
+    const appearance = this.cardGroup(t, "Theme", () => [
+      this.row(t, "Appearance", "Light or dark, or as your system is now.", this.choicePicker(t, "st-ap", "appearance", APPEARANCES), "appearance"),
+    ], "For the layout you're in: each layout keeps its own light and dark theme.");
+    const tabs = [
+      tab("dark", "Dark theme", "Colours for the layout you're in, when dark.", s.theme_dark),
+      tab("light", "Light theme", "Colours for the layout you're in, when light.", s.theme_light),
+    ].filter(shows);
+    return this.stack([
+      appearance,
       // While searching, the tabs say what's picked; the grid is on the page.
-      .when(!this.words.length, (el) => el.child(this.themeGrid(t, all, sel)));
+      this.words.length && !tabs.length ? hidden() : v_flex()
+        .w_full()
+        .when(tabs.length > 0, (el) => el.child(h_flex().w_full().gap(8).children(tabs)))
+        .when(!this.words.length, (el) => el.child(this.themeGrid(t, all, sel))),
+    ]);
   }
 
   // The themes the shown slot can take that match the filter.
@@ -1769,7 +1907,8 @@ export default class Settings extends View {
     const open = this.picking === which;
     const trigger = div()
       .id(`st-f-${which}`)
-      .w(220)
+      .w(200)
+      .max_w_full()
       .px(12)
       .py(6)
       .rounded(7)
@@ -1848,36 +1987,29 @@ export default class Settings extends View {
   }
 
   layoutPage(t, cx) {
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Layout"))
-      .child(this.block("Layout", "The layout Herdr draws its window with.", "layout", this.layoutPicker(t, cx)))
-      .child(this.plain(div().h(18)))
-      .child(this.spacing(t, cx));
+    this.place.heading = "Layout";
+    const picker = this.block("Layout", "The layout Herdr draws its window with.", "layout", this.layoutPicker(t, cx));
+    // Searching, a matching layout option shows without the picker around it.
+    const options = !shows(picker) && this.layoutOptionRows(t);
+    return this.stack([options ? this.group(t, "Layout", [options]) : picker, this.spacing(t, cx)]);
   }
 
   windowPage(t) {
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Window"))
-      .child(this.row(t, "App icon", "The Dock's icon. An install from a checkout puts it on the app too.", this.iconPicker(t), "app_icon"))
-      .child(this.row(t, "Panel colours", settings().panels_in_use === "classic" && this.person.panel_colors !== "classic"
-        ? "This theme or layout keeps classic panels, so it has no sidebar shade."
-        : "Tinted takes each theme's own hue. Classic is plain grey with a darker sidebar, so it has no sidebar shade.", this.choicePicker(t, "st-pc", "panel_colors", PANEL_COLORS), "panel_colors"))
-      .when(this.person.panel_colors !== "classic" && settings().panels_in_use !== "classic", (el) =>
-        el.child(this.row(t, "Sidebar shade", "A shade darker sidebar on dark themes, while Herdr is the active window or always.", this.choicePicker(t, "st-ss", "sidebar_shade", SIDEBAR_SHADES), "sidebar_shade")),
-      )
-      .child(this.row(t, "Notification position", "Where toasts show. toast_offset in settings.json moves them in from the edges, to clear a status bar.", this.toastPositionPicker(t), ["toast_position", "toast_offset"]))
-      .child(this.row(t, "Notification time", "How long toasts stay up: errors and warnings stay longer than the rest. Until clicked keeps them until you click one. A toast that sets its own time, such as Copied, keeps it.", this.choicePicker(t, "st-td", "toast_duration", TOAST_DURATIONS, { now: this.person.toast_duration ?? "normal", write: writeOrDrop("toast_duration", "normal") }), "toast_duration"))
-      .child(this.row(t, "Notification design", "A toast's shape: a card, a one-line pill, terminal text, an outline over the window, a card with a big icon and buttons, or a banner across the window's top or bottom edge (the half of the position it's in), one at a time.", this.toastDesignPicker(t), "toast_design"))
-      .child(this.row(t, "Notification style", "How toasts stand off the window: Subtle sits closer to the panels, High contrast has a stronger border and text, Accent takes the theme's accent. A theme's own toast colours still win.", this.toastStylePicker(t), "toast_style"))
-      .when(toastTakes(this.person.toast_design).corners, (el) =>
-        el.child(this.row(t, "Notification corners", "Square, slightly rounded or rounded toasts.", this.choicePicker(t, "st-tr", "toast_corners", TOAST_CORNERS, { now: this.person.toast_corners ?? "rounded", write: writeOrDrop("toast_corners", "rounded") }), "toast_corners")),
-      )
-      .when(toastTakes(this.person.toast_design).mark, (el) =>
-        el.child(this.row(t, "Notification level mark", "What shows a toast's level: a stripe down its left side with a dot, the dot alone, or neither. A pill draws a dot for the stripe.", this.choicePicker(t, "st-tm", "toast_mark", TOAST_MARKS), "toast_mark")),
-      )
-      .child(
+    const takes = toastTakes(this.person.toast_design);
+    const shade = this.person.panel_colors !== "classic" && settings().panels_in_use !== "classic";
+    return this.stack([
+      this.cardGroup(t, "Window", () => [
+        this.row(t, "App icon", "The Dock's icon. An install from a checkout puts it on the app too.", this.iconPicker(t), "app_icon"),
+        this.row(t, "Panel colours", settings().panels_in_use === "classic" && this.person.panel_colors !== "classic"
+          ? "This theme or layout keeps classic panels, so it has no sidebar shade."
+          : "Tinted takes each theme's own hue. Classic is plain grey with a darker sidebar, so it has no sidebar shade.", this.choicePicker(t, "st-pc", "panel_colors", PANEL_COLORS), "panel_colors"),
+        ...(shade ? [this.row(t, "Sidebar shade", "A shade darker sidebar on dark themes, while Herdr is the active window or always.", this.choicePicker(t, "st-ss", "sidebar_shade", SIDEBAR_SHADES), "sidebar_shade")] : []),
+        this.row(t, "Notification position", "Where toasts show. toast_offset in settings.json moves them in from the edges, to clear a status bar.", this.toastPositionPicker(t), ["toast_position", "toast_offset"]),
+        this.row(t, "Notification time", "How long toasts stay up: errors and warnings stay longer than the rest. Until clicked keeps them until you click one. A toast that sets its own time, such as Copied, keeps it.", this.choicePicker(t, "st-td", "toast_duration", TOAST_DURATIONS, { now: this.person.toast_duration ?? "normal", write: writeOrDrop("toast_duration", "normal") }), "toast_duration"),
+        this.row(t, "Notification design", "A toast's shape: a card, a one-line pill, terminal text, an outline over the window, a card with a big icon and buttons, or a banner across the window's top or bottom edge (the half of the position it's in), one at a time.", this.toastDesignPicker(t), "toast_design"),
+        this.row(t, "Notification style", "How toasts stand off the window: Subtle sits closer to the panels, High contrast has a stronger border and text, Accent takes the theme's accent. A theme's own toast colours still win.", this.toastStylePicker(t), "toast_style"),
+        ...(takes.corners ? [this.row(t, "Notification corners", "Square, slightly rounded or rounded toasts.", this.choicePicker(t, "st-tr", "toast_corners", TOAST_CORNERS, { now: this.person.toast_corners ?? "rounded", write: writeOrDrop("toast_corners", "rounded") }), "toast_corners")] : []),
+        ...(takes.mark ? [this.row(t, "Notification level mark", "What shows a toast's level: a stripe down its left side with a dot, the dot alone, or neither. A pill draws a dot for the stripe.", this.choicePicker(t, "st-tm", "toast_mark", TOAST_MARKS), "toast_mark")] : []),
         this.row(
           t,
           "Notification countdown",
@@ -1890,11 +2022,12 @@ export default class Settings extends View {
           ),
           "toast_progress",
         ),
-      )
-      .child(this.plain(div().h(18)))
-      .child(this.heading(t, "Inactive window"))
-      .child(this.contrast(t, "unfocused_dim", "Dim when inactive", "Fades this far toward the background while Herdr isn't the active window."))
-      .child(this.row(t, "Dim", "The whole window, or only terminal text.", this.choicePicker(t, "st-ds", "unfocused_dim_scope", DIM_SCOPES), "unfocused_dim_scope"));
+      ]),
+      this.cardGroup(t, "Inactive window", () => [
+        this.contrast(t, "unfocused_dim", "Dim when inactive", "Fades this far toward the background while Herdr isn't the active window."),
+        this.row(t, "Dim", "The whole window, or only terminal text.", this.choicePicker(t, "st-ds", "unfocused_dim_scope", DIM_SCOPES), "unfocused_dim_scope"),
+      ]),
+    ]);
   }
 
   panes(t) {
@@ -1912,32 +2045,28 @@ export default class Settings extends View {
     };
     const [ms, msLess, msMore] = ranged("pane_motion_ms", PANE_MOTION_MS, PANE_MOTION_MS_DEFAULT, 20);
     const [most, mostLess, mostMore] = ranged("pane_motion_max_panes", PANE_MOTION_MAX, PANE_MOTION_MAX_DEFAULT, 1);
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Panes"))
-      .child(this.row(t, "New tabs arrange", "New tabs start in this arrangement: splits and closes arrange their panes again.", this.choicePicker(t, "st-da", "default_arrange", ARRANGES), "default_arrange"))
-      .child(
-        this.row(
-          t,
-          "Name panes automatically",
-          "A pane at a bare shell that nobody named shows two words of its own, such as hazy-inlet, the same every time. Renaming it starts from that name.",
-          this.toggle(t, "st-pane_auto_names", this.person.pane_auto_names === true, (_e, cx) =>
-            this.change((p) => {
-              if (p.pane_auto_names) delete p.pane_auto_names;
-              else p.pane_auto_names = true;
-            }, cx),
-          ),
-          "pane_auto_names",
+    return this.cardGroup(t, "Panes", () => [
+      this.row(t, "New tabs arrange", "New tabs start in this arrangement: splits and closes arrange their panes again.", this.choicePicker(t, "st-da", "default_arrange", ARRANGES), "default_arrange"),
+      this.row(
+        t,
+        "Name panes automatically",
+        "A pane at a bare shell that nobody named shows two words of its own, such as hazy-inlet, the same every time. Renaming it starts from that name.",
+        this.toggle(t, "st-pane_auto_names", this.person.pane_auto_names === true, (_e, cx) =>
+          this.change((p) => {
+            if (p.pane_auto_names) delete p.pane_auto_names;
+            else p.pane_auto_names = true;
+          }, cx),
         ),
-      )
-      .child(this.row(t, "Focus border", "The color around the pane you're typing in, where the layout draws it. From theme is the accent, or the theme's own focus color.", this.focusColorPicker(t), "colors.focus"))
-      .child(this.row(t, "Focus border width", "Layout keeps the layout's own width. Panes keep their size as the focus moves.", this.choicePicker(t, "st-fw", "focus_border_width", FOCUS_WIDTHS), "focus_border_width"))
-      .child(this.row(t, "Pane motion", "Basic slides the shown tab's panes to their new places as you arrange, swap, split or close them. Programs are resized once, as the panes land. Off while macOS Reduce motion is on.", this.choicePicker(t, "st-pm", "pane_motion", PANE_MOTIONS), "pane_motion"))
-      .when(motion, (el) =>
-        el
-          .child(this.row(t, "Slide time", "How long panes take to reach their new places.", this.stepper(t, "st-pane_motion_ms", `${ms} ms`, msLess, msMore), "pane_motion_ms"))
-          .child(this.row(t, "Most panes to slide", "With more panes than this moving, the new layout shows at once.", this.stepper(t, "st-pane_motion_max_panes", `${most}`, mostLess, mostMore), "pane_motion_max_panes")),
-      );
+        "pane_auto_names",
+      ),
+      this.row(t, "Focus border", "The color around the pane you're typing in, where the layout draws it. From theme is the accent, or the theme's own focus color.", this.focusColorPicker(t), "colors.focus"),
+      this.row(t, "Focus border width", "Layout keeps the layout's own width. Panes keep their size as the focus moves.", this.choicePicker(t, "st-fw", "focus_border_width", FOCUS_WIDTHS), "focus_border_width"),
+      this.row(t, "Pane motion", "Basic slides the shown tab's panes to their new places as you arrange, swap, split or close them. Programs are resized once, as the panes land. Off while macOS Reduce motion is on.", this.choicePicker(t, "st-pm", "pane_motion", PANE_MOTIONS), "pane_motion"),
+      ...(motion ? [
+        this.row(t, "Slide time", "How long panes take to reach their new places.", this.stepper(t, "st-pane_motion_ms", `${ms} ms`, msLess, msMore), "pane_motion_ms"),
+        this.row(t, "Most panes to slide", "With more panes than this moving, the new layout shows at once.", this.stepper(t, "st-pane_motion_max_panes", `${most}`, mostLess, mostMore), "pane_motion_max_panes"),
+      ] : []),
+    ]);
   }
 
   // Cursor effects: the trail (Off, When focus moves between carets, or that and the focused
@@ -1991,46 +2120,44 @@ export default class Settings extends View {
         else q[cellsKey] = pair[0] === pair[1] ? pair[0] : pair;
       }, cx);
     const cellsLabel = (n) => `${n} ${n === 1 ? "cell" : "cells"}`;
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Cursor effects"))
-      .when((on || pulse || shaped) && !this.filtering(), (el) => el.child(this.cursorPreview(t)))
-      .child(this.row(t, "Cursor style", "The cursor's shape in your terminals until a program sets its own, and again when it resets it. A pane without the focus shows a hollow box.", this.choicePicker(t, "st-cst", "cursor_style", CURSOR_STYLES), "cursor_style"))
-      .child(this.row(t, "Cursor trail", "A trail from one cursor to the next as the focus moves: between panes, and into and out of text fields such as the command palette or find. With Every jump, also as the cursor jumps in the pane or field you're typing in.", this.choicePicker(t, "st-ct", "cursor_trail", CURSOR_TRAILS), "cursor_trail"))
-      .when(on, (el) => el.child(this.row(t, "Trail style", "Comet: a glowing streak. Tail: the cursor stretched, as kitty does. Sweep: a block shrinking into the cursor. Warp: the cursor stretching and springing into place, after Neovide. Blaze: a flame-colored beam pulled into the cursor, after kitty; tapered, it narrows to a line.", this.choicePicker(t, "st-cs", "cursor_trail_style", TRAIL_STYLES), "cursor_trail_style")))
-      .when(on, (el) => el.child(this.row(t, "Particles", "Pixie dust: glittering particles shed along the trail's path, flying off, falling and fading, with any trail style.", this.choicePicker(t, "st-cp", "cursor_trail_particles", PARTICLES), "cursor_trail_particles")))
-      .when(on && (this.person.cursor_trail_style ?? "comet") === "tail", (el) =>
-        el.child(
-          this.row(
-            t,
-            "Motion blur",
-            "The tail smeared along its way between frames, so a fast move reads as one streak rather than hops.",
-            this.toggle(t, "st-cursor_trail_motion_blur", this.person.cursor_trail_motion_blur === true, (_e, cx) =>
-              this.change((p) => {
-                if (p.cursor_trail_motion_blur) delete p.cursor_trail_motion_blur;
-                else p.cursor_trail_motion_blur = true;
-              }, cx),
-            ),
-            "cursor_trail_motion_blur",
+    const tail = on && (this.person.cursor_trail_style ?? "comet") === "tail";
+    return this.cardGroup(t, "Cursor effects", () => [
+      ...((on || pulse || shaped) && !this.filtering() ? [this.cursorPreview(t)] : []),
+      this.row(t, "Cursor style", "The cursor's shape in your terminals until a program sets its own, and again when it resets it. A pane without the focus shows a hollow box.", this.choicePicker(t, "st-cst", "cursor_style", CURSOR_STYLES), "cursor_style"),
+      this.row(t, "Cursor trail", "A trail from one cursor to the next as the focus moves: between panes, and into and out of text fields such as the command palette or find. With Every jump, also as the cursor jumps in the pane or field you're typing in.", this.choicePicker(t, "st-ct", "cursor_trail", CURSOR_TRAILS), "cursor_trail"),
+      ...(on ? [
+        this.row(t, "Trail style", "Comet: a glowing streak. Tail: the cursor stretched, as kitty does. Sweep: a block shrinking into the cursor. Warp: the cursor stretching and springing into place, after Neovide. Blaze: a flame-colored beam pulled into the cursor, after kitty; tapered, it narrows to a line.", this.choicePicker(t, "st-cs", "cursor_trail_style", TRAIL_STYLES), "cursor_trail_style"),
+        this.row(t, "Particles", "Pixie dust: glittering particles shed along the trail's path, flying off, falling and fading, with any trail style.", this.choicePicker(t, "st-cp", "cursor_trail_particles", PARTICLES), "cursor_trail_particles"),
+      ] : []),
+      ...(tail ? [
+        this.row(
+          t,
+          "Motion blur",
+          "The tail smeared along its way between frames, so a fast move reads as one streak rather than hops.",
+          this.toggle(t, "st-cursor_trail_motion_blur", this.person.cursor_trail_motion_blur === true, (_e, cx) =>
+            this.change((p) => {
+              if (p.cursor_trail_motion_blur) delete p.cursor_trail_motion_blur;
+              else p.cursor_trail_motion_blur = true;
+            }, cx),
           ),
+          "cursor_trail_motion_blur",
         ),
-      )
-      .when(jumps, (el) =>
-        el
-          .child(this.row(t, "Settle time", "How long the program leaves the cursor still before a jump counts, so streaming output draws nothing until it pauses.", this.stepper(t, "st-cursor_trail_settle_ms", `${settle} ms`, settleLess, settleMore), "cursor_trail_settle_ms"))
-          .child(this.row(t, "Ignore moves across up to", "Moves of this many columns or fewer, and no more rows than below, from where the cursor last settled draw nothing, so typing never does, as in kitty. 0 draws every move.", this.stepper(t, "st-cursor_trail_min_cells_x", cellsLabel(cells[0]), cellStep(0, -1), cellStep(0, 1)), cellsKey))
-          .child(this.row(t, "Ignore moves down up to", "The same for rows: a move of more rows than this draws, however few columns it crosses.", this.stepper(t, "st-cursor_trail_min_cells_y", cellsLabel(cells[1]), cellStep(1, -1), cellStep(1, 1)), cellsKey))
-          .child(this.row(t, "While a program starts", "What a shell's or a command's output draws before its prompt. At the prompt: one trail from where it started to the prompt. Quiet: none. Every jump: a trail each time the output pauses.", this.choicePicker(t, "st-ctsu", "cursor_trail_startup", TRAIL_STARTUPS), "cursor_trail_startup")),
-      )
-      .child(this.row(t, "Arrival effect", "A pulse at the cursor as the focus lands in another pane or text field, with the trail or without it; with Every jump, also after a jump or a cursor shape change.", this.choicePicker(t, "st-ca", "cursor_arrival", ARRIVALS), "cursor_arrival"))
-      .when(pulse, (el) =>
-        el
-          .child(this.row(t, "Arrival size", "How far the pulse spreads, up to twice its usual reach. Off draws no pulse.", this.stepper(t, "st-cursor_arrival_size", times(arrivalSize), smaller, larger), "cursor_arrival_size"))
-          .child(this.row(t, "Arrival intensity", "How strongly the pulse is drawn: its opacity and, for a ring, how bold its stroke is. Off draws no pulse.", this.stepper(t, "st-cursor_arrival_intensity", times(arrivalIntensity), fainter, stronger), "cursor_arrival_intensity")),
-      )
-      .when(on || pulse, (el) =>
-        el.child(this.row(t, "Effect time", "How long the trail and the pulse take.", this.stepper(t, "st-cursor_trail_duration_ms", `${ms} ms`, (_e, cx) => step(-20, cx), (_e, cx) => step(20, cx)), "cursor_trail_duration_ms")),
-      );
+      ] : []),
+      ...(jumps ? [
+        this.row(t, "Settle time", "How long the program leaves the cursor still before a jump counts, so streaming output draws nothing until it pauses.", this.stepper(t, "st-cursor_trail_settle_ms", `${settle} ms`, settleLess, settleMore), "cursor_trail_settle_ms"),
+        this.row(t, "Ignore moves across up to", "Moves of this many columns or fewer, and no more rows than below, from where the cursor last settled draw nothing, so typing never does, as in kitty. 0 draws every move.", this.stepper(t, "st-cursor_trail_min_cells_x", cellsLabel(cells[0]), cellStep(0, -1), cellStep(0, 1)), cellsKey),
+        this.row(t, "Ignore moves down up to", "The same for rows: a move of more rows than this draws, however few columns it crosses.", this.stepper(t, "st-cursor_trail_min_cells_y", cellsLabel(cells[1]), cellStep(1, -1), cellStep(1, 1)), cellsKey),
+        this.row(t, "While a program starts", "What a shell's or a command's output draws before its prompt. At the prompt: one trail from where it started to the prompt. Quiet: none. Every jump: a trail each time the output pauses.", this.choicePicker(t, "st-ctsu", "cursor_trail_startup", TRAIL_STARTUPS), "cursor_trail_startup"),
+      ] : []),
+      this.row(t, "Arrival effect", "A pulse at the cursor as the focus lands in another pane or text field, with the trail or without it; with Every jump, also after a jump or a cursor shape change.", this.choicePicker(t, "st-ca", "cursor_arrival", ARRIVALS), "cursor_arrival"),
+      ...(pulse ? [
+        this.row(t, "Arrival size", "How far the pulse spreads, up to twice its usual reach. Off draws no pulse.", this.stepper(t, "st-cursor_arrival_size", times(arrivalSize), smaller, larger), "cursor_arrival_size"),
+        this.row(t, "Arrival intensity", "How strongly the pulse is drawn: its opacity and, for a ring, how bold its stroke is. Off draws no pulse.", this.stepper(t, "st-cursor_arrival_intensity", times(arrivalIntensity), fainter, stronger), "cursor_arrival_intensity"),
+      ] : []),
+      ...(on || pulse ? [
+        this.row(t, "Effect time", "How long the trail and the pulse take.", this.stepper(t, "st-cursor_trail_duration_ms", `${ms} ms`, (_e, cx) => step(-20, cx), (_e, cx) => step(20, cx)), "cursor_trail_duration_ms"),
+      ] : []),
+    ]);
   }
 
   // While an effect is on: Herdr's stand-in terminal, where a click moves the cursor and
@@ -2039,20 +2166,17 @@ export default class Settings extends View {
     return v_flex()
       .id("st-cursor-preview")
       .w_full()
+      .px(16)
+      .py(12)
       .gap(6)
-      .pb(12)
-      .border_b(1)
-      .border_color(t.border)
       .child(CursorPreview.new("cursor-effects", {}))
-      .child(div().text_size(12).text_color(t.dim).child("Try it: click a cell and the cursor jumps there with your trail and pulse."));
+      .child(div().text_size(12).text_color(t.muted).child("Try it: click a cell and the cursor jumps there with your trail and pulse."));
   }
 
   activity(t) {
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Agents"))
-      .child(this.row(t, "Working spinner", "What spins while an agent works: in pane headers, tabs, the agents list, the picker and peeks.", this.spinnerPicker(t), "working_spinner"))
-      .child(
+    return this.stack([
+      this.cardGroup(t, "Agents", () => [
+        this.row(t, "Working spinner", "What spins while an agent works: in pane headers, tabs, the agents list, the picker and peeks.", this.spinnerPicker(t), "working_spinner"),
         this.row(
           t,
           "Sub-agents",
@@ -2060,8 +2184,6 @@ export default class Settings extends View {
           this.choicePicker(t, "st-sa", "agents_subagents", AGENTS_SUBAGENTS),
           "agents_subagents",
         ),
-      )
-      .child(
         this.row(
           t,
           "Sub-agent click",
@@ -2069,10 +2191,8 @@ export default class Settings extends View {
           this.choicePicker(t, "st-sc", "agents_subagent_click", AGENTS_SUBAGENT_CLICK),
           "agents_subagent_click",
         ),
-      )
-      .child(this.plain(div().h(18)))
-      .child(this.heading(t, "After a restart"))
-      .child(
+      ]),
+      this.cardGroup(t, "After a restart", () => [
         this.row(
           t,
           "Resume agents after restart",
@@ -2080,7 +2200,8 @@ export default class Settings extends View {
           this.choicePicker(t, "st-ra", "resume_agents", RESUME_AGENTS),
           "resume_agents",
         ),
-      );
+      ]),
+    ]);
   }
 
   // Mods ----------------------------------------------------------------
@@ -2089,13 +2210,11 @@ export default class Settings extends View {
   modPage(t, mod) {
     const m = MOD_SCHEMAS.find((m) => m.mod === mod);
     if (!m) return div();
-    return v_flex()
-      .w_full()
-      .children(
-        Object.entries(m.settings).map(([key, spec]) =>
-          this.row(t, spec.title ?? key, spec.description ?? "", this.modControl(t, mod, key, spec), `${mod}.${key}`),
-        ),
-      );
+    return this.cardGroup(t, m.title ?? mod, () =>
+      Object.entries(m.settings).map(([key, spec]) =>
+        this.row(t, spec.title ?? key, spec.description ?? "", this.modControl(t, mod, key, spec), `${mod}.${key}`),
+      ),
+    );
   }
 
   // The control a mod setting's schema asks for, using the window's own pieces.
@@ -2318,68 +2437,60 @@ export default class Settings extends View {
         else q.font_weight_bold = next;
       }, cx);
     const fontRow = (which, sizeKey, title, family, def, sizeNow) =>
-      v_flex()
-        .w_full()
-        .child(
+      this.row(
+        t,
+        title,
+        own(which, family, def) ? "This layout sets its own; yours shows in the others." : null,
+        h_flex()
+          .max_w_full()
+          .flex_wrap()
+          .gap(8)
+          .items_center()
+          .child(this.fontButton(t, which, family, def))
+          // The panels' text follows zoom: they size their rows to it.
+          .when(Boolean(sizeKey), (el) => el.child(this.stepper(t, `st-${sizeKey}`, `${Math.round(sizeNow)}`, (_e, cx) => size(sizeKey, sizeNow, -1, cx), (_e, cx) => size(sizeKey, sizeNow, 1, cx)))),
+        [which, sizeKey],
+      );
+    // At whole-point steps, the terminals' text size in points.
+    const zoomShown = s.zoom_step === "point" ? `${Math.round(s.font_size * s.zoom * 10) / 10} pt` : `${Math.round(s.zoom * 100)}%`;
+    switch (page) {
+      case "zoom":
+        return this.cardGroup(t, "Size", () => [
           this.row(
             t,
-            title,
-            own(which, family, def) ? "This layout sets its own; yours shows in the others." : null,
+            "Zoom",
+            "Everything: terminals, panels, text.",
             h_flex()
               .gap(8)
               .items_center()
-              .child(this.fontButton(t, which, family, def))
-              // The panels' text follows zoom: they size their rows to it.
-              .when(Boolean(sizeKey), (el) => el.child(this.stepper(t, `st-${sizeKey}`, `${Math.round(sizeNow)}`, (_e, cx) => size(sizeKey, sizeNow, -1, cx), (_e, cx) => size(sizeKey, sizeNow, 1, cx)))),
-            [which, sizeKey],
+              .child(this.stepper(t, "st-zoom", zoomShown, () => run("app.zoom_out"), () => run("app.zoom_in")))
+              .child(this.button(t, "st-zoom-reset", "Reset", () => run("app.zoom_reset"))),
+            "zoom",
           ),
-        );
-    // At whole-point steps, the terminals' text size in points.
-    const zoomShown = s.zoom_step === "point" ? `${Math.round(s.font_size * s.zoom * 10) / 10} pt` : `${Math.round(s.zoom * 100)}%`;
-    const el = v_flex().w_full();
-    switch (page) {
-      case "zoom":
-        return el
-          .child(this.heading(t, "Size"))
-          .child(
-            this.row(
-              t,
-              "Zoom",
-              "Everything: terminals, panels, text.",
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(this.stepper(t, "st-zoom", zoomShown, () => run("app.zoom_out"), () => run("app.zoom_in")))
-                .child(this.button(t, "st-zoom-reset", "Reset", () => run("app.zoom_reset"))),
-              "zoom",
+          this.row(t, "Zoom steps", "Whole points move the terminals' text a point at a time, as Ghostty does; the panels scale with it.", this.choicePicker(t, "st-zs", "zoom_step", ZOOM_STEPS), "zoom_step"),
+          this.row(
+            t,
+            "Pane zoom keys",
+            `${window()?.platform === "macos" ? "Ctrl = and Ctrl − (Ctrl 0 resets)" : "Keys bound to pane.zoom_text_in, _out and _reset in keys.json"} zoom only the focused terminal's text, in zoom steps, on top of Zoom. Off, those keys reach the program.`,
+            this.toggle(t, "st-pane_zoom_keys", s.pane_zoom_keys !== false, (_e, cx) =>
+              this.change((q) => {
+                if (s.pane_zoom_keys !== false) q.pane_zoom_keys = false;
+                else delete q.pane_zoom_keys;
+              }, cx),
             ),
-          )
-          .child(this.row(t, "Zoom steps", "Whole points move the terminals' text a point at a time, as Ghostty does; the panels scale with it.", this.choicePicker(t, "st-zs", "zoom_step", ZOOM_STEPS), "zoom_step"))
-          .child(
-            this.row(
-              t,
-              "Pane zoom keys",
-              `${window()?.platform === "macos" ? "Ctrl = and Ctrl − (Ctrl 0 resets)" : "Keys bound to pane.zoom_text_in, _out and _reset in keys.json"} zoom only the focused terminal's text, in zoom steps, on top of Zoom. Off, those keys reach the program.`,
-              this.toggle(t, "st-pane_zoom_keys", s.pane_zoom_keys !== false, (_e, cx) =>
-                this.change((q) => {
-                  if (s.pane_zoom_keys !== false) q.pane_zoom_keys = false;
-                  else delete q.pane_zoom_keys;
-                }, cx),
-              ),
-              "pane_zoom_keys",
-            ),
-          )
-          .child(this.row(t, "Interface zoom", "Panels, tabs and popups, on top of zoom. Terminals keep their size.", scaleStepper("ui_zoom", s.ui_zoom), "ui_zoom"))
-          .child(this.row(t, "Interface text size", "The panels' text only: spacing and icons keep their size.", scaleStepper("ui_text_scale", s.ui_text_scale), "ui_text_scale"));
+            "pane_zoom_keys",
+          ),
+          this.row(t, "Interface zoom", "Panels, tabs and popups, on top of zoom. Terminals keep their size.", scaleStepper("ui_zoom", s.ui_zoom), "ui_zoom"),
+          this.row(t, "Interface text size", "The panels' text only: spacing and icons keep their size.", scaleStepper("ui_text_scale", s.ui_text_scale), "ui_text_scale"),
+        ]);
       case "fonts":
-        return el
-          .child(this.heading(t, "Interface text"))
-          .child(fontRow("ui_font", null, "Interface font", s.ui_font_family, DEFAULT_UI_FONT))
-          .child(this.row(t, "Interface font weight", "Panels, tabs and popups. Bold text stays as much bolder; terminals keep theirs.", this.stepper(t, "st-ui_font_weight", `${uiWeight}`, (_e, cx) => uiWeightStep(-25, cx), (_e, cx) => uiWeightStep(25, cx)), "ui_font_weight"))
-          .child(this.plain(div().h(18)))
-          .child(this.heading(t, "Terminal text"))
-          .child(fontRow("font", "font_size", "Font", s.font_family, DEFAULT_FONT, s.font_size))
-          .child(
+        return this.stack([
+          this.cardGroup(t, "Interface text", () => [
+            fontRow("ui_font", null, "Interface font", s.ui_font_family, DEFAULT_UI_FONT),
+            this.row(t, "Interface font weight", "Panels, tabs and popups. Bold text stays as much bolder; terminals keep theirs.", this.stepper(t, "st-ui_font_weight", `${uiWeight}`, (_e, cx) => uiWeightStep(-25, cx), (_e, cx) => uiWeightStep(25, cx)), "ui_font_weight"),
+          ]),
+          this.cardGroup(t, "Terminal text", () => [
+            fontRow("font", "font_size", "Font", s.font_family, DEFAULT_FONT, s.font_size),
             this.row(
               t,
               "Weight",
@@ -2387,8 +2498,6 @@ export default class Settings extends View {
               this.stepper(t, "st-font_weight", `${s.font_weight}`, (_e, cx) => step("font_weight", s.font_weight, -25, 100, 900, cx), (_e, cx) => step("font_weight", s.font_weight, 25, 100, 900, cx)),
               "font_weight",
             ),
-          )
-          .child(
             this.row(
               t,
               "Bold weight",
@@ -2396,8 +2505,6 @@ export default class Settings extends View {
               this.stepper(t, "st-font_weight_bold", `${bold}`, (_e, cx) => boldStep(-25, cx), (_e, cx) => boldStep(25, cx)),
               "font_weight_bold",
             ),
-          )
-          .child(
             this.row(
               t,
               "Ligatures",
@@ -2410,53 +2517,50 @@ export default class Settings extends View {
               ),
               "font_ligatures",
             ),
-          );
+          ]),
+        ]);
       case "grid":
-        return el
-          .child(this.heading(t, "Terminal grid"))
-          .child(
-            this.row(
-              t,
-              "Line height",
-              Math.abs((p.terminal_line_height ?? p.line_height ?? 1.15) - s.terminal_line_height) > 0.001 ? "This layout sets its own; yours shows in the others." : "Row height, as a multiple of the font's height.",
-              this.stepper(t, "st-line_height", fraction(s.terminal_line_height), (_e, cx) => lineStep(-0.05, cx), (_e, cx) => lineStep(0.05, cx)),
-              "terminal_line_height",
-            ),
-          )
-          .child(
-            this.row(
-              t,
-              "Scroll speed",
-              ownFraction("terminal_scroll_speed", s.terminal_scroll_speed, 1) ? "This layout sets its own; yours shows in the others." : "Wheel and trackpad scrolling, mouse reports to programs included.",
-              this.stepper(t, "st-terminal_scroll_speed", `${Math.round(s.terminal_scroll_speed * 100)}%`, (_e, cx) => scrollStep(-0.1, cx), (_e, cx) => scrollStep(0.1, cx)),
-              "terminal_scroll_speed",
-            ),
-          )
-          .child(
-            this.row(
-              t,
-              "Cell width",
-              ownFraction("terminal_cell_width", s.terminal_cell_width, 1) ? "This layout sets its own; yours shows in the others." : "Column width, as Ghostty's adjust-cell-width (95% is -5%; Ghostty's very cells when cells snap to the nearest pixel). Letters are placed in their cells as Ghostty places them.",
-              this.stepper(t, "st-terminal_cell_width", `${Math.round(s.terminal_cell_width * 100)}%`, (_e, cx) => cellWidthStep(-0.05, cx), (_e, cx) => cellWidthStep(0.05, cx)),
-              "terminal_cell_width",
-            ),
-          )
-          .child(this.row(t, "Cell rounding", "Nearest keeps cells and rows within half a pixel of the font's size; Outward rounds cells down and rows up.", this.choicePicker(t, "st-cr", "cell_rounding", CELL_ROUNDINGS), "cell_rounding"));
+        return this.cardGroup(t, "Terminal grid", () => [
+          this.row(
+            t,
+            "Line height",
+            Math.abs((p.terminal_line_height ?? p.line_height ?? 1.15) - s.terminal_line_height) > 0.001 ? "This layout sets its own; yours shows in the others." : "Row height, as a multiple of the font's height.",
+            this.stepper(t, "st-line_height", fraction(s.terminal_line_height), (_e, cx) => lineStep(-0.05, cx), (_e, cx) => lineStep(0.05, cx)),
+            "terminal_line_height",
+          ),
+          this.row(
+            t,
+            "Scroll speed",
+            ownFraction("terminal_scroll_speed", s.terminal_scroll_speed, 1) ? "This layout sets its own; yours shows in the others." : "Wheel and trackpad scrolling, mouse reports to programs included.",
+            this.stepper(t, "st-terminal_scroll_speed", `${Math.round(s.terminal_scroll_speed * 100)}%`, (_e, cx) => scrollStep(-0.1, cx), (_e, cx) => scrollStep(0.1, cx)),
+            "terminal_scroll_speed",
+          ),
+          this.row(
+            t,
+            "Cell width",
+            ownFraction("terminal_cell_width", s.terminal_cell_width, 1) ? "This layout sets its own; yours shows in the others." : "Column width, as Ghostty's adjust-cell-width (95% is -5%; Ghostty's very cells when cells snap to the nearest pixel). Letters are placed in their cells as Ghostty places them.",
+            this.stepper(t, "st-terminal_cell_width", `${Math.round(s.terminal_cell_width * 100)}%`, (_e, cx) => cellWidthStep(-0.05, cx), (_e, cx) => cellWidthStep(0.05, cx)),
+            "terminal_cell_width",
+          ),
+          this.row(t, "Cell rounding", "Nearest keeps cells and rows within half a pixel of the font's size; Outward rounds cells down and rows up.", this.choicePicker(t, "st-cr", "cell_rounding", CELL_ROUNDINGS), "cell_rounding"),
+        ]);
       default:
-        return el
-          .child(this.heading(t, "Interface text"))
-          .child(this.thicken(t, "ui_font_thicken", "Thicken interface text", "Panels, tabs and popups as heavy whatever their color (On), or unsmoothed (Off). Terminals follow their own."))
-          .child(this.contrast(t, "ui_text_contrast", "Interface contrast", "Crisper edges on the panels' text, at the same weight. Terminals follow their own."))
-          .child(this.row(t, "Interface text smoothing", "Trial. Subpixel colors each edge by your display's stripes, on 1x displays; others stay grayscale.", this.choicePicker(t, "st-uitr", "ui_text_rendering", TEXT_RENDERINGS), "ui_text_rendering"))
-          .child(this.plain(div().h(18)))
-          .child(this.heading(t, "Terminal text"))
-          .child(this.thicken(t, "font_thicken", "Thicken", "Terminal text as heavy whatever its color (On), as Ghostty's font-thicken does, or unsmoothed (Off)."))
-          .child(this.contrast(t, "text_contrast", "Contrast", "Crisper edges on terminal text, at the same weight."))
-          .child(this.contrast(t, "faint_opacity", "Faint text", "How opaque dim (faint) terminal text draws. 0.5, as Ghostty's faint-opacity.", 0.5))
-          .child(this.row(t, "Text smoothing", "Trial. Subpixel colors each edge by your display's stripes, on 1x displays; others stay grayscale.", this.choicePicker(t, "st-tr", "text_rendering", TEXT_RENDERINGS), "text_rendering"))
-          .when(this.person.text_rendering === "subpixel" || this.person.ui_text_rendering === "subpixel", (el) =>
-            el.child(this.row(t, "Subpixel order", "Your display's color stripes, left to right. Most are RGB.", this.choicePicker(t, "st-so", "subpixel_order", SUBPIXEL_ORDERS), "subpixel_order")),
-          );
+        return this.stack([
+          this.cardGroup(t, "Interface text", () => [
+            ...this.thicken(t, "ui_font_thicken", "Thicken interface text", "Panels, tabs and popups as heavy whatever their color (On), or unsmoothed (Off). Terminals follow their own."),
+            this.contrast(t, "ui_text_contrast", "Interface contrast", "Crisper edges on the panels' text, at the same weight. Terminals follow their own."),
+            this.row(t, "Interface text smoothing", "Trial. Subpixel colors each edge by your display's stripes, on 1x displays; others stay grayscale.", this.choicePicker(t, "st-uitr", "ui_text_rendering", TEXT_RENDERINGS), "ui_text_rendering"),
+          ]),
+          this.cardGroup(t, "Terminal text", () => [
+            ...this.thicken(t, "font_thicken", "Thicken", "Terminal text as heavy whatever its color (On), as Ghostty's font-thicken does, or unsmoothed (Off)."),
+            this.contrast(t, "text_contrast", "Contrast", "Crisper edges on terminal text, at the same weight."),
+            this.contrast(t, "faint_opacity", "Faint text", "How opaque dim (faint) terminal text draws. 0.5, as Ghostty's faint-opacity.", 0.5),
+            this.row(t, "Text smoothing", "Trial. Subpixel colors each edge by your display's stripes, on 1x displays; others stay grayscale.", this.choicePicker(t, "st-tr", "text_rendering", TEXT_RENDERINGS), "text_rendering"),
+            ...(this.person.text_rendering === "subpixel" || this.person.ui_text_rendering === "subpixel"
+              ? [this.row(t, "Subpixel order", "Your display's color stripes, left to right. Most are RGB.", this.choicePicker(t, "st-so", "subpixel_order", SUBPIXEL_ORDERS), "subpixel_order")]
+              : []),
+          ]),
+        ]);
     }
   }
 
@@ -2473,16 +2577,16 @@ export default class Settings extends View {
         cx.notify();
       });
     }
-    const box = v_flex().w_full().child(this.heading(t, "Spacing"));
-    const note = (text) => this.plain(div().pt(10).text_size(12.5).line_height("18px").text_color(t.dim).child(text));
+    const box = (rows, caption) => this.cardGroup(t, "Spacing", rows, caption);
+    const note = (text) => this.plain(div().w_full().px(16).py(12).text_size(12).line_height("17px").text_color(t.muted).child(text));
     // layoutSpacing(), not layout(): this redraws when spacing changes, not on
     // every resize or click on the layout.
     const shown = layoutSpacing();
     const s = spacingOf(shown);
-    if (!s) return box.child(note("This layout shows no tab's panes."));
+    if (!s) return box(() => [note("This layout shows no tab's panes.")]);
     // Herdr refuses layout.spacing while the file doesn't parse: no steppers then.
-    if (this.layoutFile?.name !== name) return box;
-    if (!this.layoutFile.tree && !this.layoutFile.missing) return box.child(note(`layouts/${name}.json can't be read or has errors: fix it to change spacing.`));
+    if (this.layoutFile?.name !== name) return box(() => []);
+    if (!this.layoutFile.tree && !this.layoutFile.missing) return box(() => [note(`layouts/${name}.json can't be read or has errors: fix it to change spacing.`)]);
     // A step not yet in layoutSpacing() (layout.spacing applies after this returns):
     // the next step counts from it, so quick clicks each move one. Steps
     // belong to the layout they were made on.
@@ -2530,30 +2634,23 @@ export default class Settings extends View {
       s.pane_gap === null ? "doesn't frame its panes, so they have no gap to set" : null,
       s.area_gap === null ? "has no row or column around its panes, so their container has no spacing to set" : null,
     ].filter(Boolean);
-    return box
-      .children(
-        [
-          px("pane_gap", "Pane gap", "Space between a tab's panes."),
-          px("area_padding", "Pane container padding", "Padding inside the row or column the panes sit in: sides, then top and bottom."),
-          px("area_gap", "Pane container gap", "Space between the panes and what sits beside them in that row or column."),
-        ].filter(Boolean),
-      )
-      .child(
-        this.row(
-          t,
-          "Terminal padding",
-          "Space between a terminal's edge and its text: sides, then top and bottom.",
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(steps("st-sp-terminal_padding-x", x, axis(0)))
-            .child(steps("st-sp-terminal_padding-y", y, axis(1)))
-            .when(Boolean(tr), (el) => el.child(tr)),
-          "layout.spacing.terminal_padding",
-        ),
-      )
-      .children(missing.map((m) => note(`This layout ${m}.`)))
-      .child(note("For the layout you're in. Its file stays as written; a later edit of the same value there wins."));
+    return box(() => [
+      px("pane_gap", "Pane gap", "Space between a tab's panes."),
+      px("area_padding", "Pane container padding", "Padding inside the row or column the panes sit in: sides, then top and bottom."),
+      px("area_gap", "Pane container gap", "Space between the panes and what sits beside them in that row or column."),
+      this.row(
+        t,
+        "Terminal padding",
+        "Space between a terminal's edge and its text: sides, then top and bottom.",
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(steps("st-sp-terminal_padding-x", x, axis(0)))
+          .child(steps("st-sp-terminal_padding-y", y, axis(1)))
+          .when(Boolean(tr), (el) => el.child(tr)),
+        "layout.spacing.terminal_padding",
+      ),
+    ].filter(Boolean), [...missing.map((m) => `This layout ${m}.`), "For the layout you're in. Its file stays as written; a later edit of the same value there wins."].join(" "));
   }
 
   // Font thickening (`key` is font_thicken for terminals, ui_font_thicken for
@@ -2572,12 +2669,10 @@ export default class Settings extends View {
         if (next === 255) delete q[strengthKey];
         else q[strengthKey] = next;
       }, cx);
-    return v_flex()
-      .w_full()
-      .child(this.row(t, label, hint, this.choicePicker(t, `st-${key}`, key, THICKENS), key))
-      .when(on, (el) =>
-        el.child(this.row(t, "Thicken strength", "Like Ghostty's font-thicken-strength; 0 to 96 look the same.", this.stepper(t, `st-${strengthKey}`, `${strength}`, (_e, cx) => go(-16, cx), (_e, cx) => go(16, cx)), strengthKey)),
-      );
+    return [
+      this.row(t, label, hint, this.choicePicker(t, `st-${key}`, key, THICKENS), key),
+      ...(on ? [this.row(t, "Thicken strength", "Like Ghostty's font-thicken-strength; 0 to 96 look the same.", this.stepper(t, `st-${strengthKey}`, `${strength}`, (_e, cx) => go(-16, cx), (_e, cx) => go(16, cx)), strengthKey)] : []),
+    ];
   }
 
   // A fraction (text_contrast for terminals, ui_text_contrast for the panels,
@@ -2607,40 +2702,33 @@ export default class Settings extends View {
         if (next === 150) delete q.focus_follows_mouse_delay_ms;
         else q.focus_follows_mouse_delay_ms = next;
       }, cx);
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Mouse"))
-      .child(
-        this.row(
-          t,
-          "Focus follows mouse",
-          "Resting the pointer on a terminal pane focuses it. Keys you press keep their pane until the pointer moves.",
-          this.toggle(t, "st-focus_follows_mouse", on, (_e, cx) =>
-            this.change((q) => {
-              if (q.focus_follows_mouse) delete q.focus_follows_mouse;
-              else q.focus_follows_mouse = true;
-            }, cx),
-          ),
-          "focus_follows_mouse",
+    return this.cardGroup(t, "Mouse", () => [
+      this.row(
+        t,
+        "Focus follows mouse",
+        "Resting the pointer on a terminal pane focuses it. Keys you press keep their pane until the pointer moves.",
+        this.toggle(t, "st-focus_follows_mouse", on, (_e, cx) =>
+          this.change((q) => {
+            if (q.focus_follows_mouse) delete q.focus_follows_mouse;
+            else q.focus_follows_mouse = true;
+          }, cx),
         ),
-      )
-      .when(on, (el) =>
-        el.child(this.row(t, "Focus delay", "How long the pointer rests on a pane first.", this.stepper(t, "st-focus_follows_mouse_delay_ms", `${ms} ms`, (_e, cx) => delay(-50, cx), (_e, cx) => delay(50, cx)), "focus_follows_mouse_delay_ms")),
-      )
-      .child(
-        this.row(
-          t,
-          "Copy on select",
-          "Text you select in a terminal with the mouse goes to the clipboard as you let go. Off, copy it yourself.",
-          this.toggle(t, "st-copy_on_select", copies, (_e, cx) =>
-            this.change((q) => {
-              if (q.copy_on_select === false) delete q.copy_on_select;
-              else q.copy_on_select = false;
-            }, cx),
-          ),
-          "copy_on_select",
+        "focus_follows_mouse",
+      ),
+      ...(on ? [this.row(t, "Focus delay", "How long the pointer rests on a pane first.", this.stepper(t, "st-focus_follows_mouse_delay_ms", `${ms} ms`, (_e, cx) => delay(-50, cx), (_e, cx) => delay(50, cx)), "focus_follows_mouse_delay_ms")] : []),
+      this.row(
+        t,
+        "Copy on select",
+        "Text you select in a terminal with the mouse goes to the clipboard as you let go. Off, copy it yourself.",
+        this.toggle(t, "st-copy_on_select", copies, (_e, cx) =>
+          this.change((q) => {
+            if (q.copy_on_select === false) delete q.copy_on_select;
+            else q.copy_on_select = false;
+          }, cx),
         ),
-      );
+        "copy_on_select",
+      ),
+    ]);
   }
 
   keyboard(t) {
@@ -2651,25 +2739,26 @@ export default class Settings extends View {
       ["left", "Left Option is Alt"],
       ["right", "Right Option is Alt"],
     ];
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Option key"))
-      .child(this.plain(div().pb(12).text_size(13).text_color(t.dim).child("Use Option for terminal shortcuts or to type accents and special characters.")))
-      .child(this.block("Option key", "Use Option for terminal shortcuts (Alt) or to type accents and special characters. Keyboard.", "option_as_alt", v_flex().w_full().children(choices.map(([value, label]) => {
+    return this.cardGroup(t, "Option key", () => {
+      const rows = this.block("Option key", "Use Option for terminal shortcuts (Alt) or to type accents and special characters. Keyboard.", "option_as_alt", choices.map(([value, label], i) => {
         const on = (this.person.option_as_alt ?? "auto") === value;
         return h_flex()
           .id(`st-option-${value}`)
           .gap(10)
-          .px(12)
-          .py(10)
-          .rounded(7)
+          .min_h(52)
+          .px(16)
+          .py(12)
           .items_center()
+          .when(i === 0, (el) => el.rounded_t(10))
+          .when(i === choices.length - 1, (el) => el.rounded_b(10))
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.change((p) => { p.option_as_alt = value; }, cx))
           .child(div().text_color(on ? t.accent : t.muted).child(on ? "◉" : "○"))
-          .child(div().text_size(14).text_color(t.foreground).child(label));
-      }))));
+          .child(div().text_size(13.5).text_color(t.foreground).child(label));
+      }));
+      return shows(rows) ? rows : [];
+    }, "Use Option for terminal shortcuts or to type accents and special characters.");
   }
 
   // Machines -------------------------------------------------------------
@@ -2746,7 +2835,7 @@ export default class Settings extends View {
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
-    const controls = h_flex().gap(6).items_center();
+    const controls = h_flex().max_w_full().flex_wrap().gap(6).items_center();
     if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : "Removing…"));
     else {
       if (this.olderCore(m.version, localVersion)) controls.child(this.button(t, `st-m-update-${m.name}`, "Update", (_e, cx) => this.machineAction(m.name, "update", cx)));
@@ -2763,12 +2852,12 @@ export default class Settings extends View {
         }));
       }
     }
-    const row = v_flex().w_full().py(12).gap(8).border_b(1).border_color(t.border)
-      .child(h_flex().gap(10).items_center()
+    const row = v_flex().w_full().min_h(52).px(16).py(12).gap(8)
+      .child(h_flex().gap(10).items_center().flex_wrap()
         .child(div().w(7).h(7).flex_none().rounded(4).bg(color))
-        .child(v_flex().flex_1().min_w(0).gap(3)
-          .child(div().text_size(14).text_color(t.foreground).child(m.name))
-          .child(div().text_size(12.5).text_color(t.dim).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
+        .child(v_flex().flex_grow(1).flex_basis(130).min_w(0).gap(3)
+          .child(div().text_size(13.5).text_color(t.foreground).child(m.name))
+          .child(div().text_size(12).line_height("17px").text_color(t.muted).child(`${m.target ?? ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
         .when(m.keeps_running_after_logout === false, el => el.child(div().id(`st-m-logout-${m.name}`)
           .text_color(t.blocked).cursor_pointer().tooltip("Agents stop when you disconnect. Click for the fix.")
           .on_click(() => run("mod.open", { name: "machine-add" })).child("⚠")))
@@ -2803,16 +2892,20 @@ export default class Settings extends View {
 
   machines(t) {
     const version = updates().core.version;
-    return v_flex().w_full()
-      .child(this.heading(t, "Machines"))
-      .child(this.plain(div().pb(8).text_size(12.5).line_height("18px").text_color(t.dim).child("Your computers, reached over ssh. Their terminals keep running when you disconnect.")))
-      .child(this.row(t, "This computer", `Connected · ${version ? `hc ${version}${forkTag(updates().core.build)}` : "hc version unknown"}`, div().w(7).h(7).rounded(4).bg(t.ansi2)))
-      .children((this.machineList ?? []).map((m) => this.block(m.name, `${m.target ?? ""} machine ssh`, null, this.machineRow(t, m, version))))
-      .when(this.machineList === null && !this.machineError && !this.filtering(), (el) => el.child(h_flex().py(14).gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12.5).text_color(t.dim).child("Reading machines…"))))
-      .when(this.machineList?.length === 0 && !this.filtering(), (el) => el.child(div().py(14).text_size(12.5).text_color(t.dim).child("No other machines yet.")))
-      .when(Boolean(this.machineError) && !this.filtering(), (el) => el.child(div().py(10).text_size(12.5).text_color(t.blocked).child(this.machineError)))
-      .when(Boolean(this.machineNotice) && !this.filtering(), (el) => el.child(div().py(10).text_size(12.5).text_color(t.ansi2).child(this.machineNotice)))
-      .child(this.block("Add a machine", "Another computer, reached over ssh.", null, h_flex().pt(16).child(this.button(t, "st-m-add", "Add a machine", () => run("mod.open", { name: "machine-add" })))));
+    return this.cardGroup(t, "Machines", () => {
+      const add = this.block("Add a machine", "Another computer, reached over ssh.", null, h_flex().child(this.button(t, "st-m-add", "Add a machine", () => run("mod.open", { name: "machine-add" }))));
+      const quiet = !this.filtering();
+      const footer = v_flex().w_full().min_h(52).px(16).py(12).gap(8).justify_center()
+        .when(this.machineList === null && !this.machineError && quiet, (el) => el.child(h_flex().gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child("Reading machines…"))))
+        .when(this.machineList?.length === 0 && quiet, (el) => el.child(div().text_size(12).text_color(t.muted).child("No other machines yet.")))
+        .when(Boolean(this.machineError) && quiet, (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.machineError)))
+        .when(Boolean(this.machineNotice) && quiet, (el) => el.child(div().text_size(12).text_color(t.ansi2).child(this.machineNotice)));
+      return [
+        this.row(t, "This computer", `Connected · ${version ? `hc ${version}${forkTag(updates().core.build)}` : "hc version unknown"}`, div().w(7).h(7).rounded(4).bg(t.ansi2)),
+        ...(this.machineList ?? []).map((m) => this.block(m.name, `${m.target ?? ""} machine ssh`, null, this.machineRow(t, m, version))),
+        ...(shows(add) ? [footer.child(add)] : []),
+      ];
+    }, "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
   }
 
   // Alerts ---------------------------------------------------------------
@@ -2821,10 +2914,8 @@ export default class Settings extends View {
     const sounds = this.person.sounds ?? {};
     const on = sounds.enabled !== false;
     const file = (f) => (f ? f.split(/[\\/]/).pop() : "Herdr's sound");
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Sounds"))
-      .child(
+    return this.stack([
+      this.cardGroup(t, "Sounds", () => [
         this.row(
           t,
           "Play sounds",
@@ -2832,12 +2923,10 @@ export default class Settings extends View {
           this.toggle(t, "st-sounds", on, (_e, cx) => this.change((p) => (p.sounds = { ...(p.sounds ?? {}), enabled: !on }), cx)),
           "sounds.enabled",
         ),
-      )
-      .child(this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked")), "sounds.blocked"))
-      .child(this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done")), "sounds.done"))
-      .child(this.plain(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3.")))
-      .child(this.heading(t, "Notifications"))
-      .child(
+        this.row(t, "An agent needs you", file(sounds.blocked), this.button(t, "st-play-blocked", "Play", () => playSound("blocked")), "sounds.blocked"),
+        this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done")), "sounds.done"),
+      ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3."),
+      this.cardGroup(t, "Notifications", () => [
         this.row(
           t,
           "System notifications",
@@ -2845,8 +2934,6 @@ export default class Settings extends View {
           this.choicePicker(t, "st-sn", "system_notifications", SYSTEM_NOTIFICATIONS),
           "system_notifications",
         ),
-      )
-      .child(
         this.row(
           t,
           "Notification sound",
@@ -2865,8 +2952,6 @@ export default class Settings extends View {
           }),
           "notification_sounds",
         ),
-      )
-      .child(
         this.row(
           t,
           "Marks",
@@ -2879,8 +2964,6 @@ export default class Settings extends View {
           ),
           "notification_marks",
         ),
-      )
-      .child(
         this.row(
           t,
           "Agent icons",
@@ -2893,8 +2976,6 @@ export default class Settings extends View {
           ),
           "notification_icons",
         ),
-      )
-      .child(
         this.row(
           t,
           "Bounce the Dock icon",
@@ -2907,8 +2988,6 @@ export default class Settings extends View {
           ),
           "dock_bounce",
         ),
-      )
-      .child(
         this.row(
           t,
           "Count waiting agents on the Dock icon",
@@ -2921,8 +3000,6 @@ export default class Settings extends View {
           ),
           "dock_badge",
         ),
-      )
-      .child(
         this.row(
           t,
           "Send a test notification",
@@ -2931,7 +3008,8 @@ export default class Settings extends View {
             : "See how a notification shows outside Herdr.",
           this.button(t, "st-test-notification", "Send", () => run("app.test_notification")),
         ),
-      );
+      ]),
+    ]);
   }
 
   // Updates --------------------------------------------------------------
@@ -2980,16 +3058,16 @@ export default class Settings extends View {
             : u.checks
               ? [result, check("st-check-core")]
               : ["Not checked: a build from source looks for no updates.", null];
-    return v_flex()
-      .w_full()
-      .child(this.heading(t, "Herdr"))
-      .child(this.row(t, `Herdr ${u.app.version}${forkTag(u.app.build)}`, app[0], h_flex().gap(8).flex_none()
-        .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
-        .when(Boolean(app[1]), (el) => el.child(app[1])), "update"))
-      .child(this.plain(div().h(18)))
-      .child(this.heading(t, "herdr-core"))
-      .child(this.row(t, `herdr-core ${c.version ?? ""}${forkTag(c.build)}`, core[0], core[1] ?? div(), "update"))
-      .child(this.plain(div().pt(12).text_size(12.5).line_height("18px").text_color(t.dim).child("Herdr looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates.")));
+    return this.stack([
+      this.cardGroup(t, "Herdr", () => [
+        this.row(t, `Herdr ${u.app.version}${forkTag(u.app.build)}`, app[0], h_flex().max_w_full().flex_wrap().gap(8)
+          .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
+          .when(Boolean(app[1]), (el) => el.child(app[1])), "update"),
+      ]),
+      this.cardGroup(t, "herdr-core", () => [
+        this.row(t, `herdr-core ${c.version ?? ""}${forkTag(c.build)}`, core[0], core[1] ?? div(), "update"),
+      ], "Herdr looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates."),
+    ]);
   }
 
 
@@ -3000,21 +3078,23 @@ export default class Settings extends View {
     const lines = JSON.stringify(report, null, 2).split("\n");
     return v_flex()
       .w_full()
-      .pt(14)
+      .px(16)
+      .py(12)
       .gap(4)
       .child(div().text_size(13.5).text_color(t.foreground).child(title))
-      .when(Boolean(about), (el) => el.child(div().text_size(12.5).text_color(t.dim).child(about)))
+      .when(Boolean(about), (el) => el.child(div().text_size(12).line_height("17px").text_color(t.muted).child(about)))
       .child(
         v_flex()
           .id(id)
           .mt(4)
           .w_full()
+          .min_w(0)
           .p(10)
           .rounded(8)
           .border_1()
           .border_color(t.border)
           .bg(t.background)
-          .children(lines.map((l) => div().font_family(DEFAULT_FONT).text_size(12).line_height("17px").text_color(t.muted).whitespace_nowrap().child(l || " "))),
+          .children(lines.map((l) => div().font_family(DEFAULT_FONT).text_size(12).line_height("17px").text_color(t.muted).child(l || " "))),
       );
   }
 
@@ -3023,10 +3103,9 @@ export default class Settings extends View {
     const on = s ? s.setting : this.person.telemetry !== false;
     const at = (secs) => new Date(secs * 1000).toLocaleString();
     const why = s?.off_because ? `Off for now: ${s.off_because} is set where Herdr started.` : null;
-    const body = v_flex()
-      .w_full()
-      .child(this.heading(t, "Usage data"))
-      .child(
+    const off = this.showData && !s?.enabled;
+    return this.cardGroup(t, "Usage data", () => {
+      const rows = [
         this.row(
           t,
           "Share anonymous usage data",
@@ -3039,8 +3118,6 @@ export default class Settings extends View {
           ),
           "telemetry",
         ),
-      )
-      .child(
         this.row(
           t,
           "What we send",
@@ -3050,13 +3127,13 @@ export default class Settings extends View {
             cx.notify();
           }),
         ),
-      );
-    if (!this.showData || this.filtering()) return body;
-    if (!s?.enabled) return body.child(div().pt(14).text_size(13).text_color(t.dim).child("Nothing is collected or sent while it's off."));
-    return body
-      .children(s.queued.map((r, i) => this.report(t, `st-tq-${i}`, `Waiting to send: ${r.day}`, "Sent as is, soon.", r)))
-      .when(Boolean(s.draft), (el) => el.child(this.report(t, "st-td", "Today so far", "A draft: it changes until the day ends (UTC), then goes out once.", s.draft)))
-      .when(Boolean(s.last_sent), (el) => el.child(this.report(t, "st-tl", `Last sent: ${s.last_sent.report.day}`, `Sent ${at(s.last_sent.at)}.`, s.last_sent.report)));
+      ];
+      if (!this.showData || off || this.filtering()) return rows;
+      rows.push(...s.queued.map((r, i) => this.report(t, `st-tq-${i}`, `Waiting to send: ${r.day}`, "Sent as is, soon.", r)));
+      if (s.draft) rows.push(this.report(t, "st-td", "Today so far", "A draft: it changes until the day ends (UTC), then goes out once.", s.draft));
+      if (s.last_sent) rows.push(this.report(t, "st-tl", `Last sent: ${s.last_sent.report.day}`, `Sent ${at(s.last_sent.at)}.`, s.last_sent.report));
+      return rows;
+    }, off ? "Nothing is collected or sent while it's off." : null);
   }
 
   // cmd-f (ctrl-f) and typing start a search; esc clears it, then leaves the
@@ -3205,9 +3282,13 @@ export default class Settings extends View {
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
     // The page first: while searching it builds the index the sidebar counts from.
     const page = this.words.length ? this.results(t, cx) : ((this.place = { page: this.section, heading: "" }), this.page(this.section, t, cx));
+    const viewport = globalThis.window.viewport_size();
+    const zoom = settings().zoom;
+    const compact = viewport.width / zoom < 700;
     const nav = v_flex()
       .flex_none()
-      .w(200)
+      .w(compact ? 160 : 200)
+      .min_h(0)
       .p(10)
       .gap(2)
       .border_r(1)
@@ -3239,11 +3320,11 @@ export default class Settings extends View {
         cx.notify();
       }))
       .w_full()
-      .h(620)
+      .h(Math.max(1, Math.min(620, viewport.height * 0.85 / zoom - 2)))
       .min_h(0)
       .items_start()
       .on_key_down((e, cx) => this.onKey(e, cx))
-      .child(nav.h_full().child(this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); })))
+      .child(nav.h_full().child(this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }).whitespace_nowrap()))
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.
@@ -3261,8 +3342,8 @@ export default class Settings extends View {
               // content and a page that fits still shows a bar.
               .child(
                 div()
-                  .px(28)
-                  .py(22)
+                  .px(compact ? 14 : 28)
+                  .py(compact ? 16 : 22)
                   .child(page),
               ),
           )
