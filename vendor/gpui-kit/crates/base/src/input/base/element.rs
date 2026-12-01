@@ -3365,6 +3365,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     }
 }
 
+// HERDR: the embedding app learns where the focused input's caret is painted
+// (window coordinates, shown or mid-blink), for its cursor trail.
+type CaretPainted = fn(&gpui::FocusHandle, Bounds<Pixels>, &mut Window, &mut App);
+static CARET_PAINTED: std::sync::OnceLock<CaretPainted> = std::sync::OnceLock::new();
+
+/// HERDR: calls `hook` with the focused input's caret each time it paints;
+/// the first hook set stays.
+pub fn on_caret_painted(hook: CaretPainted) {
+    let _ = CARET_PAINTED.set(hook);
+}
+
 /// Layout data for a single caret, produced by [`TextElement::layout_cursors`].
 #[derive(Clone, Debug)]
 struct CursorRenderInfo {
@@ -4381,6 +4392,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             ElementInputHandler::new(bounds, self.state.clone()),
             cx,
         );
+        // HERDR: the active caret where the blink paints it, below; its bounds
+        // are already window coordinates.
+        if focused
+            && let Some(hook) = CARET_PAINTED.get()
+            && let Some(caret) = prepaint.cursor_infos.iter().find(|info| info.is_active)
+        {
+            hook(&focus_handle, caret.bounds, window, cx);
+        }
         // The platform's IME panel opens at the caret; tell it when that moves.
         if focused {
             let anchor = (bounds.origin, prepaint.last_layout.cursor_bounds);
