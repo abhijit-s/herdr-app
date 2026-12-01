@@ -1286,6 +1286,10 @@ pub struct Window {
     base_glyph_thicken: GlyphThicken,
     // HERDR: the subpixel phase `paint_glyph` places glyphs at (`with_glyph_phase`).
     glyph_phase: f32,
+    // HERDR: the coverage contrast `paint_glyph` uses (`with_glyph_contrast`).
+    glyph_contrast: f32,
+    // HERDR: the contrast each frame's paint starts at (`set_glyph_contrast`).
+    base_glyph_contrast: f32,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -2488,6 +2492,8 @@ impl Window {
             glyph_thicken: GlyphThicken::Auto,
             base_glyph_thicken: GlyphThicken::Auto,
             glyph_phase: 0.,
+            glyph_contrast: 0.,
+            base_glyph_contrast: 0.,
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -4299,6 +4305,7 @@ impl Window {
         // HERDR: every glyph painted this frame, deferred ones and tooltips
         // too, starts at the window's thickening; `with_glyph_thicken` nests.
         self.glyph_thicken = self.base_glyph_thicken;
+        self.glyph_contrast = self.base_glyph_contrast;
         root_element.paint(self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4764,6 +4771,23 @@ impl Window {
         let outer = std::mem::replace(&mut self.glyph_phase, glyph_phase(phase));
         let result = f(self);
         self.glyph_phase = outer;
+        result
+    }
+
+    /// HERDR: the coverage contrast (as `with_glyph_contrast`) of the glyphs a
+    /// frame paints outside any `with_glyph_contrast`. Set it while rendering,
+    /// as `set_glyph_thicken`.
+    pub fn set_glyph_contrast(&mut self, contrast: f32) {
+        self.base_glyph_contrast = contrast.clamp(0., 1.);
+    }
+
+    /// HERDR: paints the glyphs in `f` with their coverage pulled toward an
+    /// S-curve by `contrast` (0, as rasterised, to 1): crisper edges at about
+    /// the same ink. Applied when blending, so the atlas is shared.
+    pub fn with_glyph_contrast<R>(&mut self, contrast: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.glyph_contrast, contrast.clamp(0., 1.));
+        let result = f(self);
+        self.glyph_contrast = outer;
         result
     }
 
@@ -5547,7 +5571,7 @@ impl Window {
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
                     order: 0,
-                    pad: 0,
+                    contrast: self.glyph_contrast,
                     bounds,
                     content_mask,
                     color: color.opacity(element_opacity),
@@ -5563,6 +5587,8 @@ impl Window {
                     color: color.opacity(element_opacity),
                     tile,
                     transformation: TransformationMatrix::unit(),
+                    contrast: self.glyph_contrast,
+                    contrast_pad: 0,
                 });
             }
         }
@@ -5760,6 +5786,8 @@ impl Window {
             color: color.opacity(element_opacity),
             tile,
             transformation,
+            contrast: 0.,
+            contrast_pad: 0,
         };
         match animation {
             Some(animation) => self

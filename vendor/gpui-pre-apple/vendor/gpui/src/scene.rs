@@ -1071,6 +1071,11 @@ pub struct MonochromeSprite {
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
     pub transformation: TransformationMatrix,
+    // HERDR: how far the shader pulls this glyph's coverage toward an
+    // S-curve, 0 (as rasterised) to 1 (`Window::with_glyph_contrast`).
+    pub contrast: f32,
+    // HERDR: keeps the sprite a multiple of 8 bytes; no shader reads it.
+    pub contrast_pad: u32,
 }
 
 /// Refers to an animation of the scene a sprite is inserted into.
@@ -1130,7 +1135,9 @@ impl From<MonochromeSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    // HERDR: `MonochromeSprite::contrast` per color channel, in the bytes
+    // that aligned `tile` to 8 (backends without it still read them as pad).
+    pub contrast: f32,
     pub tile: AtlasTile,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,

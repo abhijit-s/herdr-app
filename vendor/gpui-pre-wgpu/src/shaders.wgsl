@@ -1372,14 +1372,25 @@ struct MonochromeSprite {
     content_mask: Bounds,
     color: Hsla,
     transformation: TransformationMatrix,
+    // HERDR: `MonochromeSprite::contrast` and its alignment pad.
+    contrast: f32,
+    contrast_pad: u32,
 }
 
+// HERDR: pulls glyph coverage toward smoothstep by `contrast` (0 to 1), so
+// edge pixels sharpen without the stroke gaining ink: the curve is symmetric
+// about 0.5. Matches `sharpen_coverage` in shaders.metal and shaders.hlsl.
+fn sharpen_coverage(alpha: f32, contrast: f32) -> f32 {
+    let s = alpha * alpha * (3.0 - 2.0 * alpha);
+    return mix(alpha, s, contrast);
+}
 
 struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
     @location(1) @interpolate(flat) color: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) contrast: f32, // HERDR
 }
 
 @vertex
@@ -1393,13 +1404,15 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
     out.color = hsla_to_rgba(sprite.color);
     out.clip_distances = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
+    out.contrast = sprite.contrast; // HERDR
     return out;
 }
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
     let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
+    // HERDR: `sharpen_coverage` after Zed's contrast and gamma correction.
+    let alpha_corrected = sharpen_coverage(apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios), input.contrast);
 
     // Alpha clip after using the derivatives.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
