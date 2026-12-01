@@ -258,6 +258,8 @@ version = "0.3.2"
 features = [
     "std",
     "CADisplayLink",
+    # HERDR: display link capped at the animation pace.
+    "CAFrameRateRange",
     "CALayer",
     "CAMetalLayer",
     "objc2-metal",

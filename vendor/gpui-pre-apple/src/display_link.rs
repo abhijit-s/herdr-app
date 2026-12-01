@@ -7,6 +7,7 @@ use objc2::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
 use std::cell::Cell;
 
 struct DisplayLinkTargetIvars {
@@ -122,6 +123,19 @@ impl DisplayLink {
         self.link.isPaused()
     }
 
+    // HERDR: display link capped at the animation pace.
+    /// Asks the link to tick at most `max_fps` times a second (rounded down to
+    /// a rate the display supports, at least half of it), or at the system's
+    /// default rate for `None`.
+    pub fn set_frame_rate_cap(&self, max_fps: Option<f32>) {
+        let range = match max_fps {
+            Some(fps) => CAFrameRateRange::new(fps / 2.0, fps, fps),
+            // SAFETY: `CAFrameRateRangeDefault` is an immutable QuartzCore constant.
+            None => unsafe { CAFrameRateRangeDefault },
+        };
+        self.link.setPreferredFrameRateRange(range);
+    }
+
     pub fn invalidate(&self) {
         if !self.invalidated.replace(true) {
             self.link.invalidate();
@@ -156,6 +170,11 @@ struct FrameDemand {
     woken: Cell<bool>,
     /// Whether GPUI has presented since the previous tick began.
     presented: Cell<bool>,
+    // HERDR: display link capped at the animation pace.
+    /// Whether a tick is running, so a wake comes from GPUI's own frame.
+    in_tick: Cell<bool>,
+    /// The rate the link is capped at, `None` for the system's default.
+    frame_rate_cap: Cell<Option<f32>>,
 }
 
 impl FrameDemand {
@@ -176,6 +195,22 @@ impl FrameDemand {
     fn begin_frame(&self) {
         self.woken.set(false);
         self.presented.set(false);
+        self.in_tick.set(true);
+    }
+
+    fn end_frame(&self) {
+        self.in_tick.set(false);
+    }
+
+    /// The cap to apply for GPUI's `max_fps`, or `None` when it is already set.
+    fn change_frame_rate_cap(&self, max_fps: Option<f32>) -> Option<Option<f32>> {
+        (self.frame_rate_cap.replace(max_fps) != max_fps).then_some(max_fps)
+    }
+
+    /// Whether a wake must lift the cap: one from outside GPUI's frames (input,
+    /// output, a timer) is new demand the capped link would serve too late.
+    fn wake_lifts_frame_rate_cap(&self) -> bool {
+        !self.in_tick.get() && self.frame_rate_cap.get().is_some()
     }
 
     fn should_pause_after_frame(&self) -> bool {
@@ -214,6 +249,8 @@ impl DisplayLinkFrames {
     pub fn stop(&self) {
         self.demand.stop();
         self.link.set_paused(true);
+        // HERDR: display link capped at the animation pace.
+        self.set_frame_rate_cap(None);
     }
 
     pub fn invalidate(&self) {
@@ -222,6 +259,13 @@ impl DisplayLinkFrames {
     }
 
     pub fn wake(&self) {
+        // HERDR: display link capped at the animation pace. Pausing first
+        // makes the resume below tick at the next refresh rather than at the
+        // capped one.
+        if self.demand.wake_lifts_frame_rate_cap() {
+            self.set_frame_rate_cap(None);
+            self.link.set_paused(true);
+        }
         if self.demand.wake() {
             self.link.set_paused(false);
         }
@@ -252,11 +296,22 @@ impl DisplayLinkFrames {
     /// Ends a tick, pausing the link if GPUI neither presented nor asked for
     /// another frame while it ran. Returns whether it paused.
     pub fn end_frame(&self) -> bool {
+        // HERDR: display link capped at the animation pace.
+        self.demand.end_frame();
         let pause = self.demand.should_pause_after_frame();
         if pause {
             self.link.set_paused(true);
         }
         pause
+    }
+
+    // HERDR: display link capped at the animation pace.
+    /// Caps the link at `max_fps` while GPUI only paces animations, or lifts
+    /// the cap for `None`. The next wake from outside a tick lifts it too.
+    pub fn set_frame_rate_cap(&self, max_fps: Option<f32>) {
+        if let Some(max_fps) = self.demand.change_frame_rate_cap(max_fps) {
+            self.link.set_frame_rate_cap(max_fps);
+        }
     }
 
     pub fn debug_state(&self) -> DisplayLinkDebugState {
@@ -310,6 +365,36 @@ mod tests {
             demand.should_pause_after_frame(),
             "an idle tick pauses the link"
         );
+    }
+
+    // HERDR: display link capped at the animation pace.
+    #[test]
+    fn only_wakes_from_outside_a_tick_lift_the_frame_rate_cap() {
+        let demand = FrameDemand::default();
+        assert_eq!(demand.change_frame_rate_cap(None), None, "uncapped already");
+        assert!(!demand.wake_lifts_frame_rate_cap(), "nothing to lift");
+
+        assert_eq!(demand.change_frame_rate_cap(Some(10.0)), Some(Some(10.0)));
+        assert_eq!(
+            demand.change_frame_rate_cap(Some(10.0)),
+            None,
+            "an unchanged cap is not set again"
+        );
+        assert!(
+            demand.wake_lifts_frame_rate_cap(),
+            "input or output while capped needs the display's rate"
+        );
+
+        demand.begin_frame();
+        assert!(
+            !demand.wake_lifts_frame_rate_cap(),
+            "GPUI's own wake for a deferred animation frame keeps the cap"
+        );
+        demand.end_frame();
+        assert!(demand.wake_lifts_frame_rate_cap());
+
+        assert_eq!(demand.change_frame_rate_cap(None), Some(None));
+        assert!(!demand.wake_lifts_frame_rate_cap());
     }
 
     #[test]

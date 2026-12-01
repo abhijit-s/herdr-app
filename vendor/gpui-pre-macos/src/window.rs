@@ -2290,6 +2290,14 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    // HERDR: display link capped at the animation pace. A legacy CVDisplayLink
+    // (macOS <= 13) keeps its own pacing.
+    fn set_animation_frame_interval(&self, interval: Option<Duration>) {
+        if let Some(view_link) = &self.2 {
+            view_link.set_frame_rate_cap(display_link_frame_rate_cap(interval));
+        }
+    }
+
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         if let Some(view_link) = self.2.as_ref() {
             let view_link = Rc::downgrade(view_link);
@@ -3766,6 +3774,14 @@ extern "C" fn wake_frames(view: *mut c_void) {
     }
 }
 
+// HERDR: display link capped at the animation pace. The cap is the pace's own
+// rate, so the link never ticks sooner than GPUI's pacer would draw.
+fn display_link_frame_rate_cap(animation_frame_interval: Option<Duration>) -> Option<f32> {
+    animation_frame_interval
+        .filter(|interval| !interval.is_zero())
+        .map(|interval| (1.0 / interval.as_secs_f64()) as f32)
+}
+
 // HERDR: from zed #67486 (CADisplayLink tick + early draw after key input).
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
@@ -4494,6 +4510,35 @@ mod tests {
                 .expect("the layer has a color space");
             let name = CGColorSpace::name(Some(&space));
             assert_eq!(name.as_deref(), Some(expected), "use_display_p3: {use_display_p3}");
+        }
+    }
+
+    // HERDR: display link capped at the animation pace.
+    #[test]
+    fn the_display_link_is_capped_at_the_animation_pace() {
+        assert_eq!(display_link_frame_rate_cap(None), None, "no animation pace: display rate");
+        assert_eq!(
+            display_link_frame_rate_cap(Some(Duration::ZERO)),
+            None,
+            "an unpaced animation draws at display rate"
+        );
+        assert_eq!(
+            display_link_frame_rate_cap(Some(Duration::from_millis(100))),
+            Some(10.0),
+            "a spinner at 10 fps ticks the link 10 times a second"
+        );
+        assert_eq!(
+            display_link_frame_rate_cap(Some(Duration::from_micros(33_333))),
+            Some(30.0003),
+            "an inactive window's 30 fps throttle"
+        );
+        for millis in [7, 16, 33, 41, 100, 142, 250, 1000] {
+            let interval = Duration::from_millis(millis);
+            let cap = display_link_frame_rate_cap(Some(interval)).unwrap();
+            assert!(
+                f64::from(cap) * interval.as_secs_f64() <= 1.0 + 1e-6,
+                "{millis} ms: a {cap} fps link would tick sooner than the pacer draws"
+            );
         }
     }
 

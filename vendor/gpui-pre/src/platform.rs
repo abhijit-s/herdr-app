@@ -1443,6 +1443,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
     fn schedule_frame(&self) {}
+    // HERDR: frame source capped at the animation pace.
+    /// Tells the frame source that, until it is next woken, the window only
+    /// needs frames at `interval` (the pace of the scene's animations) or, for
+    /// `None`, at the display's rate. A frame source that ticks at display
+    /// rate and lets GPUI defer most ticks can slow down to save wakeups.
+    fn set_animation_frame_interval(&self, _interval: Option<Duration>) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

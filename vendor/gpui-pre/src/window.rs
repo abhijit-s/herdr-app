@@ -2043,6 +2043,8 @@ impl Window {
                 let animation_frame_interval = scene_animation_interval
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
+                // HERDR: frame source capped at the animation pace.
+                let throttle_frame_interval = min_frame_interval;
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
 
                 let now = Instant::now();
@@ -2157,6 +2159,19 @@ impl Window {
                         {
                             window.platform_window.schedule_frame();
                         }
+                        // HERDR: frame source capped at the animation pace.
+                        let only_animations_remain = !window.invalidator.is_dirty()
+                            && window.next_frame_callbacks.borrow().is_empty()
+                            && !window.needs_present.get()
+                            && !high_rate_input;
+                        let animation_pace = window
+                            .scene_animation_interval
+                            .get()
+                            .filter(|interval| only_animations_remain && !interval.is_zero())
+                            .map(|interval| interval.max(throttle_frame_interval.unwrap_or_default()));
+                        window
+                            .platform_window
+                            .set_animation_frame_interval(animation_pace);
                     })
                     .with_context(|| {
                         format!(
