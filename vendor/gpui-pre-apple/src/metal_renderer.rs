@@ -131,6 +131,8 @@ pub struct MetalRenderer {
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    // HERDR: subpixel glyphs, blended per color channel.
+    subpixel_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -331,6 +333,14 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             true,
         )?;
+        let subpixel_sprites_pipeline_state = build_subpixel_sprite_pipeline_state(
+            &device,
+            &library,
+            "subpixel_sprites",
+            "subpixel_sprite_vertex",
+            "subpixel_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        )?;
         let polychrome_sprites_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -398,6 +408,7 @@ impl MetalRenderer {
             opaque_quads_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
+            subpixel_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
@@ -518,12 +529,13 @@ impl MetalRenderer {
         )?;
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
                 scene.paths.len(),
                 scene.shadows.len(),
                 scene.quads.len(),
                 scene.underlines.len(),
                 scene.monochrome_sprites.len(),
+                scene.subpixel_sprites.len(),
                 scene.polychrome_sprites.len(),
                 scene.surfaces.len(),
             )
@@ -817,7 +829,14 @@ impl MetalRenderer {
                 PrimitiveBatch::NativeViews(range) => {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
-                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                // HERDR: at the batch's fixed depth, as monochrome sprites.
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => self
+                    .draw_subpixel_sprites(
+                        texture_id,
+                        range,
+                        instance_bindings,
+                        &command_encoder,
+                    ),
             }
         }
 
@@ -1126,6 +1145,60 @@ impl MetalRenderer {
         }
     }
 
+    // HERDR: subpixel glyphs; the fragment reads the display's subpixel order
+    // (`gpui::subpixel_bgr`) where monochrome sprites read their sprites.
+    fn draw_subpixel_sprites(
+        &self,
+        texture_id: AtlasTextureId,
+        sprites: Range<usize>,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        if sprites.is_empty() {
+            return;
+        }
+
+        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
+            return;
+        };
+        let texture_size = size(
+            DevicePixels(texture.width() as i32),
+            DevicePixels(texture.height() as i32),
+        );
+        let is_bgr = gpui::subpixel_bgr() as u32;
+        command_encoder.setRenderPipelineState(&self.subpixel_sprites_pipeline_state);
+        // SAFETY: The scene's sprite range and copied values match the shader layouts and slots.
+        // Metal retains the buffer and texture, and writer.finish publishes the instance writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.subpixel_sprites.buffer),
+                instance_bindings.subpixel_sprites.offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SpriteInputIndex::AtlasTextureSize as usize,
+            );
+            command_encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&is_bgr).cast(),
+                mem::size_of_val(&is_bgr),
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(&texture),
+                SpriteInputIndex::AtlasTexture as usize,
+            );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                sprites.len(),
+                sprites.start,
+            );
+        }
+    }
+
     fn draw_polychrome_sprites(
         &self,
         texture_id: AtlasTextureId,
@@ -1390,6 +1463,44 @@ fn build_pipeline_state(
         .with_context(|| format!("creating {label} render pipeline"))
 }
 
+// HERDR: the second fragment output carries a coverage per color channel, so
+// each channel of the background moves toward the text color by its own.
+fn build_subpixel_sprite_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    vertex_fn_name: &str,
+    fragment_fn_name: &str,
+    pixel_format: MTLPixelFormat,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
+        .with_context(|| format!("locating vertex function {vertex_fn_name}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::Source1Color);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSource1Color);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
+}
+
 fn build_depth_stencil_state(
     device: &ProtocolObject<dyn MTLDevice>,
     write_depth: bool,
@@ -1416,6 +1527,7 @@ struct InstanceBindings {
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
+    subpixel_sprites: InstanceBinding, // HERDR
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
     native_views: InstanceBinding,
@@ -1436,6 +1548,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         shadows: writer.write(&scene.shadows)?,
         underlines: writer.write(&scene.underlines)?,
         monochrome_sprites: writer.write(&scene.monochrome_sprites)?,
+        subpixel_sprites: writer.write(&scene.subpixel_sprites)?, // HERDR
         polychrome_sprites: writer.write(&scene.polychrome_sprites)?,
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,

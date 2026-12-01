@@ -61,6 +61,8 @@ mod apple_build {
             "BorderStyle".into(),
             "SpriteInputIndex".into(),
             "MonochromeSprite".into(),
+            // HERDR: subpixel glyphs (`subpixel_sprite_vertex`).
+            "SubpixelSprite".into(),
             "PolychromeSprite".into(),
             "SurfaceInputIndex".into(),
             "SurfaceBounds".into(),

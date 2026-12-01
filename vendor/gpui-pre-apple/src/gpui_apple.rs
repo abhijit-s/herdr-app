@@ -12,6 +12,9 @@ mod metal_atlas;
 pub mod metal_renderer;
 pub mod process_info;
 
+// HERDR: the subpixel glyph rasteriser (swash), for `text_system`.
+#[cfg(feature = "font-kit")]
+mod lcd;
 #[cfg(feature = "font-kit")]
 mod open_type;
 #[cfg(feature = "font-kit")]

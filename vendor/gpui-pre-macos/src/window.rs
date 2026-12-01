@@ -666,6 +666,9 @@ struct MacWindowState {
     native_view: NonNull<AnyObject>,
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
+    // HERDR: whether the window's display shows subpixel glyphs right, found
+    // when first asked and again whenever the window's scale changes.
+    subpixel_capable: Option<bool>,
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
@@ -1193,6 +1196,7 @@ impl MacWindow {
                     native_view: native_view_ptr,
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
+                    subpixel_capable: None,
                     cursor_style: CursorStyle::Arrow,
                     cursor_visible,
                     frame_source,
@@ -2013,8 +2017,16 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().background_appearance
     }
 
+    // HERDR: subpixel glyphs on opaque windows on 1x, unrotated displays.
     fn is_subpixel_rendering_supported(&self) -> bool {
-        false
+        let mut lock = self.0.lock();
+        if lock.background_appearance != WindowBackgroundAppearance::Opaque {
+            return false;
+        }
+        let native_window = lock.native_window;
+        *lock
+            .subpixel_capable
+            .get_or_insert_with(|| screen_shows_subpixels(native_window))
     }
 
     fn set_edited(&mut self, edited: bool) {
@@ -2666,6 +2678,21 @@ impl rwh::HasDisplayHandle for MacWindow {
     fn display_handle(&self) -> Result<rwh::DisplayHandle<'_>, rwh::HandleError> {
         Ok(rwh::DisplayHandle::appkit())
     }
+}
+
+/// HERDR: one device pixel per point, and the display's color subpixels
+/// in their usual order and rows: the display not rotated.
+fn screen_shows_subpixels(native_window: *mut AnyObject) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayRotation(display: CGDirectDisplayID) -> f64;
+    }
+    let screen: *mut AnyObject = unsafe { msg_send![native_window, screen] };
+    if screen.is_null() || unsafe { (&*screen.cast::<NSScreen>()).backingScaleFactor() } != 1.0 {
+        return false;
+    }
+    display_id_for_screen(screen)
+        .is_some_and(|display| unsafe { CGDisplayRotation(display) } == 0.0)
 }
 
 fn get_scale_factor(native_window: *mut AnyObject) -> f32 {
@@ -3423,6 +3450,8 @@ extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
 // Update the window scale factor and drawable size, and call the resize callback if any.
 fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
     let mut lock = window_state.as_ref().lock();
+    // HERDR: a new scale may be a new display (`is_subpixel_rendering_supported`).
+    lock.subpixel_capable = None;
     let scale_factor = lock.scale_factor();
     let size = lock.content_size();
     let drawable_size = size.to_device_pixels(scale_factor);

@@ -41,6 +41,9 @@ font-kit = [
     "dep:core-text",
     "dep:objc2-core-text",
     "dep:pathfinder_geometry",
+    # HERDR: the subpixel glyph rasteriser (`lcd.rs`).
+    "dep:memmap2",
+    "dep:swash",
 ]
 runtime_shaders = []
 test-support = ["gpui/test-support"]
@@ -137,6 +140,10 @@ default-features = false
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.mach2]
 version = "0.6"
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.memmap2]
+version = "0.9"
+optional = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.objc2]
 version = "0.6"
@@ -281,6 +288,10 @@ features = [
     "union",
     "const_new",
 ]
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.swash]
+version = "=0.2.10"
+optional = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies.thiserror]
 version = "2.0.12"
