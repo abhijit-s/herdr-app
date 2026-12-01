@@ -1296,6 +1296,8 @@ pub struct Window {
     glyph_subpixel: bool,
     // HERDR: the choice each frame's paint starts at (`set_glyph_subpixel`).
     base_glyph_subpixel: bool,
+    // HERDR: a color laid over the whole frame, above everything (`set_veil`).
+    veil: Option<Hsla>,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -1304,6 +1306,9 @@ pub struct Window {
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
+    // HERDR: the views notified since the last draw, before their ancestors
+    // were marked dirty with them (`only_view_notified`).
+    notified_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -2508,6 +2513,7 @@ impl Window {
             base_glyph_contrast: 0.,
             glyph_subpixel: false,
             base_glyph_subpixel: false,
+            veil: None,
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -2516,6 +2522,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            notified_views: FxHashSet::default(),
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2614,6 +2621,19 @@ impl ContentMask<Pixels> {
 }
 
 impl Window {
+    /// HERDR: whether this draw is for `view` alone: it is the one view (or
+    /// entity) notified since the last draw, not only an ancestor of one.
+    pub fn only_view_notified(&self, view: EntityId) -> bool {
+        self.notified_views.len() == 1 && self.notified_views.contains(&view)
+    }
+
+    /// HERDR: whether `view` draws again this frame rather than reusing its
+    /// last drawing (if cached): it or a view under it was notified, or it
+    /// was invalidated with `refresh_view_in_prepaint`.
+    pub fn view_dirty(&self, view: EntityId) -> bool {
+        self.dirty_views.contains(&view)
+    }
+
     fn mark_view_dirty(&mut self, view_id: EntityId) {
         // Mark ancestor views as dirty. If already in the `dirty_views` set, then all its ancestors
         // should already be dirty.
@@ -3376,6 +3396,23 @@ impl Window {
     #[cfg(any(test, feature = "test-support"))]
     pub fn painted_underlines(&self) -> Vec<Underline> {
         self.rendered_frame.scene.underlines.clone()
+    }
+
+    /// HERDR: the draw order of every primitive in the most recently rendered
+    /// frame's scene, so tests can check what is painted on top.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_orders(&self) -> Vec<crate::DrawOrder> {
+        let scene = &self.rendered_frame.scene;
+        (scene.shadows.iter().map(|p| p.order))
+            .chain(scene.quads.iter().map(|p| p.order))
+            .chain(scene.paths.iter().map(|p| p.order()))
+            .chain(scene.underlines.iter().map(|p| p.order))
+            .chain(scene.monochrome_sprites.iter().map(|p| p.order))
+            .chain(scene.subpixel_sprites.iter().map(|p| p.order))
+            .chain(scene.polychrome_sprites.iter().map(|p| p.order))
+            .chain(scene.surfaces.iter().map(|p| p.order))
+            .chain(scene.native_views.iter().map(|p| p.order))
+            .collect()
     }
 
     /// Set the content size of the window.
@@ -4176,6 +4213,8 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
+        // HERDR: kept for `only_view_notified`.
+        self.notified_views.clone_from(&views);
         for entity in views.drain() {
             self.mark_view_dirty(entity);
         }
@@ -4343,6 +4382,13 @@ impl Window {
             drag_element.paint(self, cx);
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
+        }
+
+        // HERDR: the veil goes last, over the root, deferred draws, prompts,
+        // drags and tooltips alike. A quad has no hitbox: the mouse goes through.
+        if let Some(veil) = self.veil {
+            let bounds = Bounds::new(Point::default(), self.viewport_size());
+            self.paint_quad(crate::fill(bounds, veil));
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -4873,6 +4919,13 @@ impl Window {
     /// as `set_glyph_thicken`.
     pub fn set_glyph_contrast(&mut self, contrast: f32) {
         self.base_glyph_contrast = contrast.clamp(0., 1.);
+    }
+
+    /// HERDR: a color painted over the whole window after everything else
+    /// this frame paints (tooltips included), or None. Set it while rendering,
+    /// as `set_glyph_thicken`; a change shows from the frame being drawn.
+    pub fn set_veil(&mut self, veil: Option<Hsla>) {
+        self.veil = veil;
     }
 
     /// HERDR: paints the glyphs in `f` with their coverage pulled toward an

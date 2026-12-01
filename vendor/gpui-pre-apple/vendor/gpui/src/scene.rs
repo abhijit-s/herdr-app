@@ -1290,6 +1290,12 @@ impl PaintedPath {
         }
     }
 
+    /// HERDR: the path's draw order, for `Window::painted_orders`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn order(&self) -> DrawOrder {
+        self.order
+    }
+
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
     }
