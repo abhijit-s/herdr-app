@@ -36,7 +36,7 @@ use gpui::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     FontStyle, FontWeight, GlyphId, GlyphThicken, LineLayout, Pixels, PlatformTextSystem,
     RenderGlyphParams,
-    Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
+    Result, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
     point, px, size, swap_rgba_pa_to_bgra,
 };
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
@@ -464,10 +464,9 @@ impl AppleTextSystemState {
             anyhow::bail!("glyph bounds are empty");
         } else {
             // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
+            // HERDR: a pixel for each the shift starts into (it is under 2 with a phase).
             let mut bitmap_size = glyph_bounds.size;
-            if params.subpixel_variant.x > 0 {
-                bitmap_size.width += DevicePixels(1);
-            }
+            bitmap_size.width += DevicePixels(params.subpixel_shift().x.ceil() as i32);
             if params.subpixel_variant.y > 0 {
                 bitmap_size.height += DevicePixels(1);
             }
@@ -519,9 +518,8 @@ impl AppleTextSystemState {
                 params.scale_factor as CGFloat,
             );
 
-            let subpixel_shift = params
-                .subpixel_variant
-                .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+            // HERDR: the variant, then the phase (`RenderGlyphParams::subpixel_shift`).
+            let subpixel_shift = params.subpixel_shift();
             cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
             cx.set_allows_antialiasing(true);
             cx.set_should_antialias(true);

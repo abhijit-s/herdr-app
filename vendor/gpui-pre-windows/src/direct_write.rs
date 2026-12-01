@@ -674,10 +674,9 @@ impl DirectWriteState {
             isSideways: BOOL(0),
             bidiLevel: 0,
         };
-        let baseline_origin = Vector2::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
-            params.subpixel_variant.y as f32 / gpui::SUBPIXEL_VARIANTS_Y as f32,
-        );
+        // HERDR: the variant, then the phase (`RenderGlyphParams::subpixel_shift`).
+        let subpixel_shift = params.subpixel_shift();
+        let baseline_origin = Vector2::new(subpixel_shift.x, subpixel_shift.y);
         f(&glyph_run, baseline_origin)
     }
 

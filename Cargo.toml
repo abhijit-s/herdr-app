@@ -47,6 +47,11 @@ name = "thicken_ink"
 path = "tests/thicken_ink.rs"
 harness = false
 
+[[test]]
+name = "subpixel_text"
+path = "tests/subpixel_text.rs"
+harness = false
+
 [dev-dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["test-support"] }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }

@@ -19,7 +19,7 @@ use crate::{
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
     RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    ScaledPixels, Scene, Shadow, SharedString, Size, glyph_phase, glyph_raster_origin,
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
@@ -1284,6 +1284,8 @@ pub struct Window {
     glyph_thicken: GlyphThicken,
     // HERDR: the thickening each frame's paint starts at (`set_glyph_thicken`).
     base_glyph_thicken: GlyphThicken,
+    // HERDR: the subpixel phase `paint_glyph` places glyphs at (`with_glyph_phase`).
+    glyph_phase: f32,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -2485,6 +2487,7 @@ impl Window {
             rendered_frame_size: None,
             glyph_thicken: GlyphThicken::Auto,
             base_glyph_thicken: GlyphThicken::Auto,
+            glyph_phase: 0.,
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -4751,6 +4754,19 @@ impl Window {
         result
     }
 
+    /// HERDR: paints the monochrome glyphs in `f` at `phase` device pixels
+    /// (taken modulo 1, `glyph_phase`) past the quarter-pixel positions
+    /// `paint_glyph` rounds to: a glyph whose origin is a whole device pixel
+    /// plus the phase draws exactly there, as Ghostty's CoreText face places
+    /// terminal glyphs (`frac_x`). A grid's glyphs share one phase, so each
+    /// still takes one atlas entry; interface text keeps the quarter grid.
+    pub fn with_glyph_phase<R>(&mut self, phase: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.glyph_phase, glyph_phase(phase));
+        let result = f(self);
+        self.glyph_phase = outer;
+        result
+    }
+
     /// Invoke the given function with the given content mask after intersecting it
     /// with the current mask. This method should only be called during element drawing.
     // This function is called in a highly recursive manner in editor
@@ -5487,17 +5503,11 @@ impl Window {
         let scale_factor = self.scale_factor();
         let glyph_origin = origin.scale(scale_factor);
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
+        // HERDR: the quarter-pixel grid, offset by the phase (`with_glyph_phase`).
+        let subpixel_phase = self.glyph_phase;
+        let (integer_origin, subpixel_variant) =
+            glyph_raster_origin(glyph_origin.map(|c| c.0), subpixel_phase);
+        let integer_origin = integer_origin.map(ScaledPixels);
         let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
         // HERDR: a fixed thickening, or none, replaces the color's dilation.
         let thicken = self.glyph_thicken;
@@ -5510,6 +5520,7 @@ impl Window {
             glyph_id,
             font_size,
             subpixel_variant,
+            subpixel_phase,
             scale_factor,
             is_emoji: false,
             subpixel_rendering,
@@ -5616,6 +5627,7 @@ impl Window {
             glyph_id,
             font_size,
             subpixel_variant: Default::default(),
+            subpixel_phase: 0.,
             scale_factor,
             is_emoji: true,
             subpixel_rendering: false,
