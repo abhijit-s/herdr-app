@@ -16,6 +16,18 @@ export function exec(command: string, args?: string[], options?: { cwd?: string;
 /** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
 export function hc(args: string[]): Promise<ExecResult>;
 
+/** One screen line: its text and the `[start, end)` stretches drawn faint (SGR 2), in
+ *  `text.slice` offsets (UTF-16 units). */
+export interface TerminalLine {
+  text: string;
+  faint: [number, number][];
+}
+/** The last `lines` lines of a terminal's screen that carry anything (all when omitted), top to
+ *  bottom, trailing blanks trimmed, read on demand from the app's own grid. Null when no tab in this
+ *  window holds that terminal (`terminal`: an address, as `terminals()[i].address`); rejects when
+ *  no window takes requests. */
+export function terminalLines(terminal: string, options?: { lines?: number }): Promise<TerminalLine[] | null>;
+
 /** The user's home directory. */
 export function home(): string;
 /** The app's folder (`~/.config/herdr-app`, or `$HERDR_APP_HOME`): settings.json, keys.json, layouts/. */
@@ -64,19 +76,35 @@ export function playSound(sound: string): null;
  * Tabs: tab.new {name?, space?, folder?, argv?, task?, focus?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?, focus?} (a tab whose only pane is a mod),
  *   tab.close {id?}, tab.rename {id?, name}, tab.move {id?, index | by} (by: -1 left, 1 right, wrapping), tab.select {index | id},
- *   tab.next, tab.prev.
+ *   tab.move_left {id?}, tab.move_right {id?} (one place; nothing at the end), tab.next, tab.prev,
+ *   tab.move_to_space {space, id?, index?} (the whole tab to another space on its machine, last unless index;
+ *   shown there, terminals keep running; a space it leaves empty closes).
  * New spaces and tabs take focus by default. Boolean focus: false keeps the shown
  * space, selected tab and keyboard focus; background tabs are appended in creation order.
  * With no space shown, a new space is shown even with focus: false.
- * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?}, pane.rename {pane?, name},
- *   pane.resize {direction, pane?, px?},
- *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {pane?, direction | target}.
- *   Pane menus get target { pane, terminal }.
+ * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?},
+ *   pane.zoom_text_in|zoom_text_out|zoom_text_reset {pane?} (a terminal pane's own text size, on top of the app's zoom),
+ *   pane.focus {pane | terminal}, pane.refocus (the keyboard back to what has the focus, a focused mod pane included, after a mod took it), pane.go {direction},
+ *   pane.swap {pane?, direction | target}, pane.resize {direction, pane?, px?},
+ *   pane.rename {pane?, name?} (no name: the person is asked; "": unnamed again), pane.set_icon {pane?, icon} and tab.set_icon {id?, icon}
+ *   (icon: {kind: "glyph" | "emoji", value} or {kind: "letter"}; null or absent: the automatic icon again),
+ *   pane.menu {pane?} (the pane's menu at the pointer: the layout's terminal_menu mod, else menu).
+ *   Pane menus get target { pane, terminal, cwd, selected? } (cwd: the terminal's folder or null;
+ *   selected: whether the right-clicked terminal has a selection). focus.toggle_follows_mouse.
+ *   pane.arrange {mode: "tiled" | "bsp" | "master" | "columns" | "rows" | "next" | "off", tab?} rebuilds a tab's panes evenly in that shape
+ *   (next: the one after the tab's last, from tiled); terminals, mod panes and focus stay, a zoomed pane unzooms. The tab keeps
+ *   the mode: each split or close in it arranges it again (the new pane right after the one split); off clears it.
+ *   pane.float {pane?, rect?} (above the tab's tiled panes; rect [x, y, w, h], fractions of the tab area),
+ *   pane.dock {pane?, target?, edge?} (back where it floated from, else beside target), pane.float_toggle {pane?},
+ *   pane.float_move {pane?, direction? | rect? | to?, cells?}, pane.float_resize {direction, cells?, pane?},
+ *   pane.raise {to?: "front", pane?}, pane.lower {to?: "back", pane?}, pane.float_cycle {reverse?}.
  * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
  *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
  *   terminal.show {terminal?, pane?} (shown in the pane for now, in place of its own), terminal.copy, terminal.paste,
+ *   terminal.copy_all (the screen and kept history as text), terminal.copy_path (the terminal's folder),
+ *   terminal.popup {argv, cwd?, hold?, wait?, width?, height?} (a program on this computer in a popup),
  *   terminal.send_key {keys: string, terminal?} (one key in keys.json syntax, default: focused terminal, encoded in its current keyboard mode).
  *   terminal.select {terminal?, at?: {row, col} | "cursor", to?: {row, col}, mode?: "cell" | "word" | "line"} (replaces the selection; defaults to cursor and cell).
  *     With to, the view follows the exact moving end. Line mode with to covers whole screen rows,
@@ -87,6 +115,8 @@ export function playSound(sound: string): null;
  *   terminal.right_click {to: "program" | "menu", terminal?} (right-clicks to a program that takes the mouse; Shift: the menu).
  *   terminal.scroll {lines | pages | to: "top" | "bottom", terminal?} (Herdr's view of the history: negative goes up; pages may be fractional).
  * Agents: agent.next, agent.prev, agent.select {index} (1 = first), agent.focus {terminal} (sub-agents too).
+ * Sessions: session.saved (recorded agents, each ready to resume or why not), session.resume {terminal?, confirmed?}
+ *   (types each ready one's command line into its bare shell; scripts pass confirmed: true).
  * Layout (the shown layout's nodes by id): layout.toggle|show|hide {id}, layout.resize {id, px | weight},
  *   layout.select {stack, child}, layout.set {layout} (personal trees; shipped layouts: click/look fields only), layout.switch {name?} (no name: the next one).
  *   layout.clone {name, as?} duplicates and switches; mod.clone {name, as?} duplicates a mod.
@@ -96,7 +126,11 @@ export function playSound(sound: string): null;
  *   Shipped layouts/mods are replaced at start; edits move to <name>-edited.
  *   Herdr (main) inherits settings; Herdr 98 and Terminals bring their own look. Clone to change shipped looks beyond theme picks.
  *   layout.reset {name?} resets a shipped layout and its clicks.
- * App: mod.open {name}, overlay.close {id?}, app.help, app.reset, app.theme {name}, app.zoom_in|zoom_out|zoom_reset.
+ *   layout.spacing {pane_gap?, area_padding?, area_gap?, terminal_padding?, reset?: string[]} sets space around
+ *   the shown tab's panes (px 0 to 40) as clicks, on any layout: the tab block's pane.gap, the padding and gap of
+ *   the row or column holding it, the root's terminal_padding [x, y]; reset puts those named back as the file has them.
+ * App: mod.open {name, props?}, overlay.close {id?}, toast.dismiss_all (every toast, no action run), app.help, app.reset, app.theme {name}, app.zoom_in|zoom_out|zoom_reset,
+ *   system.notify {title, body?, subtitle?, sound?, agent?, id?, urgent?, icon?} (a system notification as Herdr).
  * Mods: "<mod>.<command>" delivers <command> to that mod's nextCommand().
  */
 export function run(name: string, args?: Record<string, unknown>): null;
@@ -120,6 +154,8 @@ export interface TabInfo {
   status: Status | null;
   panes: number;
   zoomed: boolean;
+  /** The pane.arrange mode it keeps on this screen (splits and closes arrange it again), or null: none (never, or "off"). */
+  arrange: "tiled" | "bsp" | "master" | "columns" | "rows" | null;
   /** Put away on this screen (tab.settle): lists hide it or fold it; it keeps running and comes back
    *  when shown or when an agent in it needs the person. */
   settled: boolean;
@@ -129,6 +165,25 @@ export interface TabInfo {
   changed_at: number | null;
   /** Since when an agent in it has been working, or null. */
   working_since: number | null;
+  /** What to draw for it: its own icon (tab.set_icon), else its focused pane's `PaneInfo.icon`. */
+  icon: Icon | null;
+  /** The icon chosen for it with tab.set_icon, or null. */
+  own_icon: IconChoice | null;
+  /** What a letter icon shows for it: the first letter or digit of its name (unnamed: its focused pane's label). */
+  letter: string;
+}
+
+/** A pane's or tab's icon, worked out by Herdr: a Nerd Font glyph (draw it in
+ *  "Symbols Nerd Font"), an emoji or a letter. */
+export interface Icon {
+  kind: "glyph" | "emoji" | "letter";
+  text: string;
+}
+
+/** An icon someone chose (pane.set_icon, tab.set_icon); a letter's comes from the name. */
+export interface IconChoice {
+  kind: "glyph" | "emoji" | "letter";
+  value?: string;
 }
 
 export interface SpaceInfo {
@@ -195,8 +250,14 @@ export interface AgentInfo {
   /** What the agent reported (OSC 7501 `app`), e.g. "claude-code", "pi", "codex". */
   app: string | null;
   program: Program;
-  /** The terminal's title. */
+  /** The terminal's title as the program set it, a leading spinner cut. */
   title: string;
+  /** What to call it: as `PaneInfo.label`. */
+  label: string;
+  /** Its agent session's own name: as `PaneInfo.session`. */
+  session: string | null;
+  /** Its pane's icon: as `PaneInfo.icon`. */
+  icon: Icon | null;
   /** Its pane's name (`pane.rename`), or null. */
   pane_name: string | null;
   /** Higher = changed more recently. */
@@ -204,6 +265,18 @@ export interface AgentInfo {
   /** Pinned with `terminal.pin`, on any Herdr client. */
   pinned: boolean;
   focused: boolean;
+  /** The agents mod's `card_info` (`mods.agents.card_info`) resolved for it (its schema's default, `{remote} · {space}`, while unset), when
+   *  what it shows changes (and on the minute for `{elapsed}`): what its card shows beside its
+   *  name, a chip or a word per segment. null when set empty and when every segment is empty;
+   *  undefined on builds without it (draw the machine). */
+  card_info?: CardInfo | null;
+}
+
+/** `AgentInfo.card_info`: `text` and `segments` as `HeaderInfo`'s. `no_space`, present only when
+ *  the template has `{space}`, is the same without it (null when nothing is left), for a card
+ *  whose space goes without saying: under its space's header, or when its name is the space. */
+export interface CardInfo extends HeaderInfo {
+  no_space?: HeaderInfo | null;
 }
 
 /** Terminals whose program reports a status (agents), in space, tab, pane order. Live. */
@@ -224,7 +297,7 @@ export interface PaneScroll {
 export interface PaneInfo {
   pane: string;
   /** null for a mod pane (`pane.split {mod}`): then `mod` names it, and only
-   *  pane, mod, tab, title, name, focused and zoomed are set. */
+   *  pane, mod, tab, title, name, auto_name (null), label, session (null), icon, own_icon, focused, zoomed, floating and movable are set. */
   terminal: string | null;
   mod?: string;
   tab: string;
@@ -232,6 +305,29 @@ export interface PaneInfo {
   title: string;
   /** The name someone gave it (`pane.rename`), or null. */
   name: string | null;
+  /** With `pane_auto_names` on: two words from the pane's id ("hazy-inlet"),
+   *  the same every time, set only while nobody named the pane, no agent or
+   *  command runs in it and its title is empty, the terminal's address (its
+   *  title before the shell sets one), a shell's name or a folder.
+   *  `label` already puts it in place of the shell's name.
+   *  Display only; null otherwise, and always for a mod pane. */
+  auto_name: string | null;
+  /** What to call the pane, never empty: its name (one with a letter or digit), else
+   *  auto_name, else its title when it says something (not a path, user@host, only
+   *  digits, the program's name or command line, or a throwaway such as an editor's
+   *  `claude-prompt-<uuid>.md - Nvim`; leading spinners cut), else `session`, else the
+   *  program's name, else the terminal's address. A mod pane: its name, else the mod. */
+  label: string;
+  /** The agent session's own name (Claude Code's `/rename`), from the program's
+   *  session file (`session_name` in programs.json), on this computer; else null. */
+  session: string | null;
+  /** What to draw for it in place of the program's icon, or null: draw `program`'s
+   *  icon. Set for an icon chosen with pane.set_icon (any `space_avatar`), and with
+   *  `space_avatar` glyph, emoji or repo (glyph) for a bare shell showing its `auto_name`:
+   *  its noun's icon (meadow: wheat). */
+  icon: Icon | null;
+  /** The icon chosen for it with pane.set_icon, or null. */
+  own_icon: IconChoice | null;
   /** Its live folder, and the git branch there. */
   cwd: string | null;
   branch: string | null;
@@ -241,13 +337,42 @@ export interface PaneInfo {
   program: Program;
   focused: boolean;
   zoomed: boolean;
+  /** The text size in px while the pane's own text zoom (pane.zoom_text_*) sets it,
+   *  the app's zoom included; null at the default size. */
+  text_size?: number | null;
   /** The app's top-center grip can rearrange this pane. False when zoomed or alone. */
   movable: boolean;
+  /** For a floating pane (`pane.float`): its rect `[x, y, w, h]` as fractions of the tab
+   *  area, its place in the tab's stacking order (`z`, 0 at the back) and whether this
+   *  screen hides it (always false until floats can be hidden). null for a tiled pane. */
+  floating: { rect: [number, number, number, number]; z: number; hidden: boolean } | null;
+  /** An agent pane's `mods.pane.header_info`, resolved when what it shows changes (and on the
+   *  minute for `{elapsed}`); null when unset, for shells, and when every segment is empty.
+   *  Draw what `fitHeaderInfo` keeps for your width; `text` is the whole line, for a tooltip. */
+  header_info?: HeaderInfo | null;
   /** History scroll for a terminal pane's attached view; null for mod panes / alt-screen. Live. */
   scroll?: PaneScroll | null;
   /** Solid program background as #rrggbb under an opted-in header, including
    *  the pane's veil. Null when the app draws the usual header. Live. */
   program_background: string | null;
+}
+
+/** `PaneInfo.header_info`. */
+export interface HeaderInfo {
+  text: string;
+  segments: HeaderSegment[];
+}
+
+/** One segment: its text, the separator before it as written ("" for the first one shown;
+ *  draw it as `sep.trim()` with 4 px either side, as `fitHeaderInfo` measures it),
+ *  whether it holds the request of an agent that needs the person or a blocked `{subagents}` or `{subagents_blocked}`
+ *  (draw it in `theme().blocked`; it is the last to go), and whether sub-agent counts (`{subagents}`, `{subagent_count}`, `{subagents_blocked}`) are all it
+ *  shows, none blocked (`minor`: the first to go; absent when false). */
+export interface HeaderSegment {
+  sep: string;
+  text: string;
+  ask: boolean;
+  minor?: boolean;
 }
 
 /** Every pane in every tab. A pane header mod finds its own with
@@ -261,8 +386,10 @@ export function panes(): PaneInfo[];
 export function setAgentOrder(addresses: string[]): null;
 
 /** Every core terminal as `hc ls --json` describes it (address, argv, name, template, parent,
- *  labels, state, ...), with `status` as a plain word, the agent's report in `report`, and
- *  `program` (see Program). Parent addresses use the same machine names as `address`;
+ *  labels, state, ...), with `status` as a plain word, the agent's report in `report`,
+ *  its other OSC 7501 records (reports with an `id`, such as sub-agents a program runs
+ *  in-process) in `records` by id (`{ state, title?, msg?, app?, kind?, progress? }`; absent
+ *  when none), and `program` (see Program). Parent addresses use the same machine names as `address`;
  *  parents on this computer use bare terminal IDs. Parents that cannot be mapped
  *  stay as the core reported them. View-local selection uses TerminalCell positions;
  *  selection is null when absent or without an attached view. Updates when selection changes,
@@ -301,16 +428,48 @@ export interface TerminalSelectionState {
  *  terminal commands (including a shown replacement or peek). Live. */
 export function focused(): ({ space: string; tab: string; pane: string | null; terminal: string | null; shown: string | null; agent: string | null; cwd: string | null } & TerminalSelectionState) | null;
 
+/** A pane the person settled on (stayed at least 300 ms), as it was then. */
+export interface Place {
+  pane: string;
+  /** null for a mod pane. */
+  terminal: string | null;
+  /** Herdr sets both; another client may leave them null. */
+  tab: string | null;
+  space: string | null;
+  /** The machine the pane is on; null: this computer. */
+  machine: string | null;
+  /** When the person arrived, in ms since the Unix epoch. */
+  at: number;
+}
+
+/** Where the person has been, newest first, one place per pane, at most 20: every
+ *  focus move (keys, clicks, commands, agent.focus, tab and space switches) on any
+ *  Herdr client of this machine, kept across restarts in the core document
+ *  `herdr.focus`. Overlays and popups (this one included) are never places. `[0]`
+ *  is the latest arrival on any client, not necessarily this window's focus: the
+ *  first place that isn't `focused()` is where the person was before. A place is a pane: `agent.focus` on a
+ *  sub-agent shown only in an agent block (no pane of its own) records none. Panes closed since are not removed:
+ *  check them against `panes()`. Older herdr-app builds lack it: feature-detect
+ *  with `import * as herdr from "herdr"` and `typeof herdr.recentPlaces === "function"`. Live. */
+export function recentPlaces(): Place[];
+
 /** The layout as written with saved clicks. Option sets affect the window, not this tree.
  *  Its name is shared("layout").
  *  Root `terminal_menu?: string` chooses a terminal right-click menu mod (default: "menu").
  *  Unknown names warn and fall back to "menu". This replaces the menu, not its items.
- *  Opens a pointer popup with mod.json overlay width/height (default 220×260).
+ *  Opens a pointer popup with mod.json overlay width/height (default 220 wide, at most 420 tall: it fits
+ *  its items). Its props().height is the room inside it, within the window, for scrolling a long list.
  *  Root `link_handlers?: string[]` selects terminal link mods in order.
- *  Root `options` declares options for Settings > Look in file order.
+ *  Root `options` declares options for Settings > Layout in file order.
  *  A tab block's `content.pane.corners` takes `{ radii: [number, number, number, number], outside: string }`.
  *  The outside color must match the tab block's opaque solid background. */
 export function layout(): unknown;
+
+/** The shown layout's spacing, as layout.spacing sets it (with its clicks), or null when no
+ *  block shows a tab. `pane`: the tab block has a pane frame; `area`: a row or column holds it.
+ *  Each field is as written, absent when unset: `pane_gap`, `area_padding` (number or [y, x]),
+ *  `area_gap`, `terminal_padding` ([x, y]). A reader redraws only when these change. */
+export function layoutSpacing(): { pane: boolean; area: boolean; pane_gap?: number; area_padding?: number | [number, number]; area_gap?: number; terminal_padding?: [number, number] } | null;
 
 /** The active layout's declared defaults with valid choices from settings.json
  *  applied. Only declared keys of supported kinds are returned.
@@ -324,6 +483,28 @@ export function layouts(): string[];
  *  Mods' own `<mod>.<command>`s aren't listed. */
 export function commands(): { name: string; args: { name: string; required: boolean }[]; about: string }[];
 
+/** Every mod's command palette actions (the `actions` in its mod.json), as the palette lists them:
+ *  `mod` is the folder, `args` the command's arguments (`mod.open` without a name gets the mod's own).
+ *  Entries the app can't run are left out and named in `herdr-app status`. Live: changes as mods do. */
+export function modActions(): { mod: string; title: string; command: string; args: Record<string, unknown>; keywords: string }[];
+
+/** Every mod's terminal menu items (the `menu_items` in its mod.json), in folder order, as the shipped
+ *  `menu` lists them after its own. Run one on the right-clicked target: set each `fill` argument from
+ *  the menu's `props().target` (`pane`, `terminal`; `props` gets `{ ...args.props, target }`, so the
+ *  clicked target replaces an entry's own `props.target`), and show
+ *  it only when `when` holds (`selected`, `cwd`, or `pane`: the target is a tab's pane) and the target
+ *  has what it fills (a terminal outside a tab has no pane). `icon`: a path for `svg()`, or null.
+ *  Entries the app can't run are left out and named in `herdr-app status`. Live: changes as mods do. */
+export function menuItems(): {
+  mod: string;
+  title: string;
+  command: string;
+  args: Record<string, unknown>;
+  when: "selected" | "cwd" | "pane" | null;
+  icon: string | null;
+  fill: ("pane" | "terminal" | "props")[];
+}[];
+
 /** Live state of the window. With `"titlebar": "none"`, layouts draw their own title bar.
  *  When `buttons` is true, draw window controls using `window.minimize`, `window.maximize`
  *  and `window.close`. On macOS the system traffic lights stay.
@@ -334,6 +515,8 @@ export function commands(): { name: string; args: { name: string; required: bool
  *  and may be false when fully covered, depending on the window manager. On Wayland it
  *  stays true unless the compositor reports the xdg-shell `suspended` state (v6 or newer).
  *  Check it from a timer to pause work when false and use `render` to restart when true.
+ *  `scale_factor`: device pixels per px of the screen the window is on (1, or 2 on Retina),
+ *  changing as it moves between screens.
  *  Null when there is no window (during `herdr-app check`): read it as `window()?.visible`. */
 export function window(): {
   platform: "linux" | "macos" | "windows";
@@ -342,6 +525,7 @@ export function window(): {
   maximized: boolean;
   fullscreen: boolean;
   active: boolean;
+  scale_factor: number;
   visible: boolean;
 } | null;
 
@@ -351,10 +535,28 @@ export function window(): {
 export function setWindowTitle(title: string | null): null;
 
 /** Sets the badge on the app's icon: the red label on the macOS Dock icon, e.g. how many agents
- *  need you. The last call wins, whichever mod made it; null or "" clears it. Other platforms
- *  ignore it for now. It doesn't outlive the app, so set it again when your mod starts. Call it
+ *  need you. The last call wins, whichever mod made it; null or "" clears it. It shows over the
+ *  app's own count of waiting agents (settings.json `dock_badge`), which comes back once it is
+ *  cleared. Other platforms ignore it for now. It doesn't outlive the app, so set it again when your mod starts. Call it
  *  when the text changes, not on every render. */
 export function setBadge(text: string | null): null;
+
+/** Posts a native notification (Notification Center on macOS) as Herdr. A newer one from this mod
+ *  with the same `tag` replaces the older one; another mod's tags never clash with yours. Nothing
+ *  decides for you when to post: check `window().active` yourself if it should only show while
+ *  the person is away. Builds not run from an app bundle post nothing. Fork: `agent` makes it an
+ *  agent's notification, which plays the person's `notification_sounds` sound for that state and
+ *  takes their `notification_marks` and `notification_icons` (`app`: the agent's `app`, for its
+ *  glyph and program icon). */
+export function systemNotify(notification: { tag: string; title: string; body?: string; agent?: { app: string | null; state: "blocked" | "error" | "done" } }): null;
+
+/** Takes down this mod's notification with `tag`, if it is still up. */
+export function withdrawSystemNotification(tag: string): null;
+
+/** Waits for a click on a notification this mod posted, after Herdr comes forward. A click on one
+ *  from an earlier run (it can start Herdr) waits until this mod loads.
+ *   cx.spawn(async () => { for (;;) { const { tag } = await nextSystemNotificationClick(); ... } }); */
+export function nextSystemNotificationClick(): Promise<{ tag: string }>;
 
 /** For a floating mod: where it sits now. `vertical` on the left/right edges, horizontal on
  *  top/bottom; while dragged, where it would land. `hovered` is true while the pointer is on it
@@ -370,7 +572,9 @@ export function placement(): {
 /** Every theme color by name: background (the terminals'), surface, canvas (behind cards),
  *  chrome (sidebars and bars), popover, raised, hover, selected, border, input, foreground,
  *  muted, dim, accent, accent_foreground, solid and solid_foreground (a primary button: ink on
- *  paper, paper on ink), selection, working, blocked, done, idle, unknown, ansi0..ansi15.
+ *  paper, paper on ink), ring (focus rings), focus (the active pane's border), selection, working, blocked, done, idle, unknown, ansi0..ansi15, and a
+ *  toast's own (held to contrast floors on every theme): toast (its surface), toast_border,
+ *  toast_shadow, toast_foreground, toast_muted, toast_info, toast_success, toast_warning, toast_error.
  *  Light and dark themes name the same colors, so a mod that uses them follows both. */
 export function theme(): Record<string, string>;
 
@@ -386,11 +590,13 @@ export function fonts(): string[];
  *  nix, mise), which the app never updates. `checked`: unix seconds of the last successful
  *  check; null before success or after a failed check.
  *  `checks`: anything is checked at all (not in a build from source); `checking`: looking now
- *  (`app.check_updates` starts a look). */
+ *  (`app.check_updates` starts a look). `build`: the fork build that made it (`fork.<sha>`, with
+ *  `.dirty` for uncommitted changes), null for a build outside a git checkout and for a core
+ *  that doesn't report one. */
 export function updates(): {
-  app: { version: string; ready: string | null; updates: boolean };
+  app: { version: string; build: string | null; ready: string | null; updates: boolean };
   notes: { version: string; date: string; items: { headline: string; detail: string; fixed: boolean; media: { path: string; width: number; height: number }[] }[]; spotlight: boolean }[];
-  core: { version: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
+  core: { version: string | null; build: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
   checked: number | null;
   checks: boolean;
   checking: boolean;
@@ -429,10 +635,58 @@ export function sendFeedback(body: import("gpui-kit").HostValue, images?: string
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
  *  padding and opacity, terminal_line_height, terminal_cell_width and terminal_scroll_speed) with the
- *  person's zoom and sounds. terminal_line_height and terminal_cell_width: number, default 1, clamped
- *  to 0.8..2; terminal_scroll_speed: number, default 1, clamped to 0.1..5. Layout values override
- *  settings.json. */
+ *  person's zoom and sounds. terminal_line_height: number, default 1.15, within 0.8..2 (also given as
+ *  line_height); terminal_cell_width: number, default 1, clamped to 0.8..2; terminal_scroll_speed:
+ *  number, default 1, clamped to 0.1..5. Layout values override settings.json. `ui_scale` is what a mod's px
+ *  are drawn at (zoom × ui_zoom): divide window px by it; `ui_scale_ranges` is
+ *  `{ ui_zoom: [min, max], ui_text_scale: [min, max] }`. `panels_in_use` is the panel
+ *  derivation drawing now ("tinted" or "classic"): `panel_colors`, or classic for a theme
+ *  or look that paints its own panels. `working_spinner` is the spinner to show while an
+ *  agent works: `null` for the ring icon (`svg("mods/workspace-chrome/spinner.svg").spin(900)`),
+ *  else `{ frames: string[], interval_ms: number }` for `.frames(frames, interval_ms)`, the
+ *  frames padded to one length (see `working_spinner` in AGENTS.md). `working_spinner_presets`
+ *  lists `{ name, frames, interval_ms }` for each preset besides the ring. `space_avatar` is
+ *  how to draw space avatars: `"letter" | "glyph" | "emoji" | "repo"`, `"glyph"` when unset or
+ *  unknown (null only from builds before that default: draw letters). `pane_header_info` is the agent pane header's template in effect
+ *  (the pane mod's `header_info` setting, `mods.pane.header_info`, else the older top-level key), or `null`
+ *  (unset or blank); panes carry it resolved as `header_info`. `agents_subagents` is how an
+ *  agents list shows sub-agents: `"tree" | "folded" | "off"`, `"tree"` when unset (undefined on
+ *  builds without it: draw a tree). `agents_subagent_click` is what a click on a sub-agent row
+ *  should open: `"claude" | "transcript"` (Claude Code's own view, or a transcript popup),
+ *  `"claude"` when unset (undefined on builds without it); the shipped agents mod doesn't read it.
+ *  `agents_card_info` is the agents cards' template as written (`""` for none): the agents mod's
+ *  `card_info` setting (`mods.agents.card_info`, else the older top-level key), or `null` while
+ *  unset (the default, which `modSettings()` gives the agents mod); agents carry it resolved as `card_info`. The shipped agents mod always draws
+ *  `card_info`, the default too (another machine's agents read its bare name, `vps`).
+ *  `toast_duration`, `toast_style`, `toast_corners`, `toast_mark`, `toast_design` and `toast_progress` are the person's toast choices
+ *  (see AGENTS.md). `cursor_style` is the terminals' default cursor shape, `"block" | "beam" | "underline" | "block_hollow"`
+ *  (undefined on builds without it); a program's DECSCUSR still wins. `cursor_trail` is `"off" | "panes" | "all"` (shown as Off, When focus moves, Every jump: as the focus moves between the main window's carets, panes and text inputs alike, and with `"all"` as the focused one jumps), `cursor_trail_style`
+ *  `"comet" | "tail" | "sweep" | "warp" | "blaze" | "blaze_tapered"`, `cursor_arrival` `"off" | "ripple" | "boom" | "ripple_rect" | "boom_rect"`, `cursor_arrival_size` (0 to 2) and `cursor_arrival_intensity` (0 to 2), held to their ranges (0 on either: no pulse, as `cursor_arrival` `"off"`),
+ *  with `cursor_trail_duration_ms`, `cursor_trail_settle_ms`, `cursor_trail_startup` (`"prompt" | "quiet" | "every"`), `cursor_trail_min_cells` (a number
+ *  for both axes, or `[columns, rows]`), `cursor_trail_color` (`null` for the theme's `cursor`),
+ *  `cursor_trail_motion_blur` and `cursor_trail_particles` (`"off" | "pixiedust"`) as written; the app draws the effects.
+ *  `pane_motion` (`"none" | "basic"`), `pane_motion_ms` and `pane_motion_max_panes` as written; the app slides the panes.
+ *  `terminal_font` is the terminals' resolved font in a mod's units (undefined on builds without
+ *  it): `{ family: string, size: number, weight: number, line_height: number, fallbacks: string[] }`.
+ *  `size` is for `text_size` or an editor's `font_size`: the terminals' px over
+ *  `ui_scale × ui_text_scale`, so it draws at their size; `weight` is for `font_weight`: theirs less
+ *  the `ui_font_weight` shift (clamped to 100..900); both hold for the scales of the moment, so read
+ *  them at each render. `line_height` is a multiple of the font's height (ascent plus descent),
+ *  within 0.8..2, for sizing rows; `fallbacks` is `font_fallbacks`, for information. To draw text in
+ *  the terminals' font and glyph rendering (family, weight, fallbacks, ligatures, thickening, contrast
+ *  and smoothing), style it `terminal_text()` and give it `text_size(size)`. */
 export function settings(): Record<string, unknown>;
+
+/** The toast previews the Settings window draws: `styles` is `{ standard, subtle, "high-contrast",
+ *  accent }`, each that `toast_style`'s toast colors in the current theme (the names `theme()` gives
+ *  the drawn one: toast, toast_border, toast_foreground, toast_info and the rest), and `radius` is
+ *  `{ square, slight, rounded }`, each `toast_corners` value's radius in px at zoom 1. `styles` are
+ *  drawn for the chosen `toast_design`; `designs` is `{ card, pill, terminal, outline, "icon-card",
+ *  banner }`, each design's toast colors in the chosen style (the outline's adds `toast_ghost`, its
+ *  see-through backing; the terminal's levels come from the terminal's colors), and `font_family` is
+ *  the terminal's font, which the terminal design draws in. `takes` is `{ [design]: { corners, mark } }`, whether
+ *  each design takes `toast_corners` and `toast_mark`. Built when settings change, not per call. */
+export function toastLooks(): { styles: Record<string, Record<string, string>>; designs: Record<string, Record<string, string>>; takes: Record<string, { corners: boolean; mark: boolean }>; radius: Record<string, number>; font_family: string };
 
 /** Every key binding: { section, keys, action }. */
 export function keys(): { section: string; keys: string; action: string }[];
@@ -482,9 +736,17 @@ export function notify(n: {
   title: string;
   body?: string;
   level?: "info" | "success" | "warning" | "error";
+  /** ms; given, it wins over the person's `toast_duration`. Else 5 s (8 s for errors and warnings),
+   *  scaled by `toast_duration`, or until clicked. The `toast` mod gets the level mark to draw, the person's `toast_mark` as the design takes it
+   *  (`"stripe"`, `"dot"` or `"none"`) and `toast_design` (`"card"`, `"pill"`, `"terminal"`,
+   *  `"outline"`, `"icon-card"` or `"banner"`) in its props, beside these; the terminal design also
+   *  gets `toast_font` (the terminal's font) and the shown banner `toast_more` (how many others are open).
+   *  `fitHeight` true: the toast grows to show its whole text (every design but the pill and banner,
+   *  with no `height` set), at least `toast_height` px tall. */
   timeout?: number;
   icon?: string;
-  action?: { name: string; args?: Record<string, unknown> };
+  /** `label`: the icon card's and banner's button for it ("Show" when unset). */
+  action?: { name: string; args?: Record<string, unknown>; label?: string };
 }): string;
 
 /** A Ctrl/Cmd-click on a terminal link, passed to the mod's link.js. */
@@ -521,16 +783,18 @@ export type HandleLink = (click: LinkClick) => "handled" | "pass" | Promise<"han
  * The exported View may implement async close(cx) for bounded final cleanup. */
 export function props(): any;
 
-/** Reads a value every mod can see (persisted). */
+/** Reads a value every mod can see (persisted). Live: a copy that read a key
+ *  (in render, a callback or a child) re-renders when that key changes. */
 export function shared(key: string): unknown;
 
-/** Sets a shared value; every mod re-renders so it can react. */
+/** Sets a shared value; the copies that read that key re-render so they can react. */
 export function setShared(key: string, value: unknown): null;
 
 /**
  * Waits for the next key command for this mod ("alt-s": "<mod>:<command>" in keys.json).
  * With "focusable": true in mod.json, pane.go can move onto this copy and send "focus".
  * Focus your own handle then (this.handle.focus()) and handle keys with on_key_down.
+ * Tab and shift-tab never reach on_key_down (they move focus): bind them in "mod:<name>" to "<mod>.<command>" and read them here.
  * The copy gets "focus" again when a popup over it closes. Leave with pane.go.
  *   cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); ...; cx.notify(); } });
  */
@@ -557,3 +821,134 @@ export interface FolderWatch extends Promise<string[]> {
   /** Resolves with [] and releases this call's watch. Safe to call again or after settlement. */
   cancel(): void;
 }
+
+export interface GitStatus {
+  /** The work tree's top folder (a linked worktree's own). */
+  root: string;
+  gitDir: string;
+  /** The repo's own .git folder, shared by its worktrees: the repo's identity. */
+  commonDir: string;
+  /** The repo's name: its main checkout's folder name. */
+  name: string;
+  /** A linked worktree (`git worktree add`), not the main checkout. */
+  linked: boolean;
+  /** null: detached HEAD. */
+  branch: string | null;
+  /** The commit checked out; null before the first commit. */
+  head: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  /** Changed files: in the index, in the work tree, untracked, in conflict. */
+  staged: number;
+  unstaged: number;
+  untracked: number;
+  conflicted: number;
+  /** With `files: true`: each changed file, relative to root, with git's two status
+   *  letters (`porcelain=v1` style: " M", "A ", "??", "UU"...). At most 5000. */
+  files?: { path: string; xy: string }[];
+  truncated?: boolean;
+  /** Goes up each time this folder's answer changes (see nextGitStatus). */
+  revision: number;
+}
+
+/**
+ * The git status of the repo `folder` is in, cached and shared by every mod: git
+ * runs once per change, not once per mod or per render. `null` until the first
+ * answer (it comes at once, or soon); `false` when the folder is in no repo (or
+ * git couldn't say). Live: the copy re-renders when this folder's answer changes.
+ * A local repo is looked at again when something in it changes on disk (ignored
+ * folders don't count), after the burst settles and at most about once a second.
+ * `on`: a machine's name, for its folder; no watcher there, so call
+ * refreshGitStatus when its answer could have changed (a command ended there);
+ * it is also looked at again when read once a minute old.
+ *   const g = gitStatus(cwd); if (g) label = `${g.branch ?? "detached"} ${g.ahead ? "↑" + g.ahead : ""}`;
+ * Missing on older herdr-app builds: `import * as herdr from "herdr"` and check
+ * `typeof herdr.gitStatus === "function"` to keep a fallback.
+ */
+export function gitStatus(folder: string, options?: { on?: string | null; files?: boolean }): GitStatus | false | null;
+
+/** The segments of `header_info` that fit in `width` px of `fontPx` text, as Herdr
+ *  estimates them: whole segments go from the right, a `minor` one first and a blocked `ask` last; a lone one that
+ *  still doesn't fit stays (draw it with `.truncate()`), and none when fewer than about four
+ *  characters would show. The first kept segment's `sep` is "". Each separator is measured
+ *  as `sep.trim()` with 4 px either side: draw it that way (the shipped `pane` header does). */
+export function fitHeaderInfo(segments: HeaderSegment[], width: number, fontPx: number): HeaderSegment[];
+
+/** A header info template (`mods.pane.header_info`) resolved with sample values (an agent blocked on
+ *  "approve Bash: make" for 3m, on main, 2 ahead, with changes), as `header_info`; null
+ *  when nothing would show. For a settings preview. */
+export function headerInfoPreview(template: string): HeaderInfo | null;
+
+/** A card info template (`mods.agents.card_info`; null: the default) resolved as `card_info` for a sample
+ *  agent on another machine, `vps`, in the space `herdr-app`, with `headerInfoPreview`'s other
+ *  values; null when nothing would show. For a settings preview. */
+export function cardInfoPreview(template: string | null): CardInfo | null;
+
+/** One setting a mod declares in its `mod.schema.json`, under `properties.settings.properties`:
+ *  JSON Schema keys plus Better Config's `x-labels` (one label per `enum` value), `x-step` and
+ *  `x-unit` (for numbers), and `format: "duration" | "size"`. Settings > Mods draws a choice for
+ *  `enum`, a switch for `boolean`, a stepper for `number`/`integer`, else a text field (with
+ *  `examples[0]` offered as "Use suggested"). */
+export interface ModSettingSchema {
+  title?: string;
+  description?: string;
+  type?: string | string[];
+  default?: unknown;
+  enum?: unknown[];
+  minimum?: number;
+  maximum?: number;
+  examples?: unknown[];
+  format?: "duration" | "size" | string;
+  "x-labels"?: string[];
+  "x-step"?: number;
+  "x-unit"?: string;
+}
+
+/** This mod's settings: each default its `mod.schema.json` declares, with the person's values
+ *  over them. The schema is read when the mod loads; values are the latest. A copy whose render
+ *  read them redraws when they change (no reload), and no other mod does. `{}` for a mod without
+ *  a schema or values. `mod` (another mod's) is for the Settings window only. */
+export function modSettings(mod?: string): Record<string, unknown>;
+
+/** Resolves with this mod's settings (as `modSettings()` gives them) the next time they change:
+ *  through `setModSetting`, a Settings click or an edit to settings.json. Only this mod is told,
+ *  and only when its own values changed. For work outside render, such as restarting a timer:
+ *  `for (;;) { const values = await nextModSettings(); ... }`. Each change resolves once per call
+ *  waiting, in order. */
+export function nextModSettings(): Promise<Record<string, unknown>>;
+
+/** Sets one of this mod's settings for the person (`null`, or the schema's default, puts it back
+ *  to the default). Where Herdr keeps the values is its own: read them back with `modSettings()`.
+ *  Throws when they can't be written (settings.json has errors). `mod` (another mod's settings)
+ *  is for the Settings window only. Returns that mod's values as `modSettings()` will give them, at
+ *  once, before Herdr has read settings.json again. */
+export function setModSetting(key: string, value: unknown, mod?: string): Record<string, unknown>;
+
+/** Every mod folder whose `mod.schema.json` declares settings: its folder name, title (mod.json's,
+ *  else the folder's) and declared settings in schema order. Read from disk on each call: for
+ *  the Settings window, not a render. */
+export function modSchemas(): { mod: string; title: string; settings: Record<string, ModSettingSchema> }[];
+
+/** For the Settings window's Cursor page: a small stand-in terminal (a grid of cells, faint
+ *  placeholder lines and the cursor in `cursor_style`'s shape) as an element, made with `CursorPreview.new(id, {})` and kept across renders by `id`. A click
+ *  moves its cursor to the clicked cell and plays the cursor effect the settings ask for at
+ *  that moment (`cursor_trail`, `cursor_trail_style`, `cursor_arrival`, `cursor_arrival_size`, `cursor_arrival_intensity`,
+ *  `cursor_trail_duration_ms`, `cursor_trail_color`), drawn as a pane draws it; it draws frames
+ *  only while the effect runs. `props` takes nothing yet. */
+export const CursorPreview: { new: (id: string, props: import("gpui-kit").HostValue) => import("gpui-kit").NativeElement };
+
+/** About how wide `text` is in `fontPx` text, as `fitHeaderInfo` estimates it (wide
+ *  characters, Chinese, Japanese and Korean (CJK) and emoji, twice): for sizing what sits beside the info. */
+export function headerTextWidth(text: string, fontPx: number): number;
+
+/**
+ * Resolves with the folder's git status and its revision once there is an answer
+ * newer than revision `after` (without `after`: as soon as there is one). For
+ * work outside render:
+ *   let after; for (;;) { const { status, revision } = await nextGitStatus(dir, { after, files: true }); after = revision; ...; cx.notify(); }
+ */
+export function nextGitStatus(folder: string, options?: { on?: string | null; files?: boolean; after?: number }): Promise<{ status: GitStatus | false; revision: number }>;
+
+/** Asks git about the folder again now (as soon as its last look allows). */
+export function refreshGitStatus(folder: string, options?: { on?: string | null }): null;

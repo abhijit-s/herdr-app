@@ -51,7 +51,7 @@ static FONTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn note_fonts(cx: &gpui::App) {
     // Names starting with "." are the system's private UI fonts (macOS).
-    let mut names: Vec<String> = cx.text_system().all_font_names().into_iter().filter(|n| !n.starts_with('.')).collect();
+    let mut names: Vec<String> = crate::settings::font_names(cx).iter().filter(|n| !n.starts_with('.')).cloned().collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
     *FONTS.lock().unwrap() = names;
@@ -268,6 +268,10 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
                             }
                         }
                     }
+                    // mod.json actions naming the mod's own commands follow it.
+                    if entry.file_name() == "mod.json" {
+                        text = text.replace(&format!("\"{from}."), &format!("\"{to}."));
+                    }
                     std::fs::write(dest, text)?;
                 }
             }
@@ -367,6 +371,12 @@ pub struct Hint {
     /// `pane.go` can give it the keyboard.
     #[serde(default)]
     pub focusable: bool,
+    /// Its command palette entries, as written: `actions` reads them.
+    #[serde(default)]
+    pub actions: Value,
+    /// Its terminal menu entries, as written: `menu_items` reads them.
+    #[serde(default)]
+    pub menu_items: Value,
 }
 
 fn parse_link_rules(source: &std::io::Result<String>, link_manifest: bool) -> Result<Vec<links::Rule>, String> {
@@ -390,10 +400,13 @@ fn parse_link_rules(source: &std::io::Result<String>, link_manifest: bool) -> Re
 
 #[derive(Clone)]
 pub struct Found {
+    pub id: String,
     pub dir: PathBuf,
     pub hint: Hint,
+    /// Why mod.json couldn't be read as one (`hint` is then the default).
+    pub hint_error: Option<String>,
     pub has_view: bool,
-    pub link_rules: Rc<[links::Rule]>,
+    pub link_rules: std::sync::Arc<[links::Rule]>,
     pub stamp: SystemTime,
     pub manifest_error: Option<String>,
 }
@@ -421,7 +434,7 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
                 return None;
             }
             let source = std::fs::read_to_string(manifest_path);
-            let hint = source.as_ref().ok().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let (hint, hint_error) = hint_of(&source);
             let previous_rules = previous.get(&id).filter(|old| old.dir == dir).map(|old| &old.link_rules);
             let link_manifest = (has_link && !has_view) || previous_rules.is_some_and(|rules| !rules.is_empty());
             let (link_rules, manifest_error) = match parse_link_rules(&source, link_manifest) {
@@ -441,9 +454,175 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
                 .filter_map(|f| f.metadata().ok()?.modified().ok())
                 .max()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((id, Found { dir, hint, has_view, link_rules, stamp, manifest_error }))
+            Some((id.clone(), Found { id, dir, hint, hint_error, has_view, link_rules, stamp, manifest_error }))
         })
         .collect()
+}
+
+/// A mod.json that can't be read leaves the defaults, and why.
+fn read_hint(dir: &Path) -> (Hint, Option<String>) {
+    hint_of(&std::fs::read_to_string(dir.join("mod.json")))
+}
+
+fn hint_of(source: &std::io::Result<String>) -> (Hint, Option<String>) {
+    let Ok(text) = source else { return (Hint::default(), None) };
+    match serde_json::from_str(text) {
+        Ok(hint) => (hint, None),
+        Err(e) => (Hint::default(), Some(e.to_string())),
+    }
+}
+
+/// What is wrong with `dir`'s palette actions and terminal menu items, or with
+/// a mod.json that costs it them (`herdr-app check`).
+pub fn mod_json_problems(dir: &Path) -> Vec<String> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let id = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_owned();
+    let (hint, hint_error) = read_hint(&dir);
+    let found = Found { id, dir, hint, hint_error, has_view: true, link_rules: Default::default(), stamp: SystemTime::UNIX_EPOCH, manifest_error: None };
+    let mut problems = actions([&found]).1;
+    problems.extend(menu_items([&found]).1);
+    problems
+}
+
+/// Every mod's palette actions (`modActions()`), in folder order, and what is
+/// wrong with the ones left out, or with a mod.json Herdr can't read. An
+/// action is `{ title, command, args?, keywords? }` naming an app command;
+/// `mod.open` without a `name` opens the mod itself.
+pub fn actions<'a>(folders: impl IntoIterator<Item = &'a Found> + Clone) -> (Vec<Value>, Vec<String>) {
+    // A link mod's unreadable mod.json is reported once, as its `manifest_error`.
+    let unreadable = folders.clone().into_iter().filter(|f| f.manifest_error.is_none()).filter_map(|f| Some(format!("mod {}: mod.json: {}", f.id, f.hint_error.as_ref()?)));
+    let mut problems: Vec<String> = unreadable.collect();
+    let (list, more) = entries(folders, "actions", |h| &h.actions, action);
+    problems.extend(more);
+    (list, problems)
+}
+
+/// Every mod's terminal menu items (`menuItems()`), in folder order, and what
+/// is wrong with the ones left out. An item is `{ title, command, args?, when?,
+/// icon? }`; the menu runs it on the right-clicked terminal (`fill`).
+pub fn menu_items<'a>(folders: impl IntoIterator<Item = &'a Found>) -> (Vec<Value>, Vec<String>) {
+    entries(folders, "menu_items", |h| &h.menu_items, menu_item)
+}
+
+/// One mod.json list, checked entry by entry; a mod.json that couldn't be read
+/// is `actions`' to report.
+fn entries<'a>(
+    folders: impl IntoIterator<Item = &'a Found>,
+    field: &str,
+    of: fn(&Hint) -> &Value,
+    check: fn(&str, &Value) -> Result<Value, String>,
+) -> (Vec<Value>, Vec<String>) {
+    let mut list = Vec::new();
+    let mut problems = Vec::new();
+    for f in folders.into_iter().filter(|f| f.hint_error.is_none()) {
+        let entries = match of(&f.hint) {
+            Value::Null => continue,
+            Value::Array(entries) => entries,
+            _ => {
+                problems.push(format!("mod {}: {field}: expected a list", f.id));
+                continue;
+            }
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            match check(&f.id, entry) {
+                Ok(a) => list.push(a),
+                Err(why) => problems.push(format!("mod {}: {field}[{i}]: {why}", f.id)),
+            }
+        }
+    }
+    (list, problems)
+}
+
+fn action(mod_id: &str, entry: &Value) -> Result<Value, String> {
+    let (title, name, args) = match own_command(mod_id, entry) {
+        Some(own) => own?,
+        None => runnable(mod_id, entry, &[]).map(|(title, name, args, _)| (title, name, args))?,
+    };
+    let keywords = match entry.get("keywords") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(k)) => k,
+        Some(_) => return Err("keywords: expected a string".into()),
+    };
+    Ok(json!({ "mod": mod_id, "title": title, "command": name, "args": args, "keywords": keywords }))
+}
+
+/// An action naming one of this mod's own commands (`<mod>.<command>`, as
+/// keys.json binds them): the palette runs it like a key, delivering it to
+/// the mod's `nextCommand()`. None for anything else, an app command too.
+fn own_command(mod_id: &str, entry: &Value) -> Option<Result<(String, String, Value), String>> {
+    let name = entry.get("command")?.as_str()?;
+    let own = name.strip_prefix(mod_id)?.strip_prefix('.')?;
+    if own.is_empty() || crate::commands::find(name).is_some() {
+        return None;
+    }
+    let title = entry.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    Some(match (title, entry.get("args")) {
+        (None, _) => Err("needs a title".into()),
+        (Some(title), None | Some(Value::Null)) => Ok((title.to_owned(), name.to_owned(), json!({}))),
+        (Some(title), Some(Value::Object(args))) if args.is_empty() => Ok((title.to_owned(), name.to_owned(), json!({}))),
+        (Some(_), Some(_)) => Err(format!("{name}: a mod's own command takes no args")),
+    })
+}
+
+/// When a menu item shows: the terminal had a selection, its folder is known,
+/// or it is a tab's pane (not a layout terminal block).
+const MENU_WHEN: [&str; 3] = ["selected", "cwd", "pane"];
+
+fn menu_item(mod_id: &str, entry: &Value) -> Result<Value, String> {
+    let (title, name, args, mut fill) = runnable(mod_id, entry, &["pane", "terminal"])?;
+    let when = match entry.get("when") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(w)) if MENU_WHEN.contains(&w.as_str()) => json!(w),
+        Some(_) => return Err(format!("when: expected one of {}", MENU_WHEN.map(|w| format!("{w:?}")).join(", "))),
+    };
+    let icon = match entry.get("icon") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(f)) if f.ends_with(".svg") && !f.contains(['/', '\\']) => json!(format!("mods/{mod_id}/{f}")),
+        Some(_) => return Err("icon: expected an .svg file in the mod's folder".into()),
+    };
+    // mod.open's props get the clicked target whole.
+    if name == "mod.open" {
+        fill.push("props");
+    }
+    Ok(json!({ "mod": mod_id, "title": title, "command": name, "args": args, "when": when, "icon": icon, "fill": fill }))
+}
+
+/// A mod.json entry's title, app command and checked args, and which of
+/// `fillable` the command takes but the entry leaves open, for the caller to
+/// fill when it runs (so they count as given).
+fn runnable(mod_id: &str, entry: &Value, fillable: &[&'static str]) -> Result<(String, String, Value, Vec<&'static str>), String> {
+    let text = |k: &str| entry.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    let title = text("title").ok_or("needs a title")?;
+    let name = text("command").ok_or("needs a command")?;
+    let command = crate::commands::find(name).ok_or_else(|| format!("no command {name:?}"))?;
+    let mut args = match entry.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(args @ Value::Object(_)) => args.clone(),
+        Some(_) => return Err("args: expected an object".into()),
+    };
+    if name == "mod.open" && crate::commands::missing(command, &json!({ "name": args.get("name") })).is_some() {
+        args["name"] = json!(mod_id);
+    }
+    if name == "mod.open" && !args["name"].is_string() {
+        return Err("mod.open: name: expected a mod's folder name".into());
+    }
+    crate::commands::validate_args(command, &args)?;
+    let fill: Vec<&'static str> = fillable
+        .iter()
+        .copied()
+        .filter(|k| command.args.iter().any(|a| a.name == *k) && args.get(*k).is_none_or(Value::is_null))
+        .collect();
+    let mut given = args.clone();
+    for k in &fill {
+        given[*k] = json!("filled");
+    }
+    if let Some(missing) = crate::commands::missing(command, &given) {
+        return Err(format!("{name}: needs {missing}"));
+    }
+    if args.get("props").is_some_and(|p| !p.is_object() && !p.is_null()) {
+        return Err(format!("{name}: props: expected an object"));
+    }
+    Ok((title.to_owned(), name.to_owned(), args, fill))
 }
 
 /// What mods ask of the window.
@@ -455,9 +634,21 @@ pub enum Request {
     SetWindowTitle(Option<String>),
     /// The app icon's badge (the Dock on macOS); `None` clears it.
     SetBadge(Option<String>),
+    /// A native notification a mod posts (alert.rs); the same tag replaces it.
+    /// Fork: with an agent's look, it sounds and looks as the settings say.
+    SystemNotify(gpui::SystemNotification, Option<crate::alert::AgentLook>),
+    /// Takes down the notification with this system tag (alert.rs).
+    WithdrawSystemNotification(String),
+    /// Every copy re-renders.
     Refresh,
+    /// Copies whose reads changed re-render (`snapshot_changed`).
+    Changed,
+    /// A look at a folder's git status finished.
+    Git(crate::git_status::Update),
     /// From `herdr-app do` / `herdr-app status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
+    /// `terminalLines`: a terminal's last `lines` lines with their faint stretches, or null.
+    Lines { terminal: String, lines: usize, reply: async_channel::Sender<Value> },
 }
 
 static REQUESTS: OnceLock<async_channel::Sender<Request>> = OnceLock::new();
@@ -498,11 +689,17 @@ pub fn shared(key: &str) -> Option<Value> {
     with_shared(|s| s.values.get(key).cloned())
 }
 
-/// Sets a value every mod can read (persisted in shared.json); mods re-render.
+/// Sets a value every mod can read (persisted in shared.json); the copies that read it re-render.
 pub fn set_shared(key: String, value: Value) {
+    let read_key = shared_key(&key);
     if with_shared(|s| s.set(key, value)) {
-        request(Request::Refresh);
+        bump_revision(&read_key);
+        request(Request::Changed);
     }
+}
+
+fn shared_key(key: &str) -> String {
+    format!("shared\u{0}{key}")
 }
 
 fn with_shared<R>(f: impl FnOnce(&mut SharedStore) -> R) -> R {
@@ -617,7 +814,20 @@ thread_local! {
     /// not act on the person's keys).
     static SHOWN_COPIES: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static LIVE_READS: RefCell<HashMap<u64, Weak<RefCell<LiveReads>>>> = RefCell::new(HashMap::new());
-    static REVISIONS: RefCell<HashMap<&'static str, u64>> = RefCell::new(HashMap::new());
+    /// Each loaded copy's props, which the window can replace without
+    /// reloading the copy (`set_props`).
+    static LIVE_PROPS: RefCell<HashMap<u64, Weak<RefCell<Value>>>> = RefCell::new(HashMap::new());
+    /// How often each thing mods read has changed: a snapshot key, `shared\0<key>`,
+    /// a folder's git status (`git_status::Place::read_key`).
+    static REVISIONS: RefCell<HashMap<String, u64>> = RefCell::new(HashMap::new());
+    /// `keys()` as last served, with when its files had changed (`keys_part`).
+    static KEYS_PART: RefCell<Option<(FileStamp, std::sync::Arc<Value>)>> = const { RefCell::new(None) };
+    /// Snapshot parts by key, with the revision they were copied at (`shared_part`).
+    static SHARED_PARTS: RefCell<HashMap<&'static str, (u64, std::sync::Arc<Value>)>> = RefCell::new(HashMap::new());
+    /// `panes()` with its live scroll positions, from the part and numbers it was made of (`panes_part`).
+    static PANES_PART: RefCell<Option<PanesPart>> = const { RefCell::new(None) };
+    /// Copies passed over by a refresh while hidden: refreshed once shown.
+    static MISSED: RefCell<std::collections::HashSet<u64>> = RefCell::new(std::collections::HashSet::new());
     static COPY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -634,16 +844,25 @@ pub struct Snapshot {
     program_backgrounds: HashMap<String, crate::vt::Rgb>,
     pub terminals: Value,
     pub focused: Value,
+    /// The focus history (`focus_history.rs`), newest first.
+    pub places: Value,
     /// Floating blocks by id: { edge, align, vertical }.
     pub floats: Value,
     /// { platform, titlebar, buttons, maximized, fullscreen, active, visible }.
     pub window: Value,
+    /// The shown layout's spacing fields (`layout_sync::spacing_fields`): a
+    /// reader redraws when these change, not on every layout click.
+    pub spacing: Value,
+    /// Every mod's palette actions (`actions`).
+    pub actions: Value,
+    /// Every mod's terminal menu items (`menu_items`).
+    pub menu_items: Value,
 }
 
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot { layout: Value::Null, layout_options: json!({}), unavailable_layout_options: json!({}), spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), program_backgrounds: HashMap::new(), terminals: json!([]), focused: Value::Null, places: json!([]), floats: json!({}), window: Value::Null, spacing: Value::Null, actions: json!([]), menu_items: json!([]) }
     }
 }
 
@@ -658,9 +877,25 @@ fn publish(key: &'static str, set: impl FnOnce(&mut Snapshot) -> (Value, Value))
 fn publish_changed(key: &'static str, set: impl FnOnce(&mut Snapshot) -> bool) -> bool {
     let changed = SNAPSHOT.with(|s| set(&mut s.borrow_mut()));
     if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry(key).or_default() += 1);
+        bump_revision(key);
     }
     changed
+}
+
+/// How many times `key` changed, for tests.
+#[cfg(test)]
+pub fn revision(key: &str) -> u64 {
+    REVISIONS.with_borrow(|r| r.get(key).copied().unwrap_or(0))
+}
+
+/// Something mods read changed: the copies that read it redraw.
+pub fn bump_revision(key: &str) {
+    REVISIONS.with_borrow_mut(|r| match r.get_mut(key) {
+        Some(n) => *n += 1,
+        None => {
+            r.insert(key.to_owned(), 1);
+        }
+    });
 }
 
 pub fn publish_layout(layout: &Node) -> bool {
@@ -680,6 +915,9 @@ pub fn publish_layout_options(v: Value) -> bool {
 pub fn publish_unavailable_layout_options(v: Value) -> bool {
     publish("unavailableLayoutOptions", |s| (std::mem::replace(&mut s.unavailable_layout_options, v.clone()), v))
 }
+pub fn publish_spacing(v: Value) -> bool {
+    publish("spacing", |s| (std::mem::replace(&mut s.spacing, v.clone()), v))
+}
 pub fn publish_machines(v: Value) -> bool {
     publish("machines", |s| (std::mem::replace(&mut s.machines, v.clone()), v))
 }
@@ -689,8 +927,30 @@ pub fn publish_spaces(v: Value) -> bool {
 pub fn publish_agents(v: Value) -> bool {
     publish("agents", |s| (std::mem::replace(&mut s.agents, v.clone()), v))
 }
+/// `spaces()` as last published, for tests.
+#[cfg(test)]
+pub fn published_spaces() -> Value {
+    SNAPSHOT.with(|s| s.borrow().spaces.clone())
+}
+/// `panes()` as last published, for tests.
+#[cfg(test)]
+pub fn published_panes() -> Value {
+    SNAPSHOT.with(|s| s.borrow().panes.clone())
+}
+/// `agents()` as last published, for tests.
+#[cfg(test)]
+pub fn published_agents() -> Value {
+    SNAPSHOT.with(|s| s.borrow().agents.clone())
+}
+
+/// `modActions()` as last published, for tests.
+#[cfg(test)]
+pub fn published_actions() -> Value {
+    SNAPSHOT.with(|s| s.borrow().actions.clone())
+}
+
 pub fn panes_scrolled() {
-    REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+    bump_revision("panes");
 }
 
 pub fn track_pane_view(pane: String, view: &gpui::Entity<crate::terminal::TerminalView>) {
@@ -710,7 +970,7 @@ pub fn publish_program_backgrounds(backgrounds: HashMap<String, crate::vt::Rgb>)
         true
     });
     if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+        bump_revision("panes");
     }
     changed
 }
@@ -728,7 +988,7 @@ pub fn publish_pane_program_background(pane: &str, color: Option<crate::vt::Rgb>
         true
     });
     if changed {
-        REVISIONS.with_borrow_mut(|r| *r.entry("panes").or_default() += 1);
+        bump_revision("panes");
     }
     changed
 }
@@ -789,19 +1049,30 @@ pub fn publish_focused(mut v: Value) -> bool {
         (std::mem::replace(&mut s.focused, v.clone()), v)
     })
 }
+pub fn publish_places(v: Value) -> bool {
+    publish("places", |s| (std::mem::replace(&mut s.places, v.clone()), v))
+}
+pub fn publish_actions(v: Value) -> bool {
+    publish("actions", |s| (std::mem::replace(&mut s.actions, v.clone()), v))
+}
+pub fn publish_menu_items(v: Value) -> bool {
+    publish("menu_items", |s| (std::mem::replace(&mut s.menu_items, v.clone()), v))
+}
 
 #[derive(Default)]
-struct LiveReads(HashMap<&'static str, u64>);
+struct LiveReads(HashMap<String, u64>);
 
 impl LiveReads {
-    fn record(&mut self, key: &'static str, revisions: &HashMap<&'static str, u64>) {
-        self.0.entry(key).or_insert_with(|| revisions.get(key).copied().unwrap_or(0));
+    fn record(&mut self, key: &str, revisions: &HashMap<String, u64>) {
+        if !self.0.contains_key(key) {
+            self.0.insert(key.to_owned(), revisions.get(key).copied().unwrap_or(0));
+        }
     }
 
-    fn changed(&mut self, revisions: &HashMap<&'static str, u64>) -> bool {
+    fn changed(&mut self, revisions: &HashMap<String, u64>) -> bool {
         let mut changed = false;
         for (key, seen) in &mut self.0 {
-            let revision = revisions.get(key).copied().unwrap_or(0);
+            let revision = revisions.get(key.as_str()).copied().unwrap_or(0);
             changed |= *seen != revision;
             *seen = revision;
         }
@@ -810,33 +1081,12 @@ impl LiveReads {
 }
 
 fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
+    record(reads, key);
+    SNAPSHOT.with(|s| to_host(f(&s.borrow())))
+}
+
+fn record(reads: &RefCell<LiveReads>, key: &str) {
     REVISIONS.with_borrow(|r| reads.borrow_mut().record(key, r));
-    SNAPSHOT.with(|s| {
-        let snapshot = s.borrow();
-        if key != "panes" {
-            return to_host(f(&snapshot));
-        }
-        // Output and resizing change these numbers without invalidating mods.
-        let mut panes = snapshot.panes.clone();
-        for pane in panes.as_array_mut().into_iter().flatten() {
-            let id = pane["pane"].as_str().unwrap_or_default();
-            let background = snapshot.program_backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
-            pane["program_background"] = json!(background);
-        }
-        herdr_shell::with_current_app(|cx| {
-            PANE_VIEWS.with_borrow(|views| {
-                for pane in panes.as_array_mut().into_iter().flatten() {
-                    let id = pane["pane"].as_str().unwrap_or_default();
-                    let view = views.get(&format!("{id}#swap")).and_then(|v| v.upgrade())
-                        .or_else(|| views.get(id).and_then(|v| v.upgrade()));
-                    if let Some(view) = view {
-                        pane["scroll"] = view.read(cx).scroll_metrics().map(|m| m.json()).unwrap_or(Value::Null);
-                    }
-                }
-            });
-        });
-        to_host(&panes)
-    })
 }
 
 fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
@@ -874,7 +1124,114 @@ fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
 }
 
 fn reader(reads: Rc<RefCell<LiveReads>>, key: &'static str, f: fn(&Snapshot) -> &Value) -> impl Fn(&herdr_shell::HostArguments) -> herdr_shell::HostResult {
-    move |_| Ok(read(&reads, key, f))
+    move |_| {
+        record(&reads, key);
+        Ok(HostValue::Json(if key == "panes" { panes_part(f) } else { shared_part(key, f) }))
+    }
+}
+
+/// `panes()`: the shared part with each terminal pane's `scroll` read live,
+/// as output and resizing move it without a new revision. Copied again only
+/// when the part or a pane's numbers changed.
+fn panes_part(f: fn(&Snapshot) -> &Value) -> std::sync::Arc<Value> {
+    let base = shared_part("panes", f);
+    let scrolls = herdr_shell::with_current_app(|cx| pane_scrolls(&base, cx)).unwrap_or_default();
+    with_scrolls(base, scrolls)
+}
+
+/// Each listed pane's scroll, from the terminal it shows (`shown_view`).
+fn pane_scrolls(panes: &Value, cx: &gpui::App) -> PaneScrolls {
+    PANE_VIEWS.with_borrow(|views| {
+        panes.as_array().into_iter().flatten().enumerate().filter_map(|(i, pane)| {
+            let view = pane["pane"].as_str().and_then(|id| shown_view(views, id))?;
+            Some((i, view.read(cx).scroll_metrics()))
+        }).collect()
+    })
+}
+
+/// The terminal a pane shows: one swapped in (`<pane>#swap`, `terminal.show`) over its own.
+fn shown_view(views: &HashMap<String, gpui::WeakEntity<crate::terminal::TerminalView>>, pane: &str) -> Option<gpui::Entity<crate::terminal::TerminalView>> {
+    views.get(&format!("{pane}#swap")).and_then(|v| v.upgrade()).or_else(|| views.get(pane).and_then(|v| v.upgrade()))
+}
+
+type PaneScrolls = Vec<(usize, Option<crate::terminal::ScrollMetrics>)>;
+
+/// The shared part, the numbers laid over it, and the result (`with_scrolls`).
+type PanesPart = (std::sync::Arc<Value>, PaneScrolls, std::sync::Arc<Value>);
+
+/// `base` with `scroll` set on the panes at those places, the last answer
+/// reused while `base` and the numbers are the same.
+fn with_scrolls(base: std::sync::Arc<Value>, scrolls: PaneScrolls) -> std::sync::Arc<Value> {
+    PANES_PART.with_borrow_mut(|cached| {
+        if let Some((seen_base, seen, part)) = cached.as_ref()
+            && std::sync::Arc::ptr_eq(seen_base, &base)
+            && *seen == scrolls
+        {
+            return part.clone();
+        }
+        let mut panes = (*base).clone();
+        // A background change bumps the `panes` revision, so `base` is new then too.
+        SNAPSHOT.with_borrow(|s| with_program_backgrounds(&mut panes, &s.program_backgrounds));
+        for (i, scroll) in &scrolls {
+            panes[*i]["scroll"] = scroll.map_or(Value::Null, crate::terminal::ScrollMetrics::json);
+        }
+        let part = std::sync::Arc::new(panes);
+        *cached = Some((base, scrolls, part.clone()));
+        part
+    })
+}
+
+/// `keys()`, listed again only once keys.json or the mods folder changed: a
+/// status bar mod reads it every render, and reading the file and looking
+/// for every mod a binding names cost more than the rest of its render.
+fn keys_part() -> std::sync::Arc<Value> {
+    let modified = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let stamp = (modified(&crate::keys::path()), modified(&mods_dir()));
+    KEYS_PART.with_borrow_mut(|part| {
+        cached_part(part, stamp, || {
+            let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
+            Value::Array(list)
+        })
+    })
+}
+
+type FileStamp = (Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+
+fn cached_part(part: &mut Option<(FileStamp, std::sync::Arc<Value>)>, stamp: FileStamp, make: impl FnOnce() -> Value) -> std::sync::Arc<Value> {
+    match part {
+        Some((seen, value)) if *seen == stamp => value.clone(),
+        _ => {
+            let value = std::sync::Arc::new(make());
+            *part = Some((stamp, value.clone()));
+            value
+        }
+    }
+}
+
+/// One snapshot part, copied once per revision and shared by every read of
+/// it: the script's copy is built straight from it rather than from a
+/// converted copy per call.
+fn shared_part(key: &'static str, f: fn(&Snapshot) -> &Value) -> std::sync::Arc<Value> {
+    let revision = REVISIONS.with_borrow(|r| r.get(key).copied().unwrap_or(0));
+    SHARED_PARTS.with_borrow_mut(|parts| {
+        if let Some((seen, part)) = parts.get(key)
+            && *seen == revision
+        {
+            return part.clone();
+        }
+        let part = std::sync::Arc::new(SNAPSHOT.with(|s| f(&s.borrow()).clone()));
+        parts.insert(key, (revision, part.clone()));
+        part
+    })
+}
+
+/// Each pane's `program_background`: what its program paints the alternate screen's edges, or null.
+fn with_program_backgrounds(panes: &mut Value, backgrounds: &HashMap<String, crate::vt::Rgb>) {
+    for pane in panes.as_array_mut().into_iter().flatten() {
+        let id = pane["pane"].as_str().unwrap_or_default();
+        let background = backgrounds.get(id).map(|&crate::vt::Rgb(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"));
+        pane["program_background"] = json!(background);
+    }
 }
 
 /// Reads in callbacks and child views count too: keep their dependencies until the copy unloads.
@@ -884,6 +1241,12 @@ pub fn snapshot_changed(copy: u64) -> bool {
             REVISIONS.with_borrow(|r| reads.borrow_mut().changed(r))
         })
     })
+}
+
+/// Gives a loaded copy new props, read by its next render (the caller
+/// refreshes it). Returns whether the copy is still loaded.
+pub fn set_props(copy: u64, props: Value) -> bool {
+    LIVE_PROPS.with_borrow(|copies| copies.get(&copy).and_then(Weak::upgrade).map(|p| *p.borrow_mut() = props).is_some())
 }
 
 /// Delivers `command` to every shown copy of `mod`. Returns whether any listens.
@@ -915,9 +1278,27 @@ pub fn send_command_to(copy: u64, command: &str) -> bool {
     })
 }
 
-/// The copies on screen now (`prepare_load` numbers them).
-pub fn set_shown_copies(copies: std::collections::HashSet<u64>) {
-    SHOWN_COPIES.with(|s| *s.borrow_mut() = copies);
+/// The copies on screen now (`prepare_load` numbers them); returns those that just came into view.
+pub fn set_shown_copies(copies: std::collections::HashSet<u64>) -> Vec<u64> {
+    SHOWN_COPIES.with_borrow_mut(|shown| {
+        let fresh = copies.difference(shown).copied().collect();
+        *shown = copies;
+        fresh
+    })
+}
+
+pub fn is_shown(copy: u64) -> bool {
+    SHOWN_COPIES.with_borrow(|s| s.contains(&copy))
+}
+
+/// A refresh of every copy passed over hidden `copy`: it redraws once shown.
+pub fn missed(copy: u64) {
+    MISSED.with_borrow_mut(|m| m.insert(copy));
+}
+
+/// Whether `copy`, coming into view, has a refresh to catch up on.
+pub fn take_missed(copy: u64) -> bool {
+    MISSED.with_borrow_mut(|m| m.remove(&copy))
 }
 
 pub fn new_overlay_id() -> String {
@@ -960,10 +1341,21 @@ pub fn from_host(v: &HostValue) -> Value {
         HostValue::Str(s) => Value::String(s.clone()),
         HostValue::Array(a) => Value::Array(a.iter().map(from_host).collect()),
         HostValue::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), from_host(v))).collect()),
+        HostValue::Json(v) => (**v).clone(),
     }
 }
 
 pub const DECLARATIONS: &str = include_str!("../defaults/herdr.d.ts");
+
+/// `(folder, { on })`: the folder as given, without a trailing slash.
+fn git_place(a: &herdr_shell::HostArguments) -> Result<crate::git_status::Place, HostError> {
+    let folder = a.string(0)?;
+    let folder = if folder.len() > 1 { folder.trim_end_matches('/') } else { folder };
+    if folder.is_empty() {
+        return Err(HostError::new("gitStatus needs a folder"));
+    }
+    Ok(crate::git_status::Place { on: opt_str(a.get(1), "on").filter(|m| !m.is_empty()), folder: folder.to_owned() })
+}
 
 fn strings(v: Option<&HostValue>) -> Vec<String> {
     v.and_then(HostValue::as_array).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
@@ -1196,23 +1588,32 @@ fn read_remote_with(
     Ok(Some(String::from_utf8_lossy(&out).into_owned()))
 }
 
-fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
-    let (tx, rx) = async_channel::bounded(1);
-    let run = move || {
-        let r = match on {
-            Some(m) => run_remote_with_limit(&m, &command, &args, cwd, limit).map(|(c, o, e)| (c, String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned())),
-            None => run_blocking(&command, &args, cwd, limit),
-        };
-        let _ = tx.send_blocking(r);
-    };
-    #[cfg(not(test))]
-    std::thread::spawn(run);
-    // GPUI tests cannot be woken from a foreign thread. Queue the real result
-    // before polling the receiver, without changing production dispatch.
+/// Blocking work for a mod's async host function, off the window thread.
+/// Under test it runs when first polled instead: a thread of its own would
+/// wake GPUI's test scheduler from outside, which fails the test as not
+/// deterministic.
+pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = Option<T>> + Send {
     #[cfg(test)]
-    run();
+    {
+        async move { Some(work()) }
+    }
+    #[cfg(not(test))]
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(work());
+        });
+        async move { rx.recv().await.ok() }
+    }
+}
+
+fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Option<String>, limit: Duration) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    let ran = off_thread(move || match on {
+        Some(m) => run_remote_with_limit(&m, &command, &args, cwd, limit).map(|(c, o, e)| (c, String::from_utf8_lossy(&o).into_owned(), String::from_utf8_lossy(&e).into_owned())),
+        None => run_blocking(&command, &args, cwd, limit),
+    });
     async move {
-        let (code, stdout, stderr) = rx.recv().await.map_err(|_| HostError::new("the command was lost"))?.map_err(HostError::new)?;
+        let (code, stdout, stderr) = ran.await.ok_or_else(|| HostError::new("the command was lost"))?.map_err(HostError::new)?;
         Ok(HostObject::new().field("code", code as f64).field("stdout", stdout).field("stderr", stderr).into())
     }
 }
@@ -1228,6 +1629,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         copies.insert(copy, Rc::downgrade(&reads));
     });
     let props = inst.props.clone();
+    let live_props = Rc::new(RefCell::new(inst.props.clone()));
+    LIVE_PROPS.with_borrow_mut(|copies| {
+        copies.retain(|_, props| props.strong_count() > 0);
+        copies.insert(copy, Rc::downgrade(&live_props));
+    });
     let feedback_frame = inst.name == "frame-feedback";
     let settings_frame = inst.name == "frame-settings";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
@@ -1237,7 +1643,10 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         commands.retain(|(_, _, tx)| !tx.is_closed());
         commands.push((copy, inst.name.clone(), cmd_tx));
     });
+    let clicks = crate::alert::listen(&inst.name);
+    let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
     let module = HostModule::new("herdr")
+        .component("CursorPreview", |args, window, cx| crate::window::cursor_preview::element(args.id(), window, cx))
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
             if checking() { tracing::warn!("check: mod exec'd `{command}`; the child runs for real"); }
@@ -1266,6 +1675,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(exec_future("hc".into(), strings(a.get(0)), None, None, EXEC_LIMIT))
         })
         .function("checking", |_| Ok(HostValue::Bool(checking())))
+        .async_function("terminalLines", |a| {
+            let terminal = a.string(0)?.to_owned();
+            let lines = a.get(1).and_then(|o| o.get("lines")).and_then(HostValue::as_number).map_or(usize::MAX, |n| n.max(0.0) as usize);
+            let (reply, answer) = async_channel::bounded(1);
+            request(Request::Lines { terminal, lines, reply });
+            Ok(async move { answer.recv().await.map(|v| to_host(&v)).map_err(|_| HostError::new("no window to read terminals from")) })
+        })
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
         .function("appHome", |_| Ok(app_dir().to_string_lossy().into_owned().into()))
         .function("fonts", |_| Ok(to_host(&json!(*FONTS.lock().unwrap()))))
@@ -1313,12 +1729,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let on = opt_str(a.get(0), "on");
             // The table is loaded on the window thread; workers have only defaults.
             let list = crate::programs::startable();
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(known_agents(on, list));
-            });
+            let found = off_thread(move || known_agents(on, list));
             Ok(async move {
-                let agents = rx.recv().await.map_err(|_| HostError::new("the agent check was lost"))?.map_err(HostError::new)?;
+                let agents = found.await.ok_or_else(|| HostError::new("the agent check was lost"))?.map_err(HostError::new)?;
                 Ok(to_host(&agents))
             })
         })
@@ -1409,12 +1822,31 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             request(Request::SetBadge(text));
             Ok(HostValue::Null)
         })
+        .function("systemNotify", move |a| {
+            let n = from_host(a.value(0)?);
+            let field = |k: &str| n.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+            let (tag, title) = (field("tag"), field("title"));
+            if tag.is_empty() || title.is_empty() {
+                return Err(HostError::new("systemNotify needs { tag, title }"));
+            }
+            let look = crate::alert::AgentLook::of(n.get("agent")).map_err(HostError::new)?;
+            request(Request::SystemNotify(crate::alert::notification(&notify_as, &tag, title, field("body")), look));
+            Ok(HostValue::Null)
+        })
+        .function("withdrawSystemNotification", move |a| {
+            request(Request::WithdrawSystemNotification(crate::alert::system_tag(&withdraw_as, a.string(0)?)));
+            Ok(HostValue::Null)
+        })
         .function("terminals", reader(reads.clone(), "terminals", |s| &s.terminals))
         .function("terminalRows", terminal_rows)
         .function("focused", reader(reads.clone(), "focused", |s| &s.focused))
+        .function("recentPlaces", reader(reads.clone(), "places", |s| &s.places))
         .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
+        .function("layoutSpacing", reader(reads.clone(), "spacing", |s| &s.spacing))
         .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
+        .function("modActions", reader(reads.clone(), "actions", |s| &s.actions))
+        .function("menuItems", reader(reads.clone(), "menu_items", |s| &s.menu_items))
         .function("commands", |_| {
             let list: Vec<Value> = crate::commands::COMMANDS
                 .iter()
@@ -1426,12 +1858,55 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(to_host(&Value::Array(list)))
         })
         .function("window", reader(reads.clone(), "window", |s| &s.window))
-        .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
-        .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
-        .function("keys", |_| {
-            let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
-            Ok(to_host(&Value::Array(list)))
+        .function("theme", {
+            let reads = reads.clone();
+            move |_| {
+                record(&reads, "theme");
+                Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null)))
+            }
         })
+        .function("settings", |_| Ok(HostValue::Json(crate::settings::for_mods())))
+        .function("modSettings", {
+            // The schema is read when the mod loads: changing it changes the
+            // mod's folder, which loads it again. The frame (Settings) may
+            // name another mod, whose schema it reads then.
+            let schema_defaults = |name: &str| crate::mod_settings::read_schema(&crate::mod_settings::dir_of(name)).map(|s| crate::mod_settings::defaults(&crate::mod_settings::declared(&s))).unwrap_or_default();
+            let own = schema_defaults(&inst.name);
+            let name = inst.name.clone();
+            let reads = reads.clone();
+            move |a| {
+                let other = a.get(0).and_then(HostValue::as_str).filter(|_| name.starts_with("frame-")).map(str::to_owned);
+                let (defaults, of) = match &other {
+                    Some(m) => (schema_defaults(m), m.as_str()),
+                    None => (own.clone(), name.as_str()),
+                };
+                record(&reads, &crate::mod_settings::read_key(of));
+                Ok(to_host(&crate::mod_settings::merged(&defaults, &crate::settings::get().mods, of)))
+            }
+        })
+        .async_function("nextModSettings", {
+            let changes = crate::mod_settings::listen(&inst.name, crate::mod_settings::read_schema(&crate::mod_settings::dir_of(&inst.name)).map(|s| crate::mod_settings::defaults(&crate::mod_settings::declared(&s))).unwrap_or_default());
+            move |_| {
+                let rx = changes.clone();
+                Ok(async move { rx.recv().await.map(|v| to_host(&v)).map_err(|_| HostError::new("herdr-app is shutting down")) })
+            }
+        })
+        .function("setModSetting", {
+            let name = inst.name.clone();
+            move |a| {
+                let key = a.string(0)?.to_owned();
+                let value = a.get(1).map(from_host).filter(|v| !v.is_null());
+                let of = match a.get(2).and_then(HostValue::as_str) {
+                    Some(m) if name.starts_with("frame-") => m.to_owned(),
+                    Some(_) => return Err(HostError::new("setModSetting: only Settings writes another mod's settings")),
+                    None => name.clone(),
+                };
+                Ok(to_host(&crate::mod_settings::write(&of, &key, value).map_err(HostError::new)?))
+            }
+        })
+        .function("modSchemas", |_| Ok(to_host(&crate::mod_settings::schemas(scan(&BTreeMap::new()).values()))))
+        .function("toastLooks", |_| Ok(HostValue::Json(crate::settings::toast_looks())))
+        .function("keys", |_| Ok(HostValue::Json(keys_part())))
         .function("openOverlay", |a| {
             let mut spec = from_host(a.value(0)?);
             if spec.get("mod").is_none()
@@ -1461,10 +1936,14 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let reads = reads.clone();
             move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(&reads, "floats", |s| s.floats.get(id).unwrap_or(&Value::Null))))
         })
-        .function("props", move |_| Ok(to_host(&props)))
-        .function("shared", |a| {
-            let k = a.string(0)?;
-            Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
+        .function("props", move |_| Ok(to_host(&live_props.borrow())))
+        .function("shared", {
+            let reads = reads.clone();
+            move |a| {
+                let k = a.string(0)?;
+                record(&reads, &shared_key(k));
+                Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
+            }
         })
         .function("setShared", |a| {
             set_shared(a.string(0)?.to_owned(), from_host(a.value(1)?));
@@ -1474,9 +1953,43 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let path = a.string(0)?.to_owned();
             Ok(async move { crate::files::next_change(path).await.map(|v| to_host(&json!(v))).map_err(HostError::new) })
         })
+        .function("gitStatus", {
+            let reads = reads.clone();
+            move |a| {
+                let place = git_place(a)?;
+                let files = a.get(1).and_then(|o| o.get("files")).and_then(HostValue::as_bool).unwrap_or(false);
+                record(&reads, &place.read_key());
+                Ok(crate::git_status::read(&place, |v, revision, _| to_host(&crate::git_status::shown(v, revision, files))))
+            }
+        })
+        .function("fitHeaderInfo", |a| {
+            crate::header_info::fit_for_mods(from_host(a.value(0)?), a.number(1)? as f32, a.number(2)? as f32).map(|v| to_host(&v)).map_err(HostError::new)
+        })
+        .function("headerInfoPreview", |a| Ok(to_host(&crate::header_info::preview_for_mods(a.string(0)?))))
+        .function("cardInfoPreview", |a| Ok(to_host(&crate::header_info::card_preview_for_mods(a.get(0).and_then(HostValue::as_str)))))
+        .function("headerTextWidth", |a| Ok(HostValue::Number(crate::header_info::width(a.string(0)?, a.number(1)? as f32) as f64)))
+        .async_function("nextGitStatus", |a| {
+            let place = git_place(a)?;
+            let options = a.get(1);
+            let files = options.and_then(|o| o.get("files")).and_then(HostValue::as_bool).unwrap_or(false);
+            let after = options.and_then(|o| o.get("after")).and_then(HostValue::as_number).map(|n| n as u64);
+            let next = crate::git_status::next(&place, after, files);
+            Ok(async move { next.recv().await.map(|v| to_host(&v)).map_err(|_| HostError::new("herdr-app is shutting down")) })
+        })
+        .function("refreshGitStatus", |a| {
+            crate::git_status::refresh(&git_place(a)?);
+            Ok(HostValue::Null)
+        })
         .async_function("nextCommand", move |_| {
             let rx = commands.clone();
             Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("herdr-app is shutting down")) })
+        })
+        .async_function("nextSystemNotificationClick", move |_| {
+            let rx = clicks.clone();
+            Ok(async move {
+                let tag = rx.recv().await.map_err(|_| HostError::new("herdr-app is shutting down"))?;
+                Ok(HostObject::new().field("tag", tag).into())
+            })
         });
     if settings_frame {
         module
@@ -1712,7 +2225,7 @@ mod tests {
             assert_eq!(check_link_mod(&dir).unwrap_err().to_string(), error);
             let found = scan_dir(&root, "", &original);
             assert_eq!(found["example"].manifest_error.as_deref(), Some(error));
-            assert!(Rc::ptr_eq(&found["example"].link_rules, &original["example"].link_rules));
+            assert!(std::sync::Arc::ptr_eq(&found["example"].link_rules, &original["example"].link_rules));
         }
 
         std::fs::write(&manifest, "{}").unwrap();
@@ -1972,10 +2485,10 @@ mod tests {
         let mut chrome = LiveReads::default();
         list.record("agents", &revisions);
         chrome.record("layout", &revisions);
-        revisions.insert("terminals", 1);
+        revisions.insert("terminals".into(), 1);
         assert!(!list.changed(&revisions));
         assert!(!chrome.changed(&revisions));
-        revisions.insert("agents", 1);
+        revisions.insert("agents".into(), 1);
         // A callback reading the new snapshot must not swallow a pending redraw.
         list.record("agents", &revisions);
         assert!(list.changed(&revisions));
@@ -1983,7 +2496,7 @@ mod tests {
         assert!(!list.changed(&revisions));
         // Dependencies first read by a child or a callback remain subscribed.
         list.record("focused", &revisions);
-        revisions.insert("focused", 1);
+        revisions.insert("focused".into(), 1);
         assert!(list.changed(&revisions));
     }
 
@@ -2009,11 +2522,10 @@ mod tests {
         std::thread::spawn(|| {
             publish_panes(json!([{"pane":"p1"}, {"pane":"p2"}]));
             assert!(publish_pane_program_background("p1", Some(crate::vt::Rgb(24, 87, 149))));
-            let panes = read(&RefCell::new(LiveReads::default()), "panes", |s| &s.panes);
-            assert_eq!(panes, to_host(&json!([
+            assert_eq!(*panes_part(|s| &s.panes), json!([
                 {"pane":"p1", "program_background":"#185795"},
                 {"pane":"p2", "program_background":null},
-            ])));
+            ]));
         }).join().unwrap();
     }
 
@@ -2036,6 +2548,325 @@ mod tests {
             drop(reads);
             assert!(!snapshot_changed(1));
         }).join().unwrap();
+    }
+
+    /// A focus change that shades the sidebar bumps `theme`: only the copies
+    /// whose `herdr` module answered `theme()` redraw.
+    #[test]
+    fn a_theme_bump_refreshes_only_theme_readers() {
+        std::thread::spawn(|| {
+            let none = herdr_shell::HostArguments::new([]);
+            let themed = module(Instance { name: "themed".into(), props: Value::Null }, 101);
+            let other = module(Instance { name: "other".into(), props: Value::Null }, 102);
+            themed.call("theme", &none).unwrap();
+            other.call("spaces", &none).unwrap();
+            assert!(!snapshot_changed(101) && !snapshot_changed(102));
+            bump_revision("theme");
+            assert!(snapshot_changed(101), "a copy that read theme() redraws");
+            assert!(!snapshot_changed(102), "one that didn't stays");
+        }).join().unwrap();
+    }
+
+    /// `settings()` hands out the value built at the last settings change,
+    /// without building it again per call.
+    #[test]
+    fn settings_hands_out_the_value_built_at_the_last_change() {
+        std::thread::spawn(|| {
+            let host = module(Instance { name: "reader".into(), props: Value::Null }, 103);
+            let none = herdr_shell::HostArguments::new([]);
+            match host.call("settings", &none).unwrap() {
+                HostValue::Json(v) => assert!(std::sync::Arc::ptr_eq(&v, &crate::settings::for_mods())),
+                other => panic!("settings() answered {other:?}"),
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn keys_are_listed_again_only_when_their_files_change() {
+        let at = |s| (Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s)), None);
+        let mut part = None;
+        assert_eq!(*cached_part(&mut part, at(1), || json!("one")), json!("one"));
+        assert_eq!(*cached_part(&mut part, at(1), || json!("two")), json!("one"));
+        assert_eq!(*cached_part(&mut part, at(2), || json!("two")), json!("two"));
+    }
+
+    #[test]
+    fn reads_share_one_copy_of_a_snapshot_part_until_it_changes() {
+        std::thread::spawn(|| {
+            let panes: fn(&Snapshot) -> &Value = |s| &s.panes;
+            publish_panes(json!([{"pane":"p1","status":"idle"}]));
+            let first = shared_part("panes", panes);
+            assert!(std::sync::Arc::ptr_eq(&first, &shared_part("panes", panes)));
+            assert!(!publish_panes(json!([{"pane":"p1","status":"idle"}])));
+            assert!(std::sync::Arc::ptr_eq(&first, &shared_part("panes", panes)), "the same value is no change");
+            publish_panes(json!([{"pane":"p1","status":"working"}]));
+            assert_eq!(*shared_part("panes", panes), json!([{"pane":"p1","status":"working"}]));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn panes_carry_live_scroll_numbers_on_the_shared_copy() {
+        std::thread::spawn(|| {
+            use crate::terminal::ScrollMetrics;
+            let panes: fn(&Snapshot) -> &Value = |s| &s.panes;
+            publish_panes(json!([{"pane":"p1"},{"pane":"m1"}]));
+            let base = shared_part("panes", panes);
+            let at = |from_bottom| Some(ScrollMetrics { total: 100, offset: 80 - from_bottom, len: 20, from_bottom });
+            let end = with_scrolls(base.clone(), vec![(0, at(0))]);
+            assert_eq!(*end, json!([{"pane":"p1","program_background":null,"scroll":{"total":100,"offset":80,"len":20,"from_bottom":0}},{"pane":"m1","program_background":null}]), "a pane without a terminal view gets no scroll");
+            assert!(std::sync::Arc::ptr_eq(&end, &with_scrolls(base.clone(), vec![(0, at(0))])), "the same numbers share one copy");
+            let up = with_scrolls(base.clone(), vec![(0, at(10))]);
+            assert_eq!(up[0]["scroll"]["from_bottom"], json!(10), "numbers moved without a new revision are read again");
+            assert_eq!(with_scrolls(base.clone(), vec![(0, None)])[0]["scroll"], Value::Null, "the alternate screen has none");
+            assert_eq!(*base, json!([{"pane":"p1"},{"pane":"m1"}]), "the shared part itself is untouched");
+            publish_panes(json!([{"pane":"p1","status":"working"}]));
+            let next = with_scrolls(shared_part("panes", panes), vec![(0, at(10))]);
+            assert_eq!(next[0]["status"], json!("working"), "a new revision is read again with the same numbers");
+        }).join().unwrap();
+    }
+
+    /// `panes()` reads a pane's scroll from the terminal it shows: one
+    /// swapped in (`terminal.show`) over its own, its own again once that goes.
+    #[gpui::test]
+    fn a_pane_reads_the_scroll_of_the_terminal_it_shows(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, px, size};
+        use crate::terminal::{ScrollTarget, TerminalView};
+        // Two terminals with 100 lines of history: `own` at the end, `swapped` 10 rows up.
+        let view = |address: &str, up: isize, cx: &mut gpui::TestAppContext| {
+            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), address.into(), (40, 5), cx));
+            view.update(cx, |view, cx| {
+                view.fit_for_test(40, 5, size(px(8.), px(18.)));
+                view.write_for_test((0..100).map(|i| format!("line {i}\r\n")).collect::<String>().as_bytes());
+                view.scroll_history(ScrollTarget::Lines(up), cx);
+            });
+            view
+        };
+        let own = view("t1", 0, cx);
+        let swapped = view("t2", -10, cx);
+        let base = std::sync::Arc::new(json!([{ "pane": "p1" }, { "pane": "p2" }]));
+        let read = |cx: &mut gpui::TestAppContext| {
+            let scrolls = cx.update(|cx| pane_scrolls(&base, cx));
+            let part = with_scrolls(base.clone(), scrolls);
+            (part[0]["scroll"]["from_bottom"].clone(), part[1].get("scroll").cloned())
+        };
+        assert!(publish_panes(json!([{ "pane": "p1" }])));
+        track_pane_view("p1".into(), &own);
+        assert_eq!(read(cx), (json!(0), None), "its own terminal; a pane with no view has no scroll");
+        track_pane_view("p1#swap".into(), &swapped);
+        assert_eq!(read(cx).0, json!(10), "the swapped-in terminal's numbers");
+        publish_panes(json!([{ "pane": "p1" }]));
+        assert_eq!(read(cx).0, json!(10), "a swap slot stays while its pane is listed");
+        drop(swapped);
+        cx.run_until_parked();
+        assert_eq!(read(cx).0, json!(0), "its own again once the swapped-in one is gone");
+        untrack_pane_view("p1");
+        assert_eq!(read(cx).0, Value::Null, "a pane whose view left the window is forgotten");
+    }
+
+    #[test]
+    fn a_shared_value_redraws_only_the_copies_that_read_it() {
+        std::thread::spawn(|| {
+            let (theme, list) = (Rc::new(RefCell::new(LiveReads::default())), Rc::new(RefCell::new(LiveReads::default())));
+            LIVE_READS.with_borrow_mut(|copies| {
+                copies.insert(1, Rc::downgrade(&theme));
+                copies.insert(2, Rc::downgrade(&list));
+            });
+            record(&theme, &shared_key("test.theme"));
+            record(&list, &shared_key("test.sort"));
+            // shared.json outlives a test run: start from values no earlier run left.
+            let run = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().to_string());
+            set_shared("test.theme".into(), run.clone());
+            set_shared("test.sort".into(), run);
+            assert!(snapshot_changed(1) && snapshot_changed(2));
+            set_shared("test.sort".into(), json!("name"));
+            assert!(!snapshot_changed(1), "a key it never read");
+            assert!(snapshot_changed(2));
+            set_shared("test.sort".into(), json!("name"));
+            assert!(!snapshot_changed(2), "the same value is no change");
+            set_shared("test.theme".into(), json!("dark"));
+            assert!(snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn a_copy_coming_into_view_is_told_and_catches_up_on_missed_refreshes() {
+        std::thread::spawn(|| {
+            assert_eq!(set_shown_copies([1].into()), [1]);
+            missed(2);
+            let mut fresh = set_shown_copies([1, 2].into());
+            fresh.sort();
+            assert_eq!(fresh, [2], "already shown copies aren't news");
+            assert!(is_shown(2));
+            assert!(take_missed(2));
+            assert!(!take_missed(2), "caught up once");
+            assert!(set_shown_copies([2].into()).is_empty());
+            assert!(!is_shown(1));
+        }).join().unwrap();
+    }
+
+    /// An action can name the mod's own `<mod>.<command>`, as keys.json does:
+    /// no args, and only its own (another mod's, a cloned mod's original's or
+    /// a prefix-only one is no command).
+    #[test]
+    fn palette_actions_take_the_mods_own_commands() {
+        let found = |id: &str, hint: Value| Found { id: id.into(), dir: PathBuf::new(), hint: serde_json::from_value(hint).unwrap(), hint_error: None, has_view: true, link_rules: Default::default(), stamp: SystemTime::UNIX_EPOCH, manifest_error: None };
+        let agents = found("agents", json!({ "actions": [
+            { "title": "Fold all agents", "command": "agents.fold_all", "keywords": "collapse sub-agents" },
+            { "title": "Null args", "command": "agents.unfold_all", "args": null },
+            { "title": "With args", "command": "agents.fold_all", "args": { "x": 1 } },
+            { "title": "Empty args", "command": "agents.fold_all", "args": {} },
+            { "command": "agents.fold_all" },
+            { "title": "Another mod's", "command": "ribbon.next" },
+            { "title": "Prefix only", "command": "agents." },
+            { "title": "Longer name", "command": "agentsx.fold_all" },
+        ] }));
+        let copy = found("agents-copy", json!({ "actions": [{ "title": "Original's", "command": "agents.fold_all" }] }));
+        let (list, problems) = actions([&agents, &copy]);
+        assert_eq!(list, vec![
+            json!({ "mod": "agents", "title": "Fold all agents", "command": "agents.fold_all", "args": {}, "keywords": "collapse sub-agents" }),
+            json!({ "mod": "agents", "title": "Null args", "command": "agents.unfold_all", "args": {}, "keywords": "" }),
+            json!({ "mod": "agents", "title": "Empty args", "command": "agents.fold_all", "args": {}, "keywords": "" }),
+        ]);
+        assert_eq!(problems, vec![
+            "mod agents: actions[2]: agents.fold_all: a mod's own command takes no args",
+            "mod agents: actions[4]: needs a title",
+            "mod agents: actions[5]: no command \"ribbon.next\"",
+            "mod agents: actions[6]: no command \"agents.\"",
+            "mod agents: actions[7]: no command \"agentsx.fold_all\"",
+            "mod agents-copy: actions[0]: no command \"agents.fold_all\"",
+        ]);
+        let shipped = found("agents", serde_json::from_str(include_str!("../defaults/mods/agents/mod.json")).unwrap());
+        let (list, problems) = actions([&shipped]);
+        let commands: Vec<&str> = list.iter().map(|a| a["command"].as_str().unwrap()).collect();
+        assert_eq!((commands, problems), (vec!["agents.fold_all", "agents.unfold_all"], vec![]), "the shipped agents mod's palette entries");
+    }
+
+    #[test]
+    fn palette_actions_are_checked_and_malformed_ones_are_named_not_listed() {
+        let found = |id: &str, hint: Value| Found { id: id.into(), dir: PathBuf::new(), hint: serde_json::from_value(hint).unwrap(), hint_error: None, has_view: true, link_rules: Default::default(), stamp: SystemTime::UNIX_EPOCH, manifest_error: None };
+        let acts = found("acts", json!({ "place": "none", "focusable": true, "actions": [
+            { "title": "Send to all", "command": "mod.open", "args": { "props": { "target": "shells" } }, "keywords": "smart" },
+            { "title": "Split", "command": "pane.split", "args": { "direction": "right" } },
+            { "title": "Open other", "command": "mod.open", "args": { "name": "other" } },
+            "split",
+            { "command": "tab.new" },
+            { "title": " ", "command": "tab.new" },
+            { "title": "No command" },
+            { "title": "Unknown", "command": "tab.fly" },
+            { "title": "Bad args", "command": "tab.new", "args": ["x"] },
+            { "title": "Misspelled", "command": "pane.split", "args": { "dir": "right" } },
+            { "title": "Missing", "command": "pane.split" },
+            { "title": "Null direction", "command": "pane.split", "args": { "direction": null } },
+            { "title": "Blank direction", "command": "pane.split", "args": { "direction": " " } },
+            { "title": "Blank name opens itself", "command": "mod.open", "args": { "name": "" } },
+            { "title": "Bad props", "command": "mod.open", "args": { "props": "x" } },
+            { "title": "Numbered", "command": "mod.open", "args": { "name": 5 } },
+            { "title": "Bad keywords", "command": "tab.new", "keywords": ["a"] },
+            { "title": "Bad target", "command": "tab.close", "args": { "id": 7 } },
+        ] }));
+        assert!(acts.hint.focusable && acts.hint.place.as_deref() == Some("none"), "a bad action costs the mod nothing else");
+        let dir = std::env::temp_dir().join(format!("herdr-action-check-{}", std::process::id())).join("checked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.json"), r#"{ "actions": [{ "title": "Go", "command": "mod.open" }, { "title": "Bad" }] }"#).unwrap();
+        assert_eq!(mod_json_problems(&dir), vec!["mod checked: actions[1]: needs a command"], "herdr-app check reads the folder's own mod.json");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        assert_eq!(mod_json_problems(&dir.join("sub/..")), vec!["mod checked: actions[1]: needs a command"], "named by its folder however it's written");
+        std::fs::write(dir.join("mod.json"), r#"{ "focusable": "yes", "actions": [] }"#).unwrap();
+        assert!(mod_json_problems(&dir)[0].starts_with("mod checked: mod.json: invalid type"), "a mod.json Herdr can't read costs the mod its actions: check says so");
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+        let none = found("none", json!({ "place": "right" }));
+        let odd = found("odd", json!({ "actions": { "title": "x" } }));
+        let (list, problems) = actions([&acts, &none, &odd]);
+        assert_eq!(list, vec![
+            json!({ "mod": "acts", "title": "Send to all", "command": "mod.open", "args": { "name": "acts", "props": { "target": "shells" } }, "keywords": "smart" }),
+            json!({ "mod": "acts", "title": "Split", "command": "pane.split", "args": { "direction": "right" }, "keywords": "" }),
+            json!({ "mod": "acts", "title": "Open other", "command": "mod.open", "args": { "name": "other" }, "keywords": "" }),
+            json!({ "mod": "acts", "title": "Blank name opens itself", "command": "mod.open", "args": { "name": "acts" }, "keywords": "" }),
+        ]);
+        assert_eq!(problems, vec![
+            "mod acts: actions[3]: needs a title",
+            "mod acts: actions[4]: needs a title",
+            "mod acts: actions[5]: needs a title",
+            "mod acts: actions[6]: needs a command",
+            "mod acts: actions[7]: no command \"tab.fly\"",
+            "mod acts: actions[8]: args: expected an object",
+            "mod acts: actions[9]: pane.split: unknown argument(s): dir; valid arguments: direction, pane, argv, mod, props",
+            "mod acts: actions[10]: pane.split: needs direction",
+            "mod acts: actions[11]: pane.split: needs direction",
+            "mod acts: actions[12]: pane.split: needs direction",
+            "mod acts: actions[14]: mod.open: props: expected an object",
+            "mod acts: actions[15]: mod.open: name: expected a mod's folder name",
+            "mod acts: actions[16]: keywords: expected a string",
+            "mod acts: actions[17]: tab.close: argument id must be a string (or null to omit it)",
+            "mod odd: actions: expected a list",
+        ]);
+    }
+
+    #[test]
+    fn terminal_menu_items_are_checked_and_say_what_the_click_fills() {
+        let found = |id: &str, hint: Value| Found { id: id.into(), dir: PathBuf::new(), hint: serde_json::from_value(hint).unwrap(), hint_error: None, has_view: true, link_rules: Default::default(), stamp: SystemTime::UNIX_EPOCH, manifest_error: None };
+        let mover = found("mover", json!({ "actions": [{ "title": "Palette", "command": "tab.new" }], "menu_items": [
+            { "title": "Move to…", "command": "mod.open", "when": "pane", "icon": "move.svg" },
+            { "title": "Split here", "command": "pane.split", "args": { "direction": "down" } },
+            { "title": "Copy it", "command": "terminal.copy", "when": "selected" },
+            { "title": "Focus it", "command": "pane.focus" },
+            { "title": "That pane", "command": "pane.zoom", "args": { "pane": "p9" } },
+            { "title": "Send back", "command": "terminal.park" },
+            { "title": "Other mod", "command": "mod.open", "args": { "name": "other", "props": { "mode": "x" } }, "when": "cwd" },
+            { "title": "Bad when", "command": "pane.zoom", "when": "agent" },
+            { "title": "Listed when", "command": "pane.zoom", "when": ["pane"] },
+            { "title": "Bad icon", "command": "pane.zoom", "icon": "../x.svg" },
+            { "title": "Png icon", "command": "pane.zoom", "icon": "x.png" },
+            { "title": "Still needs", "command": "pane.split" },
+            { "command": "pane.zoom" },
+        ] }));
+        let plain = found("plain", json!({ "place": "right" }));
+        let odd = found("odd", json!({ "menu_items": "x" }));
+        let (list, problems) = menu_items([&mover, &plain, &odd]);
+        assert_eq!(list, vec![
+            json!({ "mod": "mover", "title": "Move to…", "command": "mod.open", "args": { "name": "mover" }, "when": "pane", "icon": "mods/mover/move.svg", "fill": ["props"] }),
+            json!({ "mod": "mover", "title": "Split here", "command": "pane.split", "args": { "direction": "down" }, "when": null, "icon": null, "fill": ["pane"] }),
+            json!({ "mod": "mover", "title": "Copy it", "command": "terminal.copy", "args": {}, "when": "selected", "icon": null, "fill": ["terminal"] }),
+            json!({ "mod": "mover", "title": "Focus it", "command": "pane.focus", "args": {}, "when": null, "icon": null, "fill": ["pane", "terminal"] }),
+            json!({ "mod": "mover", "title": "That pane", "command": "pane.zoom", "args": { "pane": "p9" }, "when": null, "icon": null, "fill": [] }),
+            json!({ "mod": "mover", "title": "Send back", "command": "terminal.park", "args": {}, "when": null, "icon": null, "fill": ["terminal"] }),
+            json!({ "mod": "mover", "title": "Other mod", "command": "mod.open", "args": { "name": "other", "props": { "mode": "x" } }, "when": "cwd", "icon": null, "fill": ["props"] }),
+        ]);
+        assert_eq!(problems, vec![
+            "mod mover: menu_items[7]: when: expected one of \"selected\", \"cwd\", \"pane\"",
+            "mod mover: menu_items[8]: when: expected one of \"selected\", \"cwd\", \"pane\"",
+            "mod mover: menu_items[9]: icon: expected an .svg file in the mod's folder",
+            "mod mover: menu_items[10]: icon: expected an .svg file in the mod's folder",
+            "mod mover: menu_items[11]: pane.split: needs direction",
+            "mod mover: menu_items[12]: needs a title",
+            "mod odd: menu_items: expected a list",
+        ]);
+        assert_eq!(actions([&mover]).0.len(), 1, "a mod's palette actions and menu items are apart");
+        let palette = found("p", json!({ "actions": [{ "title": "Send back", "command": "terminal.park" }] }));
+        assert_eq!(actions([&palette]).1, vec!["mod p: actions[0]: terminal.park: needs terminal"], "only a menu item has a terminal to fill");
+        assert!(actions([&mover]).1.is_empty() && menu_items([&found("x", json!({ "actions": [{ "title": "Go", "command": "tab.new" }] }))]).0.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("herdr-menu-check-{}", std::process::id())).join("checked");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mod.json"), r#"{ "actions": [{ "title": "Bad" }], "menu_items": [{ "title": "Go", "command": "tab.fly" }] }"#).unwrap();
+        assert_eq!(mod_json_problems(&dir), vec!["mod checked: actions[0]: needs a command", "mod checked: menu_items[0]: no command \"tab.fly\""], "herdr-app check names both");
+        std::fs::write(dir.join("mod.json"), r#"{ "place": 3, "menu_items": [{ "title": "Go", "command": "tab.fly" }] }"#).unwrap();
+        let unreadable = mod_json_problems(&dir);
+        assert!(unreadable.len() == 1 && unreadable[0].starts_with("mod checked: mod.json: invalid type"), "an unreadable mod.json is named once: {unreadable:?}");
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// A mod.json written for a later Herdr (a field this one doesn't know)
+    /// keeps its place, actions and menu items.
+    #[test]
+    fn unknown_mod_json_fields_are_ignored() {
+        let hint: Hint = serde_json::from_value(json!({ "place": "left", "someday": [1],
+            "actions": [{ "title": "Go", "command": "tab.new" }], "menu_items": [{ "title": "Go", "command": "tab.new" }] })).unwrap();
+        assert_eq!(hint.place.as_deref(), Some("left"));
+        let found = Found { id: "later".into(), dir: PathBuf::new(), hint, hint_error: None, has_view: true, link_rules: Default::default(), stamp: SystemTime::UNIX_EPOCH, manifest_error: None };
+        let ((acts, act_problems), (items, item_problems)) = (actions([&found]), menu_items([&found]));
+        assert!(acts.len() == 1 && items.len() == 1 && act_problems.is_empty() && item_problems.is_empty());
     }
 
     #[test]
@@ -2200,13 +3031,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("herdr-mod-clone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("original")).unwrap();
-        std::fs::write(root.join("original/mod.json"), "{}").unwrap();
+        std::fs::write(root.join("original/mod.json"), r#"{ "actions": [{ "title": "Fold", "command": "original.fold_all", "keywords": "original" }] }"#).unwrap();
         std::fs::write(root.join("original/main.js"), r#"const ASSETS = "mods/original"; const icon = 'mods/original/icon.svg'; openOverlay({ mod: "original" });"#).unwrap();
         std::fs::write(root.join("original/icon.svg"), "<svg/>").unwrap();
         clone_mod_at(&root, "original", "copy").unwrap();
         let text = std::fs::read_to_string(root.join("copy/main.js")).unwrap();
         assert!(text.contains("\"mods/copy\"") && text.contains("'mods/copy/icon.svg'") && text.contains("mod: \"copy\""));
         assert_eq!(std::fs::read_to_string(root.join("copy/icon.svg")).unwrap(), "<svg/>");
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(root.join("copy/mod.json")).unwrap()).unwrap();
+        assert_eq!(meta["actions"], json!([{ "title": "Fold", "command": "copy.fold_all", "keywords": "original" }]), "its own commands follow the copy");
         assert!(clone_mod_at(&root, "original", "copy").is_err());
         for invalid in ["[]", "42", "true", "null", "\"text\""] {
             std::fs::write(root.join("original/mod.json"), invalid).unwrap();

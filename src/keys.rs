@@ -39,12 +39,24 @@ const SHIPPED_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.json"),
     include_str!("keys/shipped/v0.1.5-keys.json"),
     include_str!("keys/shipped/v0.1.12-keys.json"),
+    // The fork's defaults before the tab move keys (master 0990622).
+    include_str!("keys/shipped/fork-0990622-keys.json"),
+    // The fork's defaults with Alt+Shift+[ / ] moving tabs (master 1225b24).
+    include_str!("keys/shipped/fork-1225b24-keys.json"),
 ];
 #[cfg(any(target_os = "macos", test))]
 const SHIPPED_MACOS_KEYS: &[&str] = &[
     include_str!("keys/shipped/v0.1.4-keys.macos.json"),
     include_str!("keys/shipped/v0.1.5-keys.macos.json"),
+    // The fork's defaults before the pane text zoom keys (master 07fcfec).
+    include_str!("keys/shipped/fork-07fcfec-keys.macos.json"),
+    // The fork's defaults before the tab move keys (master 0990622).
+    include_str!("keys/shipped/fork-0990622-keys.macos.json"),
     include_str!("keys/shipped/v0.1.15-keys.macos.json"),
+    // The fork's defaults before Cmd+A selects a terminal (master 41ed086).
+    include_str!("keys/shipped/fork-41ed086-keys.macos.json"),
+    // The fork's defaults before Cmd+M minimizes the window (master f41cf96).
+    include_str!("keys/shipped/fork-f41cf96-keys.macos.json"),
 ];
 
 #[derive(serde::Deserialize)]
@@ -162,12 +174,18 @@ pub fn path() -> std::path::PathBuf {
 /// it would beat `layout:` (same depth, added earlier) and only lose to
 /// `terminal` and `mod:` by order.
 fn tab(section: &str) -> Result<KeyBindingContextPredicate, String> {
-    use KeyBindingContextPredicate::{Equal, Identifier};
+    use KeyBindingContextPredicate::{Descendant, Equal, Identifier};
     match section {
         "global" => Ok(Identifier("Herdr".into())),
         "terminal" => Ok(Identifier("Terminal".into())),
         s => match (s.strip_prefix("mod:"), s.strip_prefix("layout:")) {
-            (Some(p), _) if !p.is_empty() => Ok(Equal("mod".into(), p.to_owned().into())),
+            // At the mod's ShellRoot, not its outer block: the kit binds tab and shift-tab
+            // (focus traversal) on ShellRoot, a deeper context that would outrank `mod == p`.
+            // At the same depth the section wins, bound after the kit's keys.
+            (Some(p), _) if !p.is_empty() => Ok(Descendant(
+                Box::new(Equal("mod".into(), p.to_owned().into())),
+                Box::new(Identifier("ShellRoot".into())),
+            )),
             // While layouts/<name>.json is shown (the window's tab says which).
             (_, Some(l)) if !l.is_empty() => Ok(Equal("layout".into(), l.to_owned().into())),
             _ => Err(format!("unknown section {s:?}: use \"global\", \"terminal\", \"layout:<name>\" or \"mod:<name>\"")),
@@ -352,6 +370,7 @@ mod tests {
             (include_str!("../defaults/keys.macos.json"), super::SHIPPED_MACOS_KEYS),
         ] {
             for original in originals {
+                assert!(serde_json::from_str::<serde_json::Value>(original).is_ok_and(|v| v.is_object()), "a shipped original is a keys file");
                 std::fs::write(&path, original).unwrap();
                 assert_eq!(super::load_text(&path, defaults, originals).unwrap(), defaults);
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), defaults);
@@ -369,6 +388,55 @@ mod tests {
             assert_eq!(super::load_text(&path, defaults, originals).unwrap(), defaults);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), defaults);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An untouched keys.json from before the pane text zoom keys gets them
+    /// (Ctrl+= zooms the pane's text); an edited one stays as it is.
+    #[test]
+    fn untouched_fork_keys_gain_the_pane_text_zoom_keys() {
+        let dir = std::env::temp_dir().join(format!("herdr-keys-pane-zoom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json");
+        let before = include_str!("keys/shipped/fork-07fcfec-keys.macos.json");
+        let defaults = include_str!("../defaults/keys.macos.json");
+        let ctrl_eq = |text: &str| -> Option<String> {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            v["global"]["ctrl-="].as_str().map(str::to_owned)
+        };
+        assert_eq!(ctrl_eq(before), None);
+        std::fs::write(&path, before).unwrap();
+        let loaded = super::load_text(&path, defaults, super::SHIPPED_MACOS_KEYS).unwrap();
+        assert_eq!(ctrl_eq(&loaded).as_deref(), Some("pane.zoom_text_in"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), defaults);
+        let edited = before.replace("tab.new", "pane.zoom");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(super::load_text(&path, defaults, super::SHIPPED_MACOS_KEYS).unwrap(), edited);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alt+Shift+[ / ] are terminal programs' (Meta-{ / Meta-} in emacs and
+    /// readline), so Linux and Windows ship no tab move keys: an untouched
+    /// keys.json that had them loses them, an edited one keeps them.
+    #[test]
+    fn untouched_fork_keys_give_alt_shift_brackets_back_to_programs() {
+        let dir = std::env::temp_dir().join(format!("herdr-keys-alt-brackets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.json");
+        let before = include_str!("keys/shipped/fork-1225b24-keys.json");
+        let defaults = include_str!("../defaults/keys.json");
+        let moves = |text: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            v["global"].as_object().unwrap().iter().filter(|(_, c)| c.as_str().is_some_and(|c| c.starts_with("tab.move_"))).map(|(k, _)| k.clone()).collect()
+        };
+        assert_eq!(moves(before), ["alt-shift-[", "alt-shift-]"]);
+        assert!(moves(defaults).is_empty(), "no tab move keys in the Linux and Windows defaults");
+        std::fs::write(&path, before).unwrap();
+        assert_eq!(super::load_text(&path, defaults, super::SHIPPED_KEYS).unwrap(), defaults);
+        let edited = before.replace("tab.new", "pane.zoom");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(super::load_text(&path, defaults, super::SHIPPED_KEYS).unwrap(), edited);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

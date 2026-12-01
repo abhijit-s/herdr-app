@@ -2,6 +2,8 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+#[cfg(all(test, target_os = "macos"))]
+mod underline_pixels;
 
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
@@ -11,7 +13,6 @@ use gpui::*;
 use gpui_base::input::{Input, InputEditorStyle, InputEvent, InputState};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::future::Future;
@@ -45,9 +46,7 @@ fn output_turn(
 }
 
 fn pad() -> (f32, f32) {
-    let p = crate::settings::get().terminal_padding;
-    let zoom = crate::settings::zoom();
-    (p[0] * zoom, p[1] * zoom)
+    crate::settings::get().terminal_padding_px()
 }
 
 pub(crate) fn grid_size(bounds: Size<Pixels>, cell: Size<Pixels>) -> (u16, u16) {
@@ -59,6 +58,26 @@ pub(crate) fn grid_size(bounds: Size<Pixels>, cell: Size<Pixels>) -> (u16, u16) 
 
 pub fn hsla(c: Rgb) -> Hsla {
     Rgba { r: c.0 as f32 / 255.0, g: c.1 as f32 / 255.0, b: c.2 as f32 / 255.0, a: 1.0 }.into()
+}
+
+/// `fg` moved `dim` of the way (0 to 1) toward `bg`, channel by channel.
+fn dimmed(fg: Rgb, bg: Rgb, dim: f32) -> Rgb {
+    let mix = |f: u8, b: u8| (f as f32 + (b as f32 - f as f32) * dim).round() as u8;
+    Rgb(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
+/// How far text fades toward the terminal's background: `unfocused_dim`
+/// while the window isn't active and the dim is the text's, else not at all.
+#[derive(Clone, Copy, Default)]
+struct Fade {
+    toward: Rgb,
+    dim: f32,
+}
+
+impl Fade {
+    fn of(&self, fg: Rgb) -> Hsla {
+        hsla(if self.dim > 0.0 { dimmed(fg, self.toward, self.dim) } else { fg })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,8 +97,45 @@ pub enum TerminalEvent {
     Ended,
     /// Right-click where the program doesn't take the mouse: the pane menu.
     ContextMenu(Point<Pixels>),
+    /// A mouse selection was copied on release.
+    Copied,
+    /// The focused terminal's cursor settled after a jump (`cursor_trail:
+    /// "all"`): from the cursor as it was drawn where it last settled (window
+    /// coordinates) to where it is drawn now, or None when only its shape
+    /// changed.
+    CursorJump(Option<Bounds<Pixels>>),
     /// Something the person asked for failed: an error toast.
     Notice { title: String, body: String },
+}
+
+/// Where a cursor trail meets a terminal (`TerminalView::trail_end`), in
+/// window coordinates: the cursor's cell (`trail_anchor`), the cursor as drawn
+/// (its cell while hidden), and whether it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrailEnd {
+    pub cell: Bounds<Pixels>,
+    pub cursor: Bounds<Pixels>,
+    pub shown: bool,
+}
+
+/// What a cursor of `shape` covers in the cell(s) at `at`, `width` wide: a
+/// block or a hollow box the whole cell, a beam 2 px at its left, an underline
+/// 2 px at its foot. The terminal paints these; a cursor trail ends on them.
+pub(crate) fn cursor_rect(
+    at: Point<Pixels>,
+    width: Pixels,
+    cell: Size<Pixels>,
+    shape: CursorShape,
+    focused: bool,
+) -> Bounds<Pixels> {
+    match (focused, shape) {
+        (true, CursorShape::Bar) => Bounds::new(at, size(px(2.0), cell.height)),
+        (true, CursorShape::Underline) => Bounds::new(
+            at + point(px(0.0), cell.height - px(2.0)),
+            size(width, px(2.0)),
+        ),
+        _ => Bounds::new(at, size(width, cell.height)),
+    }
 }
 
 /// Rows of scrollback history as Ghostty's scrollbar reports them. `from_bottom`
@@ -123,11 +179,18 @@ struct Grid {
     attach_ready: bool,
     fit_ready: Option<async_channel::Sender<()>>,
     cell: Size<Pixels>,
+    /// The text size in px the cell was measured at (`text_metrics`).
+    font: f32,
     /// The window's scale factor, from the last prepaint. Programs see cells,
     /// images and pixel mouse reports in device pixels, as in Ghostty.
     scale: f32,
     /// The cell in device pixels the local screen was sized with.
     vt_cell: (u32, u32),
+    /// While its pane slides (window/pane_slide.rs) the screen keeps its
+    /// size, so the program is resized once, where the pane lands.
+    frozen: bool,
+    #[cfg(test)]
+    resizes: u32,
     /// The colors and device-pixel cell size the core was last told.
     told_display: Option<DisplayFacts>,
     /// Top-left of the cell grid in window coordinates, from the last paint.
@@ -145,19 +208,35 @@ struct Grid {
     /// The cursor's cell in window coordinates, from the last paint: where the
     /// input method puts its candidate window.
     cursor_at: Option<Bounds<Pixels>>,
+    /// What the last paint drew of the cursor (`cursor_rect`), None while hidden.
+    cursor_drawn: Option<Bounds<Pixels>>,
+    /// While its pane slides (window/pane_slide.rs): the pane's block as this
+    /// frame draws it, and where it lands.
+    slide: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
+    /// How far the last paint drew the grid from where its layout puts it:
+    /// the slide's offset, nothing at rest. Cursor trails end where the
+    /// layout puts a cursor (`trail_end`), so they never ride a slide.
+    slid: Point<Pixels>,
+    /// Where the focused terminal's cursor settled, for `cursor_trail: "all"`.
+    jumps: crate::cursor_jumps::Jumps,
     /// The scroll thumb's grabbable lane from the last paint, in window
     /// coordinates (wider than the few px drawn).
     thumb: Option<Bounds<Pixels>>,
     track: Option<Bounds<Pixels>>,
-    /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
-    /// Font size, cell size, cell font, bold weight, loaded fonts and ligature setting used to draw.
-    painted_with: (u32, Size<Pixels>, Font, u16, u64, bool),
+    /// Each row's drawing, kept while the row is the same `Rc`, wherever it moved.
+    painted: Vec<PaintedRow>,
+    /// Font size, cell size, cell font, loaded fonts, ligature, thickening and
+    /// dimming settings used to draw.
+    painted_with: PaintedWith,
+    /// Where text and its lines sit in the cell, and what they were measured with.
+    metrics: Option<(MetricsKey, CellMetrics)>,
 }
 
 pub struct TerminalView {
     pub address: String,
     pub title: String,
+    /// The title as the program set it, spinner and all (`title` is as shown).
+    raw_title: String,
     pub ended: Option<String>,
     /// The core connection dropped; waiting to reattach.
     pub lost: bool,
@@ -177,6 +256,9 @@ pub struct TerminalView {
     link: Option<LinkTarget>,
     /// Right-clicks go to the program when it takes the mouse (Shift: the menu).
     pub right_click_to_program: bool,
+    /// This pane's own text zoom on top of the app's (`pane.zoom_text_*`),
+    /// for the life of the view; None at the default size.
+    text_zoom: Option<f32>,
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
@@ -189,6 +271,8 @@ pub struct TerminalView {
     typed_at: Cell<Option<Instant>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
+    /// A task checks whether the terminal went off screen (`watch_hidden`).
+    watching_hidden: bool,
     /// Search UI and query belong to this terminal view, not the window. Each
     /// terminal in a tab therefore keeps its own query and match position.
     search_open: bool,
@@ -208,13 +292,22 @@ pub struct TerminalView {
 thread_local! {
     /// Terminals with output waiting for the next tick of the output clock.
     static OUTPUT_CLOCK: RefCell<Vec<WeakEntity<TerminalView>>> = const { RefCell::new(Vec::new()) };
+    /// The window's frame number, counted where the window draws its layout (a
+    /// frame only the cursor trail asked for reuses it, so it counts none). Per thread:
+    /// the app renders on one, and each GPUI test on its own, so a test's
+    /// frames are not bumped by a window another test is rendering.
+    static FRAME: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The window's frame number, counted where the window renders.
-static FRAME: AtomicU64 = AtomicU64::new(0);
+/// How often a drawn terminal checks whether it's still on screen.
+const HIDDEN_CHECK: Duration = Duration::from_secs(2);
 
 pub fn next_frame() {
-    FRAME.fetch_add(1, Ordering::Relaxed);
+    FRAME.with(|frame| frame.set(frame.get() + 1));
+}
+
+pub(crate) fn frame() -> u64 {
+    FRAME.with(Cell::get)
 }
 
 pub fn flush_output_clock(cx: &mut gpui::App) {
@@ -250,6 +343,24 @@ pub fn initial_display(window: &Window) -> serde_json::Value {
 }
 
 impl Grid {
+    /// `drawn`, something the last paint drew, where the layout puts it.
+    fn laid_out(&self, drawn: Bounds<Pixels>) -> Bounds<Pixels> {
+        Bounds::new(drawn.origin - self.slid, drawn.size)
+    }
+
+    /// Writes program output to the screen; with `track` (`cursor_trail:
+    /// "all"`), notes when it moved the cursor (cursor_jumps.rs), once a chunk;
+    /// without, only when a starting program first writes.
+    fn write_output(&mut self, bytes: &[u8], track: bool, now: impl FnOnce() -> Instant) {
+        let before = track.then(|| self.vt.cursor_xy());
+        self.vt.write(bytes);
+        if before.is_some_and(|b| b != self.vt.cursor_xy()) {
+            self.jumps.program_moved(now());
+        } else if !track {
+            self.jumps.program_wrote(now);
+        }
+    }
+
     fn ready_to_attach(&mut self) {
         self.attach_ready = true;
         if let Some(ready) = self.fit_ready.take() {
@@ -259,6 +370,7 @@ impl Grid {
 
     fn refresh_theme(&mut self, theme: &vt::Theme, cell: (u32, u32)) {
         self.vt.set_theme(theme.clone());
+        self.vt.set_default_cursor(crate::settings::get().cursor_style);
         if let Some(chan) = self.channel
             && let Some(facts) = display_update(&mut self.told_display, theme, cell)
         {
@@ -282,9 +394,11 @@ impl Grid {
         Some(frame)
     }
 
-    /// Sizes the screen to `cols` x `rows` of `cell` at `scale`; the program hears of a change.
-    fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
+    /// Sizes the screen to `cols` x `rows` of `cell` (text at `font` px) at
+    /// `scale`; the program hears of a change.
+    fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, font: f32, scale: f32) {
         self.cell = cell;
+        self.font = font;
         self.scale = scale;
         let dev = device_cell(cell, scale);
         // Before the size, so a program woken by it asks for the new cell.
@@ -295,6 +409,11 @@ impl Grid {
         }
         self.vt.resize(cols, rows, dev.0, dev.1);
         self.vt_cell = dev;
+        crate::bench::count(&crate::bench::RESIZES);
+        #[cfg(test)]
+        {
+            self.resizes += 1;
+        }
         if let Some(chan) = self.channel {
             self.core.resize(chan, cols, rows);
             // Mode 2048 programs wait for this report, not SIGWINCH.
@@ -302,6 +421,13 @@ impl Grid {
             self.core.automatic_input(chan, &replies);
         }
     }
+}
+
+/// A screen for the terminal at `address` (`<machine>/tN` on another machine).
+fn screen_for(address: &str, cols: u16, rows: u16) -> Vt {
+    let mut vt = Vt::new(cols, rows);
+    vt.allow_image_files(crate::mirror::machine_of(address).is_none());
+    vt
 }
 
 /// A cell in device pixels.
@@ -333,6 +459,7 @@ impl TerminalView {
         let mut view = TerminalView {
             address: address.clone(),
             title: address.clone(),
+            raw_title: String::new(),
             ended: None,
             lost: false,
             selecting: false,
@@ -345,6 +472,7 @@ impl TerminalView {
             link_handlers: Rc::default(),
             link: None,
             right_click_to_program: false,
+            text_zoom: None,
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
@@ -354,8 +482,12 @@ impl TerminalView {
                 attach_ready: false,
                 fit_ready: None,
                 cell: size(px(9.0), px(18.0)),
+                font: 0.0,
                 scale: 1.0,
                 vt_cell: (9, 18),
+                frozen: false,
+                #[cfg(test)]
+                resizes: 0,
                 told_display: None,
                 origin: Point::default(),
                 buttons_down: Vec::new(),
@@ -364,16 +496,22 @@ impl TerminalView {
                 link_spans: Vec::new(),
                 marked: None,
                 cursor_at: None,
+                cursor_drawn: None,
+                slide: None,
+                slid: Point::default(),
+                jumps: Default::default(),
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
-                painted_with: (0, Size::default(), font(""), 0, 0, false),
+                painted_with: (0, Size::default(), font(""), 0, 0, 0, false, gpui::GlyphThicken::Auto, (Rgb::default(), 0)),
+                metrics: None,
             })),
             focus: cx.focus_handle(),
             was_focused: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
             scrolled: point(0.0, 0.0),
+            watching_hidden: false,
             search_open: false,
             search_keys: false,
             search_query: String::new(),
@@ -414,11 +552,12 @@ impl TerminalView {
             let (cols, rows) = (g.vt.cols, g.vt.rows);
             // The core repaints the whole screen (and history) on attach.
             let cell = device_cell(g.cell, g.scale);
-            g.vt = Vt::new(cols, rows);
+            g.vt = screen_for(&self.address, cols, rows);
             g.vt.resize(cols, rows, cell.0, cell.1);
             if self.search_open {
                 g.vt.start_search(&self.search_query);
             }
+            g.jumps.started();
             g.vt_cell = cell;
             g.told_display = None;
             g.core = core.clone();
@@ -431,16 +570,24 @@ impl TerminalView {
                 Some(wait)
             }
         };
+        // A new screen keeps what a synchronized update holds (`Vt::new`):
+        // never drawn, it is released as any hidden terminal is.
+        self.watch_hidden(cx);
         self.selection_changed(cx);
         let address = self.address.clone();
         let deadline = cx.background_executor().timer(self.attach_deadline.saturating_duration_since(cx.background_executor().now()));
         // Replacing the task drops an attach still in flight for an older connection.
+        crate::startup_timing::mark(&address, "view-created");
         self._reader = Some(cx.spawn(async move |this, cx| {
             if let Some(ready) = fit_ready {
                 let mut ready = std::pin::pin!(ready.recv());
                 let mut deadline = std::pin::pin!(deadline);
                 std::future::poll_fn(|cx| {
-                    if ready.as_mut().poll(cx).is_ready() || deadline.as_mut().poll(cx).is_ready() {
+                    if ready.as_mut().poll(cx).is_ready() {
+                        crate::startup_timing::mark(&address, "layout-fitted");
+                        Poll::Ready(())
+                    } else if deadline.as_mut().poll(cx).is_ready() {
+                        crate::startup_timing::mark(&address, "layout-timeout");
                         Poll::Ready(())
                     } else {
                         Poll::Pending
@@ -454,10 +601,17 @@ impl TerminalView {
                 let facts = display_update(&mut g.told_display, &vt::theme(), cell).unwrap();
                 (g.vt.cols, g.vt.rows, facts)
             }) else { return };
-            let attached = cx.background_executor().spawn(async move { core.attach(&address, cols, rows, facts) }).await;
+            crate::startup_timing::mark(&address, "attach-sent");
+            let sent = address.clone();
+            let attached = cx.background_executor().spawn(async move {
+                let attached = core.attach(&sent, cols, rows, facts);
+                crate::startup_timing::mark(&sent, "attach-reply");
+                attached
+            }).await;
             let Ok(Some(rx)) = this.update(cx, |this, cx| this.attached(attached, (cols, rows), cx)) else {
                 return;
             };
+            crate::startup_timing::mark(&address, "attach-handled");
             // Keep the first history paint together; live output gets the shorter budget.
             let mut budget = Duration::from_millis(250);
             while let Ok(first) = rx.recv().await {
@@ -541,6 +695,7 @@ impl TerminalView {
 
     /// Its title as shown (see `shown_title`); news only when that changed.
     fn set_title(&mut self, title: &str, cx: &mut Context<Self>) {
+        title.clone_into(&mut self.raw_title);
         let shown = shown_title(title);
         if shown != self.title {
             self.title = shown.into_owned();
@@ -578,6 +733,38 @@ impl TerminalView {
             && self.search_input.as_ref().is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    /// The screen's last `n` non-empty lines (`Vt::tail_text`).
+    pub fn tail_text(&self, n: usize) -> Vec<String> {
+        self.grid.borrow().vt.tail_text(n)
+    }
+
+    /// The screen's last `n` non-empty lines with their faint stretches (`Vt::tail_lines`).
+    pub fn tail_lines(&self, n: usize) -> Vec<crate::vt::StyledLine> {
+        self.grid.borrow().vt.tail_lines(n)
+    }
+
+    /// The cell the grid was last fitted with.
+    #[cfg(test)]
+    pub fn cell(&self) -> Size<Pixels> {
+        self.grid.borrow().cell
+    }
+
+    /// Whether a key or paste was sent to the program since the last ask.
+    #[cfg(test)]
+    pub fn take_typed(&self) -> bool {
+        self.typed_at.take().is_some()
+    }
+
+    /// The screen's write stamp (`Vt::writes`): whether it changed.
+    pub fn writes(&self) -> u64 {
+        self.grid.borrow().vt.writes
+    }
+
+    /// The title as the program set it, spinner and all.
+    pub fn raw_title(&self) -> &str {
+        &self.raw_title
+    }
+
     pub fn detach(&self) {
         let g = self.grid.borrow();
         if let Some(ch) = g.channel {
@@ -591,15 +778,18 @@ impl TerminalView {
     }
 
     /// Feeds relayed bytes in; returns false once the stream is over.
-    fn ingest(&mut self, batch: impl IntoIterator<Item = Stream>, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn ingest(&mut self, batch: impl IntoIterator<Item = Stream>, cx: &mut Context<Self>) -> bool {
+        crate::startup_timing::mark(&self.address, "ingested");
         let mut open = true;
         let title = {
             let mut g = self.grid.borrow_mut();
             for item in batch {
                 match item {
                     Stream::Data(bytes) => {
-                        g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
-                        g.vt.write(&bytes);
+                        let settings = crate::settings::get();
+                        g.vt.allow_clipboard_write(settings.clipboard_write);
+                        let track = settings.cursor_trail == crate::settings::CursorTrail::All;
+                        g.write_output(&bytes, track, || cx.background_executor().now());
                         let [clipboard, primary] = g.vt.take_clipboard();
                         if let Some(text) = clipboard {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -710,7 +900,104 @@ impl TerminalView {
 
     /// The window puts this terminal on screen in the frame it's building.
     pub fn mark_shown(&self) {
-        self.shown_in.set(FRAME.load(Ordering::Relaxed));
+        self.shown_in.set(frame());
+    }
+
+    /// Once attached or drawn, checks every `HIDDEN_CHECK` whether the window
+    /// shows this terminal; off screen for two checks in a row (2 to 4 s), it
+    /// frees what drawing it kept (`release_frame_caches`) and stops until
+    /// drawn again.
+    /// Flipping back within a check keeps everything; a release costs the next
+    /// paint a full read, which showing a hidden tab mostly pays anyway.
+    fn watch_hidden(&mut self, cx: &mut Context<Self>) {
+        if self.watching_hidden {
+            return;
+        }
+        self.watching_hidden = true;
+        cx.spawn(async |this, cx| {
+            let mut hidden_checks = 0;
+            loop {
+                cx.background_executor().timer(HIDDEN_CHECK).await;
+                let Ok(released) = this.update(cx, |t, _| {
+                    hidden_checks = if t.shown_in.get() == frame() { 0 } else { hidden_checks + 1 };
+                    let released = hidden_checks >= 2 && t.release_frame_caches();
+                    if released {
+                        t.watching_hidden = false;
+                    }
+                    released
+                }) else {
+                    return;
+                };
+                if released {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What the last paint drew, row by row (cells, cursor column, drawing),
+    /// the cursor and the selection; and whether the drawing caches are released.
+    #[cfg(test)]
+    pub fn drawing(&self) -> (String, bool) {
+        let g = self.grid.borrow();
+        let rows: Vec<String> = g.painted.iter().map(|p| {
+            let cells: String = p.cells.iter().map(|c| c.text.as_str()).collect();
+            let ops: Vec<String> = p.ops.iter().map(|op| match op {
+                RowOp::Bg { from, to, color, .. } => format!("bg {from}..{to} {color:?}"),
+                RowOp::Sprite { x, text, color } => format!("sprite {x} {text} {color:?}"),
+                RowOp::Icon { x, offset, glyph, size, color, .. } => format!("icon {x} {offset:?} {glyph:?} {size:?} {color:?}"),
+                RowOp::Text { x, offset, line } => format!("text {x} {offset:?} {line:?}"),
+                RowOp::Decoration { from, to, underline, strike } => format!("decoration {from}..{to} {underline:?} {strike:?}"),
+            }).collect();
+            format!("{cells:?} {:?} {}", p.cursor, ops.join(" | "))
+        }).collect();
+        let drawing = format!("{}\ncursor {:?}\nselection {:?}\nimages {}", rows.join("\n"), g.cursor_at, g.vt.selection_text(), g.images.len());
+        (drawing, g.painted.is_empty() && g.vt.frame_caches_released())
+    }
+
+    /// Frees the drawing caches of a terminal that isn't on screen: libghostty's
+    /// render state, the rows read from it and their drawings. The screen,
+    /// scrollback, selection, scroll position and kitty images stay.
+    fn release_frame_caches(&mut self) -> bool {
+        let mut g = self.grid.borrow_mut();
+        if !g.vt.release_frame_caches() {
+            return false;
+        }
+        g.painted = Vec::new();
+        true
+    }
+
+    /// Sizes a terminal that isn't on screen to `area`, as its pane would be
+    /// (`AppWindow::fit_hidden_tabs`), at its own text size.
+    pub fn fit(&self, area: Size<Pixels>, window: &Window) {
+        let (cell, font) = text_metrics(window, self.text_zoom);
+        let (cols, rows) = grid_size(area, cell);
+        self.grid.borrow_mut().fit(cols, rows, cell, font, window.scale_factor());
+    }
+
+    pub fn set_frozen(&self, frozen: bool) {
+        self.grid.borrow_mut().frozen = frozen;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resizes(&self) -> u32 {
+        self.grid.borrow().resizes
+    }
+
+    /// The text size in px while the pane's own zoom sets it.
+    pub fn text_size(&self) -> Option<f32> {
+        self.text_zoom.map(|z| crate::settings::get().pane_font_size(z))
+    }
+
+    /// Steps the pane's own text zoom as the zoom keys step (0 resets); the
+    /// next frame measures its cells again and resizes the program.
+    pub fn zoom_text(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let next = crate::settings::get().next_pane_zoom(self.text_zoom.unwrap_or(1.0), steps);
+        if next != self.text_zoom {
+            self.text_zoom = next;
+            cx.notify();
+        }
     }
 
     /// A hidden pane cannot render its focus loss.
@@ -724,13 +1011,8 @@ impl TerminalView {
         }
     }
 
-    /// Sizes a terminal that isn't on screen as its pane would be (`AppWindow::fit_hidden_tabs`).
-    pub fn fit(&self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
-        self.grid.borrow_mut().fit(cols, rows, cell, scale);
-    }
-
     pub fn on_screen_this_frame(&self) -> bool {
-        self.shown_in.get() == FRAME.load(Ordering::Relaxed)
+        self.shown_in.get() == frame()
     }
 
     fn send(&self, bytes: &[u8]) {
@@ -786,8 +1068,8 @@ impl TerminalView {
             return drag_paths::unavailable(body);
         }
         let addr = self.address.clone();
-        static SENDS: AtomicU64 = AtomicU64::new(0);
-        let send = SENDS.fetch_add(1, Ordering::Relaxed);
+        static SENDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let send = SENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let label = match (copies, paths.len()) {
             (true, _) => "Sending image…",
             (false, 1) => "Sending file…",
@@ -886,13 +1168,31 @@ impl TerminalView {
     /// Returns whether anything was copied. Does not clear the selection: mouse
     /// copy-on-select uses this and keeps the highlight.
     pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.grid.borrow().vt.selection_text() else {
+        let Some(text) = self.grid.borrow().vt.selection_text().filter(|text| !text.is_empty()) else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         #[cfg(target_os = "linux")]
         cx.write_to_primary(ClipboardItem::new_string(text));
         true
+    }
+
+    /// A full-screen program (the alternate screen): no history of its own here.
+    pub fn full_screen(&self) -> bool {
+        self.grid.borrow().vt.alt_screen()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.grid.borrow().vt.selection_text().is_some_and(|text| !text.is_empty())
+    }
+
+    /// The last finished command's output, when the shell marks its prompts (OSC 133).
+    pub fn last_output(&self) -> Option<String> {
+        self.grid.borrow().vt.last_output()
+    }
+
+    pub fn has_last_output(&self) -> bool {
+        self.grid.borrow().vt.has_last_output()
     }
 
     fn copy_primary(&self, _cx: &mut Context<Self>) {
@@ -1044,7 +1344,7 @@ impl TerminalView {
                 if !this.search_open {
                     return None;
                 }
-                if this.shown_in.get() != FRAME.load(Ordering::Relaxed) {
+                if this.shown_in.get() != frame() {
                     return Some(Duration::from_millis(250));
                 }
                 if this.search_query.is_empty() {
@@ -1159,6 +1459,16 @@ impl TerminalView {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fit_for_test(&mut self, cols: u16, rows: u16, cell: gpui::Size<gpui::Pixels>) {
+        self.grid.borrow_mut().fit(cols, rows, cell, 14., 1.);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_for_test(&mut self, bytes: &[u8]) {
+        self.grid.borrow_mut().vt.write(bytes);
+    }
+
     pub fn text_rows(&self, from: u64, count: u64) -> vt::TextRows {
         self.grid.borrow().vt.text_rows(from, count)
     }
@@ -1213,9 +1523,59 @@ impl TerminalView {
         true
     }
 
+    /// Feeds program output to the screen as the output path does, for tests.
+    #[cfg(test)]
+    pub fn feed(&self, bytes: &[u8], cx: &App) {
+        let track = crate::settings::get().cursor_trail == crate::settings::CursorTrail::All;
+        self.grid.borrow_mut().write_output(bytes, track, || cx.background_executor().now());
+    }
+
+    /// Scrolls the screen back `rows` (forward when negative), for tests.
+    #[cfg(test)]
+    pub fn scroll_back(&self, rows: isize) {
+        self.grid.borrow_mut().vt.scroll_viewport(-rows);
+    }
+
     /// The pointer is over the pane: pressing or letting go of the link key redraws it.
     pub fn hovered(&self) -> bool {
         self.grid.borrow().hover.is_some()
+    }
+
+    /// Where a cursor trail meets this terminal, from the last paint: the
+    /// cursor as drawn when it shows (a beam's or an underline's strip, a
+    /// block's cell), else `trail_anchor`.
+    pub fn trail_end(&self) -> Option<TrailEnd> {
+        let cell = self.trail_anchor()?;
+        let g = self.grid.borrow();
+        let drawn = g.cursor_drawn.map(|b| g.laid_out(b));
+        Some(TrailEnd {
+            cell,
+            cursor: drawn.unwrap_or(cell),
+            shown: drawn.is_some(),
+        })
+    }
+
+    /// Where a cursor trail meets this terminal, in window coordinates from
+    /// the last paint, where the layout puts the pane (not where a slide
+    /// draws it): the cursor's cell, shown or hidden (agents hide it at their
+    /// input), else the middle cell when the cursor is scrolled out of view.
+    /// None before the first paint.
+    pub fn trail_anchor(&self) -> Option<Bounds<Pixels>> {
+        let g = self.grid.borrow();
+        let cell = g.cursor_at.or_else(|| {
+            // The origin is set by the first paint.
+            (g.origin != Point::default()).then(|| {
+                let middle = point(g.cell.width * f32::from(g.vt.cols / 2), g.cell.height * f32::from(g.vt.rows / 2));
+                Bounds::new(g.origin + middle, g.cell)
+            })
+        })?;
+        Some(g.laid_out(cell))
+    }
+
+    /// While its pane slides, the pane's block as this frame draws it and
+    /// where it lands (None once it has landed): trail ends are where it lands.
+    pub fn set_slide(&self, slide: Option<(Bounds<Pixels>, Bounds<Pixels>)>) {
+        self.grid.borrow_mut().slide = slide;
     }
 
     /// The link at a window position, and where it shows.
@@ -1273,7 +1633,7 @@ impl TerminalView {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let keep = this.update(cx, |this, cx| {
                     if !this.selecting { return false; }
-                    if this.shown_in.get() != FRAME.load(Ordering::Relaxed) {
+                    if this.shown_in.get() != frame() {
                         this.finish_selection(None, cx);
                         return false;
                     }
@@ -1326,8 +1686,11 @@ impl TerminalView {
         self.selection_changed(cx);
         if matches!(step, Select::Release) {
             if crate::settings::get().copy_on_select {
-                // Copy on select, as in Herdr.
-                self.copy(cx);
+                // Copy on select, as in Herdr. Only this knows a copy happened, so
+                // it says so: a mod guessing from presses toasts on any button.
+                if self.copy(cx) {
+                    cx.emit(TerminalEvent::Copied);
+                }
             } else {
                 self.copy_primary(cx);
             }
@@ -1431,6 +1794,12 @@ fn scrollbar_row_at(total: u64, len: u64, track: f32, min: f32, top: f32) -> usi
 /// spins would redraw every mod that shows titles, 10 times a second.
 pub(crate) fn shown_title(title: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
+    // Codex blinks "[ ! ] " / "[ . ] " before its title while it needs you:
+    // both phases are one title, so a blink redraws nothing.
+    let lead = title.find(char::is_alphanumeric).unwrap_or(title.len());
+    if let Some((at, len)) = ["[ ! ] ", "[ . ] "].iter().find_map(|mark| title[..lead].find(mark).map(|at| (at, mark.len()))) {
+        return Cow::Owned(shown_title(&format!("{}{}", &title[..at], &title[at + len..])).into_owned());
+    }
     // Frames agents spin, not status icons (\u{2713} build stays): braille dots,
     // Claude Code's stars and its half circles.
     let spinner = |c: char| {
@@ -1900,7 +2269,7 @@ fn map_key(key: &str) -> Option<(GhosttyKey, bool, Option<char>)> {
     Some((code, shifted, Some(base)))
 }
 
-fn ligature_features(enabled: bool) -> FontFeatures {
+pub(crate) fn ligature_features(enabled: bool) -> FontFeatures {
     static FEATURES: std::sync::LazyLock<[FontFeatures; 2]> = std::sync::LazyLock::new(|| {
         [0, 1].map(|value| FontFeatures(Arc::new(vec![("calt".into(), value), ("liga".into(), value), ("dlig".into(), 0)])))
     });
@@ -1911,10 +2280,36 @@ fn cell_font(bold: bool, italic: bool) -> Font {
     let mut f = font(crate::settings::terminal_font());
     f.features = ligature_features(false);
     let s = crate::settings::get();
-    let weight = if bold { s.font_weight_bold } else { s.font_weight }.clamp(100, 900);
-    f.weight = FontWeight(weight as f32);
+    let weight = s.font_weight.clamp(100, 900);
+    // Bold is the fork's `bold_weight` (`font_weight_bold`, else 700 or heavier).
+    f.weight = if bold { FontWeight(s.bold_weight() as f32) } else { FontWeight(weight as f32) };
     f.style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+    f.fallbacks = s.font_fallbacks.clone();
     f
+}
+
+/// How text a mod marks `terminal_text()` draws: in the cells' regular font,
+/// its ligatures as `font_ligatures` says, and their glyph look.
+pub fn terminal_text() -> gpui::TerminalText {
+    let mut font = cell_font(false, false);
+    font.features = ligature_features(crate::settings::get().font_ligatures);
+    let (thicken, contrast, subpixel) = glyph_look();
+    gpui::TerminalText {
+        font,
+        thicken,
+        contrast,
+        subpixel,
+    }
+}
+
+/// How the cells' glyphs paint: thickening, coverage contrast and subpixel.
+fn glyph_look() -> (gpui::GlyphThicken, f32, bool) {
+    let s = crate::settings::get();
+    (
+        glyph_thicken(),
+        s.text_contrast,
+        s.text_rendering.subpixel(),
+    )
 }
 
 // JetBrains Mono joins punctuation, so ordinary ASCII output can keep using
@@ -1925,10 +2320,67 @@ fn needs_ligatures(text: &str, font: &Font) -> bool {
         || text.as_bytes().windows(2).any(|pair| pair[0].is_ascii_punctuation() && pair[1].is_ascii_punctuation())
 }
 
-#[derive(Clone, Copy, Debug)]
+pub fn cell_size(window: &Window) -> Size<Pixels> {
+    cell_size_at(window, &crate::settings::get())
+}
+
+fn cell_size_at(window: &Window, s: &crate::settings::Settings) -> Size<Pixels> {
+    measure_cell(window.text_system(), &cell_font(false, false), s, window.scale_factor())
+}
+
+/// A terminal's cell and text size in px: the window's (the path every pane
+/// at the default size takes), or at a pane's own text zoom.
+fn text_metrics(window: &Window, pane_zoom: Option<f32>) -> (Size<Pixels>, f32) {
+    let Some(z) = pane_zoom else { return (cell_size(window), crate::settings::font_size()) };
+    let s = crate::settings::get();
+    let font = s.pane_font_size(z);
+    (measure_cell_at(window.text_system(), &cell_font(false, false), &s, font, window.scale_factor()), font)
+}
+
+/// The cell for `f` at these settings on a screen at `scale`: the font's
+/// advance and height (ascent + descent), sized by the settings.
+fn measure_cell(ts: &gpui::WindowTextSystem, f: &Font, s: &crate::settings::Settings, scale: f32) -> Size<Pixels> {
+    measure_cell_at(ts, f, s, s.terminal_font_size(), scale)
+}
+
+/// `measure_cell` with the text at `font` px.
+fn measure_cell_at(ts: &gpui::WindowTextSystem, f: &Font, s: &crate::settings::Settings, font: f32, scale: f32) -> Size<Pixels> {
+    let id = ts.resolve_font(f);
+    let fs = px(font);
+    let advance = ts.advance(id, fs, 'M').map(|s| s.width).unwrap_or(fs * 0.6);
+    let h = ts.ascent(id, fs) + ts.descent(id, fs).abs();
+    // Glyphs sit exactly on their cells (`ShapedLine::with_cell_positions` in
+    // `row_ops`), so any width works; boxes snap their edges (`snap_box`).
+    let w = cell_width(advance, s.terminal_cell_width, s.cell_rounding, scale);
+    size(w, row_height(h, s.line_height, s.cell_rounding, scale))
+}
+
+/// The font's height times line_height, kept within the 0.8 to 2 settings.json
+/// allows (a 0 would make empty rows and endless grids), in whole device
+/// pixels (`cell_rounding`; outward is up). The font's face is centred in the
+/// row on a whole device pixel (`cell_metrics`), so a row rounded below the
+/// font's height lets ink reach past it about equally top and bottom; rows
+/// paint their backgrounds before any text, so that ink is not cut.
+fn row_height(font_height: Pixels, line_height: f32, rounding: crate::settings::CellRounding, scale: f32) -> Pixels {
+    px(rounding.whole(f64::from(f32::from(font_height) * line_height.clamp(0.8, 2.0) * scale), f64::ceil) as f32 / scale)
+}
+
+/// Where text and its lines sit in a cell, from the cell's top left: the
+/// baseline, underline and strikethrough with their thicknesses, as Ghostty
+/// reads them from the font's tables (`font_cell_metrics`), and the glyphs'
+/// move across the cell (`glyph_x`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CellMetrics {
     size: Size<Pixels>,
-    /// How far every glyph moves right in its cell, as Ghostty's `renderGlyph` (`glyph_x`).
+    /// The font's unrounded advance (its widest ASCII glyph), as Ghostty's `face_width`.
+    face_width: Pixels,
+    /// The face's height (ascent, descent and gap) and cap height, as
+    /// Ghostty's `face_height` and `cap_height`: what icons are sized against.
+    face_height: Pixels,
+    cap_height: Pixels,
+    /// Where the face (its ascent and half its gap above the baseline) starts.
+    face_top: Pixels,
+    /// How far every glyph moves right in its cell (`glyph_x`).
     glyph_x: Pixels,
     baseline: Pixels,
     underline: Pixels,
@@ -1937,24 +2389,46 @@ struct CellMetrics {
     strike_thickness: Pixels,
 }
 
-fn cell_metrics(window: &Window) -> CellMetrics {
-    let ts = window.text_system();
-    let id = ts.resolve_font(&cell_font(false, false));
-    let (fs, scale) = (crate::settings::font_size(), window.scale_factor());
-    // Asked for on every frame; changes with the font, size, scale, line height or cell width.
-    thread_local!(static LAST: Cell<Option<((FontId, u32, u32, u32, u32), CellMetrics)>> = const { Cell::new(None) });
-    let s = crate::settings::get();
-    let (line_height, cell_width) = (s.terminal_line_height, s.terminal_cell_width);
-    let key = (id, fs.to_bits(), scale.to_bits(), line_height.to_bits(), cell_width.to_bits());
-    if let Some((_, metrics)) = LAST.get().filter(|(last, _)| *last == key) {
-        return metrics;
+/// What a grid's `CellMetrics` were measured with: the text size, the cell,
+/// the cell font (its family, weight and fallbacks) and the screen's scale.
+type MetricsKey = (u32, Size<Pixels>, Font, u32);
+
+/// The metrics for a cell of `font` at `text_size` px: Ghostty's face metrics,
+/// with the face centred in the cell the settings sized (`measure_cell`:
+/// line_height, terminal_cell_width, cell_rounding and a pane's text zoom make
+/// it taller, shorter, wider or narrower than the face), on whole device
+/// pixels. Reads the font's tables: each grid keeps its answer until its key
+/// changes (`Grid::metrics`). The face is measured at cell width 1: the cell
+/// is already sized, so `font_cell_metrics`' multiplier would size nothing.
+fn cell_metrics(ts: &WindowTextSystem, font: &Font, cell: Size<Pixels>, text_size: f32, scale: f32) -> CellMetrics {
+    let face = font_cell_metrics(ts, ts.resolve_font(font), text_size, scale, 1.0);
+    let offset = px(((f32::from(cell.height - face.size.height) * scale) / 2.0).round() / scale);
+    CellMetrics {
+        size: cell,
+        glyph_x: glyph_x(cell.width, face.face_width, scale),
+        baseline: face.baseline + offset,
+        face_top: face.face_top + offset,
+        underline: face.underline + offset,
+        strike: face.strike + offset,
+        ..face
     }
-    let metrics = font_cell_metrics(ts, id, fs, scale, line_height, cell_width);
-    LAST.set(Some((key, metrics)));
-    metrics
 }
 
-fn font_cell_metrics(ts: &WindowTextSystem, id: FontId, fs: f32, scale: f32, line_height: f32, cell_width: f32) -> CellMetrics {
+impl Grid {
+    /// This grid's `CellMetrics` for `key`, measured again only when it changed.
+    fn metrics_for(&mut self, key: MetricsKey, ts: &WindowTextSystem) -> CellMetrics {
+        if let Some((kept, metrics)) = &self.metrics
+            && *kept == key
+        {
+            return *metrics;
+        }
+        let metrics = cell_metrics(ts, &key.2, key.1, f32::from_bits(key.0), f32::from_bits(key.3));
+        self.metrics = Some((key, metrics));
+        metrics
+    }
+}
+
+fn font_cell_metrics(ts: &WindowTextSystem, id: FontId, fs: f32, scale: f32, cell_width: f32) -> CellMetrics {
     // FreeType uses integer y_ppem for metrics; CoreText uses the requested size.
     let em = if cfg!(target_os = "macos") { fs * scale } else { (fs * scale).round().max(1.0) };
     let metrics = ts.font_metrics(id);
@@ -1987,17 +2461,12 @@ fn font_cell_metrics(ts: &WindowTextSystem, id: FontId, fs: f32, scale: f32, lin
     let height = face_height.round().max(1.0);
     let baseline_bottom = (gap * unit / 2.0 - descent * unit - (height - face_height) / 2.0).round();
     let baseline = height - baseline_bottom;
-    let face_baseline = gap * unit / 2.0 - descent * unit;
-    let (height, top) = adjusted_cell_height(height, face_height, baseline_bottom - face_baseline, line_height);
-    let baseline = baseline + top;
     let measured_height = |ch| ts.typographic_bounds(id, px(metrics.units_per_em as f32), ch).ok()
         .map(|b| f32::from(b.size.height)).filter(|h| *h > 0.0);
+    let cap = os2.and_then(|o| o.capital_height()).filter(|h| *h > 0).map(|h| h as f32)
+        .or_else(|| measured_height('H')).unwrap_or(ascent * 0.75);
     let ex = os2.and_then(|o| o.x_height()).filter(|h| *h > 0).map(|h| h as f32)
-        .or_else(|| measured_height('x')).unwrap_or_else(|| {
-            let cap = os2.and_then(|o| o.capital_height()).filter(|h| *h > 0).map(|h| h as f32)
-                .or_else(|| measured_height('H')).unwrap_or(ascent * 0.75);
-            cap * 0.75
-        });
+        .or_else(|| measured_height('x')).unwrap_or(cap * 0.75);
     let ul = post.map(|p| p.underline_metrics);
     let st = os2.map(|o| o.strikeout_metrics());
     let ul_thick = ul.filter(|m| m.thickness > 0).map_or(ex * unit * 0.15, |m| m.thickness as f32 * unit);
@@ -2007,10 +2476,15 @@ fn font_cell_metrics(ts: &WindowTextSystem, id: FontId, fs: f32, scale: f32, lin
     let face_width = (' '..='~').filter_map(|c| ts.advance(id, px(fs * scale), c).ok())
         .map(|s| f32::from(s.width)).reduce(f32::max).unwrap_or(fs * scale * 0.6);
     // As Ghostty's adjust-cell-width: scale the rounded cell; glyph_x re-centres the face in it.
-    let width = adjusted_cell_width(face_width.round().max(1.0), cell_width);
+    let width = px(adjusted_cell_width(face_width.round().max(1.0), cell_width) / scale);
+    let face_width = px(face_width / scale);
     CellMetrics {
-        size: size(px(width / scale), px(height / scale)),
-        glyph_x: px(glyph_x(width, face_width) / scale),
+        size: size(width, px(height / scale)),
+        face_width,
+        face_height: px(face_height / scale),
+        cap_height: px(cap * unit / scale),
+        face_top: px((baseline - (ascent + gap / 2.0) * unit) / scale),
+        glyph_x: glyph_x(width, face_width, scale),
         baseline: px(baseline / scale),
         underline: px((baseline - ul_pos).round() / scale),
         underline_thickness: px(ul_thick.ceil().max(1.0) / scale),
@@ -2026,60 +2500,152 @@ fn adjusted_cell_width(width: f32, multiplier: f32) -> f32 {
     ((f64::from(width) * (1.0 + percent / 100.0)).round() as f32).max(1.0)
 }
 
-// Ghostty puts an odd extra pixel on the edge that best centres the face.
-fn adjusted_cell_height(height: f32, face_height: f32, face_y: f32, multiplier: f32) -> (f32, f32) {
-    let adjusted = (height * multiplier).round().max(1.0);
-    let half = (adjusted - height) / 2.0;
-    let top = if face_y - (height - face_height) / 2.0 > 0.0 { half.ceil() } else { half.floor() };
-    (adjusted, top)
-}
-
-pub fn cell_size(window: &Window) -> Size<Pixels> {
-    cell_metrics(window).size
-}
-
-/// Ghostty's re-centring of glyphs in their cells (`renderGlyph`), in device
-/// pixels: half the cell's difference from the face's unrounded advance.
-/// CoreText (`font/face/coretext.zig`) keeps, when the cell is the narrower,
-/// only the part under a whole pixel, so glyphs keep their subpixel phase
-/// without sliding a pixel left; FreeType (`font/face/freetype.zig`) moves
-/// only into a wider cell, by whole pixels, to keep hinting.
-fn glyph_x(cell_width: f32, face_width: f32) -> f32 {
-    let dx = (cell_width - face_width) / 2.0;
-    if cfg!(target_os = "macos") {
+/// Ghostty's re-centring of glyphs in cells (`renderGlyph`): half the cell's
+/// difference from the face's advance, in device pixels. CoreText
+/// (`font/face/coretext.zig`) keeps, when the cell is the narrower, only the
+/// part under a whole device pixel, so glyphs keep their subpixel phase
+/// without sliding a pixel or more left; FreeType (`font/face/freetype.zig`)
+/// moves only into a wider cell, by whole pixels, to keep hinting. Every glyph
+/// a cell's text draws on its baseline moves by it (wide, combining,
+/// ligatures, the cursor's and an input method's); the glyph on the cell
+/// draws there exactly (`paint_cell_text`). Sprites sit on the cell,
+/// as Ghostty's do; bundled icons and fitted fallbacks are centred on the
+/// cell, where Ghostty's face-centred fit lands once moved, and stay inside it.
+fn glyph_x(cell_width: Pixels, face_width: Pixels, scale: f32) -> Pixels {
+    let dx = (f32::from(cell_width) - f32::from(face_width)) * scale / 2.0;
+    let dx = if cfg!(target_os = "macos") {
         if dx < 0.0 { dx - dx.trunc() } else { dx }
     } else if dx > 0.0 {
         dx.round()
     } else {
         0.0
-    }
+    };
+    px(dx / scale)
 }
 
-/// Where a cell's shaped text paints from: its baseline on the cell's, moved across by `glyph_x`.
-fn text_origin(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics) -> Point<Pixels> {
-    let gpui_baseline = (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
-    origin + point(metrics.glyph_x, metrics.baseline - gpui_baseline)
+/// Where a cell's shaped text paints from: its baseline on the cell's, moved
+/// across by `glyph_x`, or a fitted fallback's `offset` (`RowOp::Text`).
+fn text_origin(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    offset: Option<Point<Pixels>>,
+    metrics: CellMetrics,
+) -> Point<Pixels> {
+    origin
+        + offset.unwrap_or_else(|| {
+            let gpui_baseline =
+                (metrics.size.height - line.ascent - line.descent) / 2.0 + line.ascent;
+            point(metrics.glyph_x, metrics.baseline - gpui_baseline)
+        })
 }
 
-fn paint_cell_text(line: &ShapedLine, origin: Point<Pixels>, metrics: CellMetrics, window: &mut Window, cx: &mut App) {
-    let origin = text_origin(line, origin, metrics);
-    let _ = line.paint(origin, metrics.size.height, TextAlign::Left, None, window, cx);
+/// The phase a cell's text paints at (`Window::with_glyph_phase`): `glyph_x`
+/// in device pixels for text on the cell's baseline, so the glyph starting
+/// each cell (whose origin is a whole device pixel plus `glyph_x`) draws
+/// exactly where Ghostty's CoreText face puts it (`frac_x`), rather than on
+/// gpui's quarter device pixel. A glyph off its cell's start (a combining
+/// mark's or ligature part's own offset, input-method text after its first
+/// glyph) lands on the quarters, moved by the phase; Ghostty rounds those
+/// offsets to whole pixels. None for a fitted fallback, which its offset
+/// centres in the cell.
+fn cell_text_phase(offset: Option<Point<Pixels>>, metrics: CellMetrics, scale: f32) -> f32 {
+    if offset.is_none() { f32::from(metrics.glyph_x) * scale } else { 0.0 }
 }
 
-// Force-width shaping moves glyph origins, but does not resize fallback glyphs.
-fn fallback_size(c: &vt::Cell, font: &Font, width: Pixels, ts: &gpui::WindowTextSystem) -> Option<Pixels> {
-    if c.wide || c.text.is_ascii() {
+/// Paints a cell's shaped text from `text_origin`, at `cell_text_phase`.
+fn paint_cell_text(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    offset: Option<Point<Pixels>>,
+    metrics: CellMetrics,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let origin = text_origin(line, origin, offset, metrics);
+    let height = metrics.size.height;
+    window.with_glyph_phase(cell_text_phase(offset, metrics, window.scale_factor()), |window| {
+        let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+    });
+}
+
+/// #962's `adjusted_cell_width` on the fork's advance, rounded first as
+/// `cell_rounding` says. The product always rounds to the nearest pixel, as
+/// #962 and Ghostty round it: rounded down too, small steps would change
+/// nothing (7 px × 1.1 = 7.7 to 7) and others jump twice as far.
+fn cell_width(
+    advance: Pixels,
+    multiplier: f32,
+    rounding: crate::settings::CellRounding,
+    scale: f32,
+) -> Pixels {
+    let face = rounding.whole(f64::from(f32::from(advance) * scale), f64::floor);
+    px(adjusted_cell_width(face as f32, multiplier) / scale)
+}
+
+/// How many cells the symbol at `x` may take (`nerd_icons::cells`): two
+/// before a blank, unless it's the row's last or follows another symbol that
+/// isn't a sprite (Ghostty's graphics elements).
+fn symbol_cells(row: &[vt::Cell], x: usize) -> u8 {
+    // Ghostty's `isSpace`: the other spaces keep their fixed width.
+    let next_blank = row.get(x + 1).is_some_and(|d| matches!(d.text.as_str(), "" | " " | "\u{2002}"));
+    let after_symbol = x > 0 && row[x - 1].text.chars().next().is_some_and(crate::nerd_icons::is_symbol) && !crate::sprites::is_sprite(&row[x - 1].text);
+    crate::nerd_icons::cells(next_blank, x + 1 == row.len(), after_symbol)
+}
+
+/// A fallback glyph fitted to its cell: drawn at `size`, with its ink at
+/// `ink`, from the cell's top left.
+struct Fit {
+    size: Pixels,
+    ink: Bounds<Pixels>,
+}
+
+/// Fits a fallback symbol (one the terminal font lacks) whose ink spills out
+/// of its `cells` cells, as Ghostty fits symbols (`.size = .fit`): measured
+/// by its ink, not its advance, which a symbol's ink often overflows. Other
+/// fallback glyphs draw as their font draws them, as in Ghostty.
+fn fallback_fit(c: &vt::Cell, font: &Font, cell: Size<Pixels>, cells: u8, text_size: f32, ts: &gpui::WindowTextSystem) -> Option<Fit> {
+    let first = c.text.chars().next()?;
+    if c.wide || !crate::nerd_icons::is_symbol(first) {
         return None;
     }
-    let first = c.text.chars().next()?;
-    let size = px(crate::settings::font_size());
+    let cell = size(cell.width * f32::from(cells), cell.height);
+    let size = px(text_size);
     let primary = ts.resolve_font(font);
     if ts.advance(primary, size, first).is_ok() {
         return None;
     }
     let run = TextRun { len: c.text.len(), font: font.clone(), ..Default::default() };
     let line = ts.shape_line(c.text.clone().into(), size, &[run], None);
-    (line.width() > width).then(|| size * f32::from(width) / f32::from(line.width()))
+    let ink = glyph_ink(&line, first, cell.height, ts)?;
+    let fitted = fit_ink(ink, cell);
+    (fitted != ink).then(|| Fit { size: size * (f32::from(fitted.size.width) / f32::from(ink.size.width)), ink: fitted })
+}
+
+/// The ink of `line`'s first glyph (`c`), with the line painted at a cell's
+/// top left: its typographic bounds about the line's baseline.
+fn glyph_ink(line: &ShapedLine, c: char, height: Pixels, ts: &gpui::WindowTextSystem) -> Option<Bounds<Pixels>> {
+    let run = line.runs.first()?;
+    let glyph = run.glyphs.first()?;
+    let b = ts.typographic_bounds(run.font_id, line.font_size, c).ok()?;
+    if b.size.width <= px(0.) || b.size.height <= px(0.) {
+        return None;
+    }
+    let baseline = (height - line.ascent - line.descent) / 2. + line.ascent;
+    Some(Bounds::new(point(glyph.position.x + b.origin.x, baseline - b.origin.y - b.size.height), b.size))
+}
+
+/// Ghostty's fit: ink larger than the cell shrinks about its center until it
+/// fits, then ink still past an edge moves inside (the left and top first).
+fn fit_ink(ink: Bounds<Pixels>, cell: Size<Pixels>) -> Bounds<Pixels> {
+    let scale = (f32::from(cell.width) / f32::from(ink.size.width)).min(f32::from(cell.height) / f32::from(ink.size.height)).min(1.0);
+    let mut fitted = ink;
+    if scale < 1.0 {
+        fitted.size = size(ink.size.width * scale, ink.size.height * scale);
+        fitted.origin = ink.center() - point(fitted.size.width, fitted.size.height) / 2.;
+    }
+    fitted.origin.x = fitted.origin.x.min(cell.width - fitted.size.width).max(px(0.));
+    fitted.origin.y = fitted.origin.y.min(cell.height - fitted.size.height).max(px(0.));
+    fitted
 }
 
 /// One piece of a row's drawing, in cells from the row's start.
@@ -2087,17 +2653,54 @@ enum RowOp {
     Bg { from: usize, to: usize, color: Hsla, selected: bool },
     Sprite { x: usize, text: String, color: Hsla },
     Icon { x: usize, offset: Point<Pixels>, font: FontId, glyph: GlyphId, size: Pixels, color: Hsla },
-    Text { x: usize, line: ShapedLine },
+    /// `offset`: a fitted fallback glyph's move from the cell's top left onto
+    /// its fitted ink (`fallback_fit`); None sits on the cell's baseline.
+    Text { x: usize, offset: Option<Point<Pixels>>, line: ShapedLine },
     /// An underline in its style and color, a strikethrough in the text's color.
     Decoration { from: usize, to: usize, underline: Option<(vt::Underline, Hsla)>, strike: Option<Hsla> },
 }
 
+/// A row's drawing as last painted, with the cells and ligature cursor column
+/// it was built from.
+struct PaintedRow {
+    cells: Rc<Vec<vt::Cell>>,
+    cursor: Option<usize>,
+    ops: Rc<Vec<RowOp>>,
+}
+
+/// This frame's row drawings: a row that is the same `Rc` as one painted last
+/// frame (`Vt::frame` keeps a row that didn't change, even when it moved) with
+/// the same cursor column keeps its drawing; only the others are `build`.
+/// Drawings are in cells from the row's start, so they move with their row.
+fn keep_rows(
+    last: Vec<PaintedRow>,
+    rows: &[Rc<Vec<vt::Cell>>],
+    cursor: Option<(u16, u16)>,
+    mut build: impl FnMut(&[vt::Cell], Option<usize>) -> Vec<RowOp>,
+) -> Vec<PaintedRow> {
+    let kept: HashMap<(*const Vec<vt::Cell>, Option<usize>), &Rc<Vec<RowOp>>> =
+        last.iter().map(|p| ((Rc::as_ptr(&p.cells), p.cursor), &p.ops)).collect();
+    rows.iter()
+        .enumerate()
+        .map(|(y, row)| {
+            let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
+            let ops = match kept.get(&(Rc::as_ptr(row), column)) {
+                Some(ops) => Rc::clone(ops),
+                None => Rc::new(build(row, column)),
+            };
+            PaintedRow { cells: row.clone(), cursor: column, ops }
+        })
+        .collect()
+}
+
 /// A row's drawing: its backgrounds, merged into runs of one color, then its
-/// text in runs of one style (wide characters, sprites and icons on their own),
-/// then its underlines and strikethroughs.
-fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: &mut Window) -> Vec<RowOp> {
+/// text in runs of one style (wide characters, sprites and icons on their
+/// own), the text at `text_size` px, then its underlines and strikethroughs.
+fn row_ops(row: &[vt::Cell], metrics: &CellMetrics, text_size: f32, cursor: Option<usize>, fade: Fade, window: &mut Window) -> Vec<RowOp> {
     crate::bench::count(&crate::bench::ROWS);
-    let ligatures = crate::settings::get().font_ligatures;
+    let cell = metrics.size;
+    let settings = crate::settings::get();
+    let (ligatures, faint) = (settings.font_ligatures, settings.faint_alpha());
     let mut ops = Vec::new();
     let mut x = 0;
     while x < row.len() {
@@ -2122,36 +2725,37 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         if c.text.is_empty() && c.underline.is_none() && !c.strike {
             continue;
         }
-        let color = cell_color(c);
+        let color = cell_color(c, fade, faint);
         if crate::sprites::is_sprite(&c.text) {
             ops.push(RowOp::Sprite { x: start, text: c.text.clone(), color });
             continue;
         }
         let mut text_font = cell_font(c.bold, c.italic);
         if let Some(icon) = fallback_icon(&c.text, &text_font, window.text_system()) {
-            // Fit missing icons from the bundled font by their outlines:
-            // centered, as tall as fits, two cells wide when a space
-            // follows (prompts, statuslines, file trees).
-            let room = if row.get(x).is_none_or(|d| d.text.trim().is_empty()) { 2.0 } else { 1.0 };
-            let (w, h) = (f32::from(cell.width) * room, f32::from(cell.height));
-            let (gw, gh) = ((icon.x1 - icon.x0).max(1.0), (icon.y1 - icon.y0).max(1.0));
-            // Up to ~1.5 cells of two, so it doesn't touch the next word.
-            let scale = (w * if room > 1.0 { 0.75 } else { 0.9 } / gw).min(h * 0.72 / gh);
-            // Centered in its own cell; a wider icon starts at the cell
-            // and spills into the space after it.
-            let cw = f32::from(cell.width);
-            let left = ((cw - gw * scale) / 2.0).max(0.0) - icon.x0 * scale;
-            let baseline = (h - gh * scale) / 2.0 + icon.y1 * scale;
+            let cells = symbol_cells(row, start);
+            let em = text_size / icon.units_per_em;
+            let ink = ((icon.x1 - icon.x0).max(1.0) * em, (icon.y1 - icon.y0).max(1.0) * em);
+            let face = crate::nerd_icons::Face {
+                width: f32::from(metrics.face_width),
+                height: f32::from(metrics.face_height),
+                cap_height: f32::from(metrics.cap_height),
+                top: f32::from(metrics.face_top),
+            };
+            let rule = crate::nerd_icons::rule_for(c.text.chars().next().unwrap_or_default());
+            let fitted = crate::nerd_icons::fit(rule, ink, face, f32::from(cell.width), cells);
+            let size = text_size * fitted.scale;
+            let unit = size / icon.units_per_em;
+            // The face sits `glyph_x` across its cell, as text does.
+            let offset = point(metrics.glyph_x + px(fitted.x - icon.x0 * unit), px(fitted.y + icon.y1 * unit));
             let font = window.text_system().resolve_font(&font(crate::settings::SYMBOLS_FONT));
-            let size = px(scale * icon.units_per_em);
-            ops.push(RowOp::Icon { x: start, offset: point(px(left), px(baseline)), font, glyph: GlyphId(icon.id), size, color });
+            ops.push(RowOp::Icon { x: start, offset, font, glyph: GlyphId(icon.id), size: px(size), color });
             continue;
         }
-        let fitted_size = fallback_size(c, &text_font, cell.width, window.text_system());
+        let fit = fallback_fit(c, &text_font, cell, symbol_cells(row, start), text_size, window.text_system());
         let mut text = if c.text.is_empty() { " ".to_owned() } else { c.text.clone() };
         let mut positions = vec![(0, px(0.0))];
         // Shape the cursor cell separately, so its plain glyph doesn't cover a ligature.
-        if !c.wide && fitted_size.is_none() && cursor != Some(start) {
+        if !c.wide && fit.is_none() && cursor != Some(start) {
             while x < row.len() {
                 let d = &row[x];
                 let same = !d.wide
@@ -2163,7 +2767,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
                     && d.underline == c.underline
                     && d.strike == c.strike;
                 // Bundled fallback icons are fitted separately from the text run.
-                if !same || cursor == Some(x) || (d.text.is_empty() && d.underline.is_none() && !d.strike) || crate::sprites::is_sprite(&d.text) || fallback_icon(&d.text, &text_font, window.text_system()).is_some() || fallback_size(d, &text_font, cell.width, window.text_system()).is_some() {
+                if !same || cursor == Some(x) || (d.text.is_empty() && d.underline.is_none() && !d.strike) || crate::sprites::is_sprite(&d.text) || fallback_icon(&d.text, &text_font, window.text_system()).is_some() || fallback_fit(d, &text_font, cell, symbol_cells(row, x), text_size, window.text_system()).is_some() {
                     break;
                 }
                 positions.push((text.len(), cell.width * (x - start) as f32));
@@ -2186,22 +2790,30 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
             strikethrough: None,
         };
         let width = cell.width * if c.wide { 2.0 } else { (x - start) as f32 };
-        let line = window.text_system().shape_line(text.into(), fitted_size.unwrap_or_else(|| px(crate::settings::font_size())), &[run], None)
+        let line = window.text_system().shape_line(text.into(), fit.as_ref().map_or_else(|| px(text_size), |f| f.size), &[run], None)
             .with_cell_positions(&positions, width);
-        ops.push(RowOp::Text { x: start, line });
+        // A fitted glyph is placed by its ink, so it keeps gpui's own centring.
+        let offset = fit.and_then(|fit| Some(fit.ink.origin - glyph_ink(&line, c.text.chars().next()?, cell.height, window.text_system())?.origin));
+        ops.push(RowOp::Text { x: start, offset, line });
     }
-    row_decorations(row, &mut ops);
+    row_decorations(row, fade, faint, &mut ops);
     ops
 }
 
-/// A cell's text color, dimmed when faint.
-fn cell_color(c: &vt::Cell) -> Hsla {
-    hsla(c.fg).opacity(if c.faint { 0.6 } else { 1.0 })
+/// A cell's text color: faded toward the background by `fade`, and at the
+/// `faint` opacity when faint (SGR 2).
+fn cell_color(c: &vt::Cell, fade: Fade, faint: f32) -> Hsla {
+    let mut color = fade.of(c.fg);
+    if c.faint {
+        color.a = faint;
+    }
+    color
 }
 
 /// A row's underlines and strikethroughs, from its cells alone, so sprites,
 /// icons and blanks get them too. Neighbours that look the same share one.
-fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
+/// An underline's own color (SGR 58) fades and goes faint as the text does.
+fn row_decorations(row: &[vt::Cell], fade: Fade, faint: f32, ops: &mut Vec<RowOp>) {
     let mut x = 0;
     while x < row.len() {
         let c = &row[x];
@@ -2210,14 +2822,35 @@ fn row_decorations(row: &[vt::Cell], ops: &mut Vec<RowOp>) {
         if c.underline.is_none() && !c.strike {
             continue;
         }
-        let color = cell_color(c);
-        let underline = c.underline.map(|s| (s, c.underline_color.map_or(color, |u| hsla(u).opacity(color.a))));
+        let color = cell_color(c, fade, faint);
+        let underline = c.underline.map(|s| (s, c.underline_color.map_or(color, |u| fade.of(u).opacity(color.a))));
         let strike = c.strike.then_some(color);
         match ops.last_mut() {
             Some(RowOp::Decoration { to, underline: u, strike: s, .. }) if *to == start && *u == underline && *s == strike => *to = x,
             _ => ops.push(RowOp::Decoration { from: start, to: x, underline, strike }),
         }
     }
+}
+
+/// What a grid's kept row drawings were built with: the font size, cell, the
+/// whole cell font (its fallbacks too), the bold weight, the faint opacity,
+/// fonts added, ligatures, thickening and the text dim. A change in any
+/// rebuilds every row.
+type PaintedWith = (u32, Size<Pixels>, Font, u16, u32, u64, bool, gpui::GlyphThicken, (Rgb, u32));
+
+fn painted_with(cell: Size<Pixels>, text_size: f32, fade: Fade) -> PaintedWith {
+    let s = crate::settings::get();
+    (
+        text_size.to_bits(),
+        cell,
+        cell_font(false, false),
+        s.bold_weight(),
+        s.faint_alpha().to_bits(),
+        crate::settings::fonts_added(),
+        s.font_ligatures,
+        glyph_thicken(),
+        (fade.toward, fade.dim.to_bits()),
+    )
 }
 
 /// The find field's editor colors, following the theme at open time.
@@ -2231,6 +2864,72 @@ fn find_input_style() -> InputEditorStyle {
         caret: crate::settings::color("foreground"),
         ..InputEditorStyle::default()
     }
+}
+
+/// font_thicken: on, the terminal's glyphs thicken alike whatever their
+/// color, as Ghostty's do, and off they aren't smoothed at all, where macOS
+/// otherwise thickens light text on dark more than dark text on light.
+fn glyph_thicken() -> gpui::GlyphThicken {
+    let s = crate::settings::get();
+    s.font_thicken.glyph(s.font_thicken_strength)
+}
+
+/// The one settle timer of a terminal whose cursor moved (`cursor_trail:
+/// "all"`): waits until the cursor has been still for `settle`, then tells the
+/// window if it jumped (`TerminalEvent::CursorJump`).
+fn settle_jumps(grid: Rc<RefCell<Grid>>, view: WeakEntity<TerminalView>, settle: Duration, min_cells: crate::settings::MinCells, startup: crate::settings::TrailStartup, window: &mut Window, cx: &mut App) {
+    use crate::cursor_jumps::{Due, Jump, Rest};
+    window
+        .spawn(cx, async move |cx| {
+            let mut wait = settle;
+            loop {
+                cx.background_executor().timer(wait).await;
+                // The executor's clock, so tests can move it.
+                let due = {
+                    let g = &mut *grid.borrow_mut();
+                    let vt = &g.vt;
+                    g.jumps.startup = startup;
+                    g.jumps.due(cx.background_executor().now(), settle, min_cells, || {
+                        if vt.alt_screen() {
+                            Rest::FullScreen
+                        } else if vt.cursor_on_prompt() {
+                            Rest::Prompt
+                        } else {
+                            Rest::Output
+                        }
+                    })
+                };
+                match due {
+                    Due::Wait(more) => wait = more,
+                    Due::Fire(jump) => {
+                        let from = match jump {
+                            Some(Jump::Moved {
+                                from: (x, y),
+                                shape,
+                                wide,
+                                ..
+                            }) => {
+                                let g = grid.borrow();
+                                let at = g.origin
+                                    + point(
+                                        g.cell.width * f32::from(x),
+                                        g.cell.height * f32::from(y),
+                                    );
+                                let width = g.cell.width * if wide { 2.0 } else { 1.0 };
+                                Some(Some(g.laid_out(cursor_rect(at, width, g.cell, shape, true))))
+                            }
+                            Some(Jump::Reshaped) => Some(None),
+                            None => None,
+                        };
+                        if let Some(from) = from {
+                            let _ = view.update(cx, |_, cx| cx.emit(TerminalEvent::CursorJump(from)));
+                        }
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2356,7 +3055,7 @@ fn padding_runs(frame: &vt::Frame, base: Option<Rgb>, mut paint: impl FnMut(Grid
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, view: &WeakEntity<TerminalView>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2365,19 +3064,32 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     }
 
     crate::bench::count(&crate::bench::GRID);
+    if crate::startup_timing::enabled() && let Some(view) = view.upgrade() {
+        let attached = grid.borrow().channel.is_some();
+        crate::startup_timing::mark(&view.read(cx).address, if attached { "painted" } else { "painted-empty" });
+    }
     let mut g = grid.borrow_mut();
-    let cell = g.cell;
-    let metrics = cell_metrics(window);
+    let (cell, text_size) = (g.cell, g.font);
     let (pad_x, pad_y) = pad();
-    // Rows rarely fill the height exactly: split what's left above and below.
-    let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
     let frame = frame.unwrap_or_else(|| g.vt.frame());
     let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
-    let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
-    let origin = point(snap(origin.x), snap(origin.y));
+    let origin_in = |bounds: Bounds<Pixels>, rows: u16| {
+        // Rows rarely fill the height exactly: split what's left above and below.
+        let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * f32::from(rows)).max(0.0);
+        let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
+        point(snap(origin.x), snap(origin.y))
+    };
+    let origin = origin_in(bounds, g.vt.rows);
     g.origin = origin;
+    // Sliding, the grid is drawn inside its block as inside its landing
+    // rect, so each edge of the area it lands in moves by its block's; there
+    // it has the rows landing fits it to.
+    g.slid = g.slide.map_or(Point::default(), |(at, to)| {
+        let landing = Bounds::from_corners(bounds.origin + (to.origin - at.origin), bounds.bottom_right() + (to.bottom_right() - at.bottom_right()));
+        origin - origin_in(landing, grid_size(landing.size, cell).1)
+    });
     let placements = g.vt.placements();
     let mut images = Vec::new();
     let mut keep = std::collections::HashSet::new();
@@ -2458,34 +3170,25 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     }
 
     // Each row's drawing is built once and painted again while the row is the
-    // same (`Vt::frame` keeps a row libghostty didn't change): an agent's spinner
-    // line rebuilds one row, not the whole screen.
+    // same: an agent's spinner line, or a line of output scrolling the screen,
+    // rebuilds the rows that changed, not the whole screen.
     let ligatures = crate::settings::get().font_ligatures;
     let cursor = frame.cursor_cell.filter(|_| ligatures);
-    // The whole cell font and the bold weight, so a weight change redraws kept rows too.
-    let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), crate::settings::get().font_weight_bold, crate::settings::fonts_added(), ligatures);
-    // When every row changed (output scrolling), nothing is kept: the next
-    // frame would find none of them the same.
-    let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
-    if grid.borrow().painted_with != with || frame.all {
-        painted.clear();
+    // A window-wide dim is the window's veil (`AppWindow::render`), not the text's.
+    let settings = crate::settings::get();
+    let dim = if window.is_window_active() || !crate::settings::dim_due() || settings.unfocused_dim_scope != crate::settings::DimScope::Text { 0.0 } else { settings.unfocused_dim };
+    let fade = Fade { toward: frame.bg, dim };
+    let with = painted_with(cell, text_size, fade);
+    let metrics = grid.borrow_mut().metrics_for((with.0, with.1, with.2.clone(), scale.to_bits()), window.text_system());
+    let mut last = std::mem::take(&mut grid.borrow_mut().painted);
+    if grid.borrow().painted_with != with {
+        last.clear();
     }
-    painted.truncate(frame.rows.len());
-    for (y, row) in frame.rows.iter().enumerate() {
-        let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-        if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
-            let ops = row_ops(row, cell, column, window);
-            if y < painted.len() {
-                painted[y] = (row.clone(), ops, column);
-            } else {
-                painted.push((row.clone(), ops, column));
-            }
-        }
-    }
+    let painted = keep_rows(last, &frame.rows, cursor, |row, column| row_ops(row, &metrics, text_size, column, fade, window));
 
     let mut selection = Vec::new();
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
+    for (y, row) in painted.iter().enumerate() {
+        for op in row.ops.iter() {
             if let RowOp::Bg { from, to, color, selected } = op {
                 let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
                 let quad = fill(snap_box(b), *color);
@@ -2518,17 +3221,15 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             window.paint_quad(fill(snap_box(b), highlight));
         }
     }
-    for (y, (_, ops, _)) in painted.iter().enumerate() {
-        for op in ops {
+    for (y, row) in painted.iter().enumerate() {
+        for op in row.ops.iter() {
             match op {
                 RowOp::Bg { .. } => {}
-                RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window),
+                RowOp::Sprite { x, text, color } => crate::sprites::paint(text, Bounds::new(at(*x, y), cell), metrics.underline_thickness, *color, window),
                 RowOp::Icon { x, offset, font, glyph, size, color } => {
                     let _ = window.paint_glyph(at(*x, y) + *offset, *font, *glyph, *size, *color);
                 }
-                RowOp::Text { x, line } => {
-                    paint_cell_text(line, at(*x, y), metrics, window, cx);
-                }
+                RowOp::Text { x, offset, line } => paint_cell_text(line, at(*x, y), *offset, metrics, window, cx),
                 RowOp::Decoration { from, to, underline, strike } => {
                     let width = cell.width * (to - from) as f32;
                     let line = |offset: Pixels, thickness: Pixels| snap_box(Bounds::new(at(*from, y) + point(px(0.0), offset), size(width, thickness)));
@@ -2585,7 +3286,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
 
     for &(y, x0, x1) in &link_spans {
         let Some(row) = frame.rows.get(y as usize) else { continue };
-        let color = row.get(x0 as usize).map_or(hsla(vt::theme().fg), |c| hsla(c.fg));
+        let color = fade.of(row.get(x0 as usize).map_or(vt::theme().fg, |c| c.fg));
         let (x0, x1) = (x0 as usize, (x1 as usize + 1).min(row.len()));
         let line = Bounds::new(at(x0, y as usize) + point(px(0.0), metrics.underline), size(cell.width * (x1 - x0) as f32, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(line), color));
@@ -2593,15 +3294,18 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
 
     paint_images(ImageLayer::AboveText, window);
 
+    let mut cursor_drawn = None;
     if let Some(cur) = frame.cursor {
         let (x, y) = (cur.x as usize, cur.y as usize);
         let wide = frame.rows.get(y).and_then(|r| r.get(x)).is_some_and(|c| c.wide);
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
         let p = at(x, y);
+        let drawn = cursor_rect(p, w, cell, cur.shape, focused);
+        cursor_drawn = Some(drawn);
         match (focused, cur.shape) {
             (true, CursorShape::Block) => {
-                window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
+                window.paint_quad(fill(snap_box(drawn), color));
                 if let Some(c) = frame.rows.get(y).and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
                     let run = TextRun {
                         len: c.text.len(),
@@ -2611,16 +3315,14 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
                         underline: None,
                         strikethrough: None,
                     };
-                    let line = window.text_system().shape_line(c.text.clone().into(), px(crate::settings::font_size()), &[run], None);
-                    paint_cell_text(&line, p, metrics, window, cx);
+                    let line = window.text_system().shape_line(c.text.clone().into(), px(text_size), &[run], None);
+                    paint_cell_text(&line, p, None, metrics, window, cx);
                 }
             }
-            (true, CursorShape::Bar) => window.paint_quad(fill(snap_box(Bounds::new(p, size(px(2.0), cell.height))), color)),
-            (true, CursorShape::Underline) => window.paint_quad(fill(
-                snap_box(Bounds::new(p + point(px(0.0), cell.height - px(2.0)), size(w, px(2.0)))),
-                color,
-            )),
-            _ => window.paint_quad(outline(snap_box(Bounds::new(p, size(w, cell.height))), color, BorderStyle::Solid)),
+            (true, CursorShape::Bar | CursorShape::Underline) => {
+                window.paint_quad(fill(snap_box(drawn), color))
+            }
+            _ => window.paint_quad(outline(snap_box(drawn), color, BorderStyle::Solid)),
         }
     }
     // What an input method is composing, at the cursor (hidden or not):
@@ -2637,21 +3339,37 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
             underline: None,
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
+        let line = window.text_system().shape_line(text.into(), px(text_size), &[run], None);
         window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
-        paint_cell_text(&line, p, metrics, window, cx);
+        paint_cell_text(&line, p, None, metrics, window, cx);
         let underline = Bounds::new(p + point(px(0.0), metrics.underline), size(line.width, metrics.underline_thickness));
         window.paint_quad(fill(snap_box(underline), fg));
     }
     {
         let mut g = grid.borrow_mut();
         g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
+        g.cursor_drawn = cursor_drawn;
         // As in Herdr, hide on the alternate screen and below five columns.
         g.thumb = None;
         g.track = None;
         let sb = g.vt.scrollbar();
         let track = f32::from(cell.height) * f32::from(g.vt.rows);
-        if crate::settings::get().pane_scrollbars
+        let settings = crate::settings::get();
+        if settings.cursor_trail == crate::settings::CursorTrail::All {
+            let wide_at = |x: u16, y: u16| frame.rows.get(y as usize).and_then(|r| r.get(x as usize)).is_some_and(|c| c.wide);
+            let spot = frame.cursor.map(|c| crate::cursor_jumps::Spot { cell: (c.x, c.y), shape: c.shape, wide: wide_at(c.x, c.y) });
+            // What the cells are measured in: scrolled back from the bottom, the
+            // grid's size, and these settings (a new `Rc` per change, so turning
+            // "all" off and on again starts afresh).
+            let back = (sb.total as u64).saturating_sub(sb.offset as u64 + sb.len as u64);
+            let view_of = (back, g.vt.cols, g.vt.rows, std::rc::Rc::as_ptr(&settings) as usize);
+            if focused && g.jumps.observe(spot, view_of, cx.background_executor().now()) {
+                settle_jumps(grid.clone(), view.clone(), settings.trail_settle(), settings.trail_min_cells(), settings.cursor_trail_startup, window, cx);
+            } else if !focused && g.jumps.knows() {
+                g.jumps.lose_place();
+            }
+        }
+        if settings.pane_scrollbars
             && !g.vt.alt_screen()
             && g.vt.cols > 4
             && let Some((top, len)) = scrollbar_thumb(sb.total, sb.offset, sb.len, track, f32::from(cell.height))
@@ -2739,6 +3457,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.publish_scroll_if_changed(cx);
         crate::bench::count(&crate::bench::TERMINAL);
+        self.watch_hidden(cx);
         let terminal_focused = self.focus.is_focused(window);
         if terminal_focused {
             self.search_keys = false;
@@ -2756,7 +3475,7 @@ impl Render for TerminalView {
                 g.core.focus(ch, focused);
             }
         }
-        let cell = cell_size(window);
+        let (cell, text_size) = text_metrics(window, self.text_zoom);
         let hover = self.grid.borrow().hover;
         let found = hover.filter(|_| link_mods(&window.modifiers())).and_then(|pos| self.link_at(pos));
         let (link, spans) = found.unzip();
@@ -2905,13 +3624,23 @@ impl Render for TerminalView {
             .child(
                 canvas(
                     move |bounds, window, _cx| {
+                        let mut g = grid.borrow_mut();
+                        // A new cell always fits: the slide lands on it, and a frozen grid mustn't keep the old one.
+                        if g.frozen && g.attach_ready && device_cell(cell, window.scale_factor()) == g.vt_cell {
+                            return None;
+                        }
                         let (cols, rows) = grid_size(bounds.size, cell);
-                        let mut grid = grid.borrow_mut();
-                        grid.fit(cols, rows, cell, window.scale_factor());
-                        grid.frame_for_padding()
+                        g.fit(cols, rows, cell, text_size, window.scale_factor());
+                        g.frame_for_padding()
                     },
                     move |bounds, frame, window, cx| {
-                        paint_grid(bounds, &grid_paint, focused, frame, window, cx);
+                        // The grid shapes at font_weight, whatever ui_font_weight shifts.
+                        let (thicken, contrast, subpixel) = glyph_look();
+                        window.with_font_weight_shift(0.0, |window| {
+                            window.with_glyph_thicken(thicken, |window| {
+                                window.with_glyph_contrast(contrast, |window| window.with_glyph_subpixel(subpixel, |window| paint_grid(bounds, &grid_paint, &selection_view, focused, frame, window, cx)))
+                            })
+                        });
                         let view = selection_view.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture {
@@ -3084,14 +3813,14 @@ impl Render for TerminalView {
                 d.child(
                     div()
                         .absolute()
-                        .bottom_2()
-                        .right_3()
-                        .px_2()
-                        .py_1()
+                        .bottom(crate::settings::z(6.5))
+                        .right(crate::settings::z(9.75))
+                        .px(crate::settings::z(6.5))
+                        .py(crate::settings::z(3.25))
                         .rounded_md()
                         .bg(crate::settings::color("raised"))
                         .text_color(hsla(vt::theme().fg))
-                        .text_xs()
+                        .text_size(crate::settings::text_rems(0.75))
                         .child(format!("[{why}]")),
                 )
             })
@@ -3246,6 +3975,40 @@ mod tests {
         assert_eq!(ends.read_with(cx, |count, _| *count), 1);
     }
 
+    /// Upstream's rule on the fork's live reads: scrolling inside history
+    /// tells mods nothing (no `ScrollChanged`, so no `panes` revision), while
+    /// `scroll_metrics`, which `panes()` lays over its shared copy, follows it.
+    #[gpui::test]
+    fn scrolling_within_history_moves_the_numbers_but_tells_mods_only_at_the_end(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
+        let told = cx.new(|cx| {
+            cx.subscribe(&view, |count: &mut usize, _, event: &super::TerminalEvent, _| {
+                if matches!(event, super::TerminalEvent::ScrollChanged) {
+                    *count += 1;
+                }
+            }).detach();
+            0usize
+        });
+        view.update(cx, |view, _| {
+            let mut g = view.grid.borrow_mut();
+            g.fit(40, 5, size(px(8.), px(18.)), 14., 1.);
+            let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
+            g.vt.write(lines.as_bytes());
+        });
+        let step = |target: ScrollTarget, cx: &mut gpui::TestAppContext| {
+            view.update(cx, |view, cx| view.scroll_history(target, cx));
+            cx.run_until_parked();
+            (view.read_with(cx, |view, _| view.scroll_metrics().map(|m| m.from_bottom)), told.read_with(cx, |n, _| *n))
+        };
+        assert_eq!(step(ScrollTarget::Bottom, cx), (Some(0), 1), "the first numbers are news");
+        assert_eq!(step(ScrollTarget::Lines(-10), cx), (Some(10), 2), "leaving the end");
+        assert_eq!(step(ScrollTarget::Lines(-5), cx), (Some(15), 2), "further into history: new numbers, no refresh");
+        assert_eq!(step(ScrollTarget::Lines(5), cx), (Some(10), 2), "back toward the end: no refresh");
+        assert_eq!(step(ScrollTarget::Bottom, cx), (Some(0), 3), "reaching the end");
+        assert_eq!(step(ScrollTarget::Bottom, cx), (Some(0), 3), "staying there");
+    }
+
     #[gpui::test]
     fn terminal_attaches_only_after_its_first_fit(cx: &mut gpui::TestAppContext) {
         use gpui::*;
@@ -3253,12 +4016,33 @@ mod tests {
         let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (120, 40), cx));
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| assert!(!terminal.lost, "must not contact the core before layout"));
-        terminal.update(cx, |terminal, _| terminal.fit(114, 30, size(px(8.), px(18.)), 1.));
+        terminal.update(cx, |terminal, _| terminal.grid.borrow_mut().fit(114, 30, size(px(8.), px(18.)), 14., 1.));
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| {
             assert!(terminal.lost, "the fitted pane must attempt to attach");
             assert_eq!(terminal.dimensions(), (114, 30));
         });
+    }
+
+    #[gpui::test]
+    fn only_this_machines_terminals_load_kitty_images_by_path(cx: &mut gpui::TestAppContext) {
+        use crate::vt::tests::{PngFile, RED_PNG, send_kitty_png};
+        use gpui::AppContext as _;
+        let file = PngFile::new("herdr-terminal-kitty-file");
+        for (address, by_path) in [("t1", "OK"), ("remote/t1", "EINVAL: unsupported medium")] {
+            let view = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), address.into(), (40, 5), cx));
+            cx.run_until_parked();
+            // Every connection starts a fresh screen (`connect`), which must keep the rule.
+            view.update(cx, |view, cx| view.reattach(crate::hc::offline(), cx));
+            cx.run_until_parked();
+            view.update(cx, |view, _| {
+                let vt = &mut view.grid.borrow_mut().vt;
+                let reply = send_kitty_png(vt, 1, "f", &file.payload());
+                assert!(reply.contains(by_path), "{address}: {reply:?}");
+                let reply = send_kitty_png(vt, 2, "d", RED_PNG);
+                assert!(reply.contains("OK"), "{address} inline: {reply:?}");
+            });
+        }
     }
 
     #[gpui::test]
@@ -3285,7 +4069,7 @@ mod tests {
         let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (120, 40), cx));
         let (tx, rx) = async_channel::unbounded();
         terminal.update(cx, |terminal, cx| {
-            terminal.fit(114, 30, size(px(8.), px(18.)), 1.);
+            terminal.grid.borrow_mut().fit(114, 30, size(px(8.), px(18.)), 14., 1.);
             let attached = crate::hc::Attached { channel: 7, stream: rx, terminal: json!({"title": "outdated replay"}) };
             assert!(terminal.attached(Ok(attached), (120, 40), cx).is_none());
             assert!(terminal.grid.borrow().channel.is_none());
@@ -3338,6 +4122,134 @@ mod tests {
             cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
             assert!(!root.read_with(cx, |root, cx| root.text.read(cx).selected_text()).is_empty());
         }
+    }
+
+    // Output in a terminal that isn't on screen (another tab or space) must not
+    // invalidate the window, yet keep its screen current and still tell the
+    // window about titles, which the sidebar and tabs show.
+    #[gpui::test]
+    fn output_off_screen_keeps_the_screen_and_redraws_nothing(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window = cx.add_window(|_, _| Empty);
+        let terminal = window
+            .update(cx, |_, _, cx| cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx)))
+            .unwrap();
+        cx.run_until_parked();
+        let notified = Rc::new(Cell::new(0));
+        let titles = Rc::new(Cell::new(0));
+        let (n, t) = (notified.clone(), titles.clone());
+        let _observed = cx.update(|cx| cx.observe(&terminal, move |_, _| n.set(n.get() + 1)));
+        let _subscribed = cx.update(|cx| {
+            cx.subscribe(&terminal, move |_, ev: &TerminalEvent, _| {
+                if matches!(ev, TerminalEvent::TitleChanged) {
+                    t.set(t.get() + 1);
+                }
+            })
+        });
+        let print = |text: &str, cx: &mut gpui::TestAppContext| {
+            let bytes = text.as_bytes().to_vec();
+            terminal.update(cx, |t, cx| t.ingest(vec![Stream::Data(bytes)], cx));
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+        };
+
+        // Shown in the frame being built: its output is drawn.
+        terminal.update(cx, |t, cx| {
+            t.mark_shown();
+            t.ingest(vec![Stream::Data(b"shown\r\n".to_vec())], cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert!(notified.get() > 0, "output on screen redraws it");
+
+        // The window drew a frame without it (its tab was switched away).
+        next_frame();
+        notified.set(0);
+        print("hidden\r\n\x1b]2;busy\x07", cx);
+        print("more\r\n", cx);
+        assert_eq!(notified.get(), 0, "output off screen invalidated the window");
+        assert_eq!(titles.get(), 1, "a title off screen still reaches the window");
+        let rows: Vec<String> = terminal.update(cx, |t, _| {
+            t.grid.borrow_mut().vt.frame().rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>()).collect()
+        });
+        assert!(rows[1].starts_with("hidden") && rows[2].starts_with("more"), "the screen kept up while hidden: {rows:?}");
+    }
+
+    #[test]
+    fn line_height_stays_within_its_range() {
+        use crate::settings::CellRounding::Outward;
+        use gpui::px;
+        assert_eq!(super::row_height(px(10.), 1.15, Outward, 2.), px(11.5));
+        assert_eq!(super::row_height(px(10.), 0., Outward, 1.), px(8.));
+        assert_eq!(super::row_height(px(10.), -1., Outward, 1.), px(8.));
+        assert_eq!(super::row_height(px(10.), 5., Outward, 1.), px(20.));
+    }
+
+    /// The cell is the advance on whole device pixels, times
+    /// terminal_cell_width, to the nearest whole device pixel (#962's
+    /// `round(round(face_width) * cell_width)`): "outward" rounds the advance down.
+    #[test]
+    fn cell_width_scales_the_whole_advance_and_rounds_again() {
+        use crate::settings::CellRounding::{Nearest, Outward};
+        use gpui::px;
+        let device = |advance: f32, m: f32, rounding, scale: f32| {
+            f32::from(super::cell_width(px(advance), m, rounding, scale)) * scale
+        };
+        assert_eq!(device(7.5, 1.0, Outward, 1.), 7.);
+        assert_eq!(device(7.2, 1.0, Outward, 2.), 14.);
+        assert_eq!(device(7.75, 1.0, Outward, 2.), 15.);
+        assert_eq!(super::row_height(px(17.1), 1.0, Outward, 1.), px(18.));
+        // JetBrains Mono 12 at 2x: 14.4 device px rounds to 14, then 14 × 0.95 = 13.3 to 13.
+        assert_eq!(device(7.2, 1.0, Nearest, 2.), 14.);
+        assert_eq!(device(7.2, 0.95, Nearest, 2.), 13.);
+        assert_eq!(device(7.2, 1.3, Nearest, 2.), 18.);
+        assert_eq!(device(7.2, 2.0, Nearest, 2.), 28.);
+        // The advance rounds before the multiplier: 7.6 → 8 × 0.95 = 7.6 → 8, not 7.6 × 0.95 = 7.22 → 7.
+        assert_eq!(device(7.6, 0.95, Nearest, 1.), 8.);
+        // Outward rounds the advance down, the product to the nearest: 7 × 0.95 = 6.65 → 7,
+        // 7 × 1.1 = 7.7 → 8, so each step is as near the multiplier as a pixel grid can be.
+        assert_eq!(device(7.6, 0.95, Outward, 1.), 7.);
+        assert_eq!(device(7.6, 1.1, Outward, 1.), 8.);
+        assert_eq!(device(7.6, 0.9, Outward, 1.), 6.);
+        // A product on a half pixel rounds as Ghostty's f64 percent does, not by the f32's last bit:
+        // there 10 × 0.95 and 10 × 1.05 are 9.5 and 10.5, to 10 and 11; the f32s 0.94999999 and
+        // 1.04999995 would give 9.4999999 and 10.4999995, to 9 and 10.
+        assert_eq!(device(10., 0.95, Nearest, 1.), 10.);
+        assert_eq!(device(10., 1.05, Nearest, 1.), 11.);
+        assert_eq!(device(10., 0.85, Nearest, 1.), 9.);
+        assert_eq!(device(0.2, 0.8, Nearest, 1.), 1., "at least one");
+    }
+
+    /// The rule: a cell is the font's advance and a row the font's height ×
+    /// line_height, each at the nearest whole device
+    /// pixel and at least one, so the grid is never more than half a device
+    /// pixel off the font's design. "outward" can be a whole pixel off.
+    #[test]
+    fn nearest_rounding_keeps_the_grid_within_half_a_device_pixel() {
+        use crate::settings::CellRounding::{Nearest, Outward};
+        use gpui::px;
+        let mut worst = [0f32; 2];
+        for scale in [1.0, 1.5, 2.0, 3.0] {
+            for tenth in 20..=400 {
+                let design = tenth as f32 / 10.0;
+                for line_height in [0.8, 1.0, 1.15, 1.5] {
+                    for (i, rounding) in [Nearest, Outward].into_iter().enumerate() {
+                        let w = f32::from(super::cell_width(px(design), 1.0, rounding, scale)) * scale;
+                        let h = f32::from(super::row_height(px(design), line_height, rounding, scale)) * scale;
+                        for (got, want) in [(w, design * scale), (h, design * line_height * scale)] {
+                            assert_eq!(got, got.round(), "{rounding:?} {design} at {scale}x: whole device px");
+                            if rounding == Nearest {
+                                assert_eq!(got, want.round().max(1.0), "{design} × {line_height} at {scale}x");
+                            }
+                            worst[i] = worst[i].max((got - want).abs());
+                        }
+                    }
+                }
+            }
+            assert_eq!(super::cell_width(px(0.2), 1.0, Nearest, scale), px(1. / scale), "at least one");
+        }
+        assert!(worst[0] <= 0.5 + 1e-4, "nearest {}", worst[0]);
+        assert!(worst[1] > 0.9, "outward {}", worst[1]);
     }
 
     #[gpui::test]
@@ -4125,17 +5037,20 @@ mod tests {
                     let font_id = text_system.resolve_font(&font);
                     let width = text_system.advance(font_id, font_size, 'M').unwrap().width;
                     let run = TextRun { len: text.len(), font, ..Default::default() };
-                    let line = text_system.shape_line(text.into(), font_size, std::slice::from_ref(&run), Some(width));
-
-                    assert!(f32::from(line.width() - width * text.len() as f32).abs() < 0.1, "{text}: width drift");
-                    let glyphs: Vec<_> = line.runs.iter().flat_map(|run| &run.glyphs).collect();
+                    // As `row_ops` places a row: each cell's cluster at its cell's left edge.
+                    let at_cells = |cell: Pixels| -> Vec<(usize, Pixels)> { (0..text.len()).map(|i| (i, cell * i as f32)).collect() };
+                    let natural = text_system.shape_line(text.into(), font_size, std::slice::from_ref(&run), None);
+                    // The shaper itself keeps every glyph, ligature or not, on its cell:
+                    // nothing for with_cell_positions to hide.
+                    let glyphs: Vec<_> = natural.runs.iter().flat_map(|run| &run.glyphs).collect();
                     for glyph in &glyphs {
                         assert!(f32::from(glyph.position.x - width * glyph.index as f32).abs() < 0.1, "{text}: glyph drift");
                     }
                     variants.push(glyphs.iter().map(|glyph| glyph.id).collect::<Vec<_>>());
+                    let line = natural.clone().with_cell_positions(&at_cells(width), width * text.len() as f32);
+                    assert!(f32::from(line.width() - width * text.len() as f32).abs() < 0.1, "{text}: width drift");
                     let cell = px(f32::from(width).round());
-                    let positions: Vec<_> = (0..text.len()).map(|i| (i, cell * i as f32)).collect();
-                    let aligned = text_system.shape_line(text.into(), font_size, &[run], None).with_cell_positions(&positions, cell * text.len() as f32);
+                    let aligned = text_system.shape_line(text.into(), font_size, &[run], None).with_cell_positions(&at_cells(cell), cell * text.len() as f32);
                     for glyph in aligned.runs.iter().flat_map(|run| &run.glyphs) {
                         assert!((f32::from(glyph.position.x - cell * glyph.index as f32)).abs() < 0.1, "{text}: rounded grid drift");
                     }
@@ -4164,23 +5079,11 @@ mod tests {
             (16., 0.9, 9., 18., 14.), (16., 1.1, 11., 24., 19.),
             (13.5, 1., 8., 18., 14.),
         ] {
-            let metrics = font_cell_metrics(&ts, id, fs, scale, 1.0, 1.0);
+            let metrics = font_cell_metrics(&ts, id, fs, scale, 1.0);
             assert_eq!(metrics.size.map(|v| v * scale), size(px(width), px(height)));
             assert_eq!(metrics.baseline * scale, px(baseline));
-            for multiplier in [0.8, 1.3, 2.0] {
-                let adjusted = font_cell_metrics(&ts, id, fs, scale, multiplier, 1.0);
-                assert_eq!(adjusted.size.width, metrics.size.width);
-                assert_eq!(adjusted.size.height * scale, px((height * multiplier).round()));
-                let shift = adjusted.baseline - metrics.baseline;
-                let half = (f32::from(adjusted.size.height - metrics.size.height) * scale) / 2.0;
-                let physical_shift = f32::from(shift) * scale;
-                assert!((physical_shift - half.floor()).abs() < 1e-4 || (physical_shift - half.ceil()).abs() < 1e-4);
-                assert!((f32::from(adjusted.underline - metrics.underline - shift)).abs() < 1e-4);
-                assert!((f32::from(adjusted.strike - metrics.strike - shift)).abs() < 1e-4);
-                assert_eq!(adjusted.underline_thickness, metrics.underline_thickness);
-            }
             for multiplier in [0.8, 0.95, 1.3, 2.0] {
-                let adjusted = font_cell_metrics(&ts, id, fs, scale, 1.0, multiplier);
+                let adjusted = font_cell_metrics(&ts, id, fs, scale, multiplier);
                 assert_eq!(adjusted.size.height, metrics.size.height);
                 assert_eq!(adjusted.size.width * scale, px(adjusted_cell_width(width, multiplier)));
                 assert_eq!((adjusted.baseline, adjusted.underline, adjusted.strike), (metrics.baseline, metrics.underline, metrics.strike));
@@ -4207,40 +5110,23 @@ mod tests {
         }
     }
 
-    /// Ghostty's `renderGlyph` move, in device pixels: half the cell's difference
-    /// from the face; CoreText keeps only the part under a whole pixel when the cell
-    /// is narrower, FreeType moves only into a wider cell, by whole pixels.
-    #[test]
-    fn glyph_x_recentres_glyphs_as_ghostty() {
-        // (cell, face, CoreText, FreeType), device px
-        for (cell, face, core_text, free_type) in [
-            (7.0, 7.2, -0.1, 0.0),   // JetBrains Mono 12 pt at 1x
-            (14.0, 14.4, -0.2, 0.0), // and at 2x
-            (8.0, 8.0, 0.0, 0.0),
-            (7.0, 9.6, -0.3, 0.0),   // -1.3: the whole pixel is dropped
-            (8.0, 7.6, 0.2, 0.0),    // a wider cell: all the way, or the nearest whole pixel
-            (9.0, 7.2, 0.9, 1.0),
-        ] {
-            let want = if cfg!(target_os = "macos") { core_text } else { free_type };
-            let got = super::glyph_x(cell, face);
-            assert!((got - want).abs() < 1e-5, "cell {cell}, face {face}: {got}, want {want}");
-        }
-    }
-
     /// Text painted on a cell starts `glyph_x` across from it, every glyph of the line
-    /// with it (their cell positions come from `with_cell_positions`). gpui places a
-    /// glyph on the nearest quarter device pixel, ties toward zero (`Window::paint_glyph`),
-    /// so JetBrains Mono 12 pt's -0.1 px CoreText move disappears at 1x and is -0.25
-    /// device px at 2x, as in Ghostty.
+    /// with it (their cell positions come from `with_cell_positions`), and draws there
+    /// exactly: `paint_cell_text` paints at `glyph_x`'s phase, so gpui's quarter device
+    /// pixels (`gpui::glyph_raster_origin`) don't round it. JetBrains Mono 12 pt's CoreText
+    /// move is -0.1 device px at 1x and -0.2 at 2x, as Ghostty draws it (`frac_x`).
     #[test]
     fn cell_text_paints_glyph_x_across_from_its_cell() {
         use super::*;
-        let quarter = |v: f32| (v.abs() * 4.0 - 0.5).ceil().copysign(v) / 4.0;
         let line = ShapedLine::default();
-        for (scale, device) in [(1.0, 0.0), (2.0, -0.25)] {
+        for (scale, device) in [(1.0_f32, -0.1_f32), (2.0, -0.2)] {
             let metrics = CellMetrics {
                 size: size(px(7.0), px(17.0)),
-                glyph_x: px(glyph_x(7.0 * scale, 7.2 * scale) / scale),
+                face_width: px(7.2),
+                face_height: px(15.84),
+                cap_height: px(8.76),
+            face_top: px(2.08),
+                glyph_x: glyph_x(px(7.0), px(7.2), scale),
                 baseline: px(13.0),
                 underline: px(15.0),
                 underline_thickness: px(1.0),
@@ -4249,15 +5135,172 @@ mod tests {
             };
             for column in [0.0, 1.0, 5.0] {
                 let cell = point(px(7.0 * column), px(34.0));
-                let at = text_origin(&line, cell, metrics);
+                let at = text_origin(&line, cell, None, metrics);
                 assert!(f32::from(at.x - cell.x - metrics.glyph_x).abs() < 1e-4, "column {column} at {scale}x: {:?}", at.x);
                 if cfg!(target_os = "macos") {
-                    let placed = quarter(f32::from(at.x) * scale) - quarter(f32::from(cell.x) * scale);
-                    assert_eq!(placed, device, "column {column} at {scale}x");
+                    let drawn = drawn_x(f32::from(at.x) * scale, cell_text_phase(None, metrics, scale));
+                    let placed = drawn - f32::from(cell.x) * scale;
+                    assert!((placed - device).abs() < 1e-4, "column {column} at {scale}x: {placed}");
                 } else {
                     assert_eq!(at.x, cell.x, "FreeType keeps glyphs on a cell narrower than the face");
                 }
             }
+        }
+    }
+
+    /// JetBrains Mono 12 pt's cell (7 × 20 px, the face 7.2 px), its glyphs
+    /// moved `glyph_x` across.
+    fn moved_cell(glyph_x: gpui::Pixels) -> super::CellMetrics {
+        use gpui::{px, size};
+        super::CellMetrics {
+            size: size(px(7.0), px(20.0)),
+            face_width: px(7.2),
+            face_height: px(15.84),
+            cap_height: px(8.76),
+            face_top: px(2.08),
+            glyph_x,
+            baseline: px(15.0),
+            underline: px(17.0),
+            underline_thickness: px(1.0),
+            strike: px(10.0),
+            strike_thickness: px(1.0),
+        }
+    }
+
+    /// A cell of `size` for building rows: JetBrains Mono's proportions
+    /// (face 0.6 em wide and 1.32 em tall, caps 0.73 em) at its width.
+    fn row_cell(size: gpui::Size<gpui::Pixels>) -> super::CellMetrics {
+        let em = f32::from(size.width) / 0.6;
+        super::CellMetrics { size, face_width: size.width, face_height: gpui::px(1.32 * em), cap_height: gpui::px(0.73 * em), glyph_x: gpui::px(0.0), ..moved_cell(gpui::px(0.0)) }
+    }
+
+    /// Where `Window::paint_glyph` draws a glyph whose origin is `x` device
+    /// pixels, inside `Window::with_glyph_phase(phase)`: its whole pixel plus
+    /// its variant and phase (`RenderGlyphParams::subpixel_shift`).
+    fn drawn_x(x: f32, phase: f32) -> f32 {
+        let phase = gpui::glyph_phase(phase);
+        let (origin, variant) = gpui::glyph_raster_origin(gpui::point(x, 0.0), phase);
+        origin.x + variant.x as f32 / gpui::SUBPIXEL_VARIANTS_X as f32 + phase
+    }
+
+    /// A grid's glyphs draw `glyph_x` from their cell exactly in every column,
+    /// at 1x, 1.5x and 2x, and with one quarter variant beside the grid's one
+    /// phase in the atlas key, as they had on the quarter grid alone: drawing exactly adds
+    /// no atlas entries for the grid. Interface text keeps the quarter grid:
+    /// at no phase a glyph lands on the nearest quarter device pixel, ties
+    /// toward zero. A phase is taken modulo a pixel, -0 and a whole pixel
+    /// back through f32 count as none, so they share phase 0's atlas key.
+    #[test]
+    fn a_grids_glyphs_draw_exactly_with_one_atlas_placement() {
+        use super::*;
+        for scale in [1.0_f32, 1.5, 2.0] {
+            let cell = px((7.0 * scale).round() / scale);
+            let metrics = moved_cell(glyph_x(cell, px(7.2), scale));
+            let phase = gpui::glyph_phase(cell_text_phase(None, metrics, scale));
+            let exact = f32::from(metrics.glyph_x) * scale;
+            let mut variants = std::collections::HashSet::new();
+            for column in 0..2000 {
+                let start = f32::from(cell * column as f32) * scale;
+                let x = f32::from((cell * column as f32 + metrics.glyph_x) * scale);
+                let drawn = drawn_x(x, phase);
+                // A few f32 steps at 28,000 device px (column 1999 at 2x), far under a quarter pixel.
+                assert!((drawn - start - exact).abs() < 4e-3, "{scale}x column {column}: drawn {drawn}, cell {start} + {exact}");
+                variants.insert(gpui::glyph_raster_origin(gpui::point(x, 0.0), phase).1);
+            }
+            assert_eq!(variants.len(), 1, "{scale}x: {variants:?}");
+        }
+        assert_eq!(cell_text_phase(Some(point(px(1.3), px(0.))), moved_cell(px(-0.1)), 1.0), 0.0, "fitted fallbacks take no phase");
+        for (phase, normal) in [(-0.1_f32, 0.9_f32), (0.9, 0.9), (1.25, 0.25), (-0.0, 0.0), (-1e-9, 0.0), (1.0, 0.0), (0.99999994, 0.0), (f32::NAN, 0.0)] {
+            let got = gpui::glyph_phase(phase);
+            assert!((got - normal).abs() < 1e-6 && got.to_bits() == got.abs().to_bits(), "phase {phase}: {got}");
+        }
+        assert_eq!(gpui::glyph_phase(-0.0).to_bits(), 0.0_f32.to_bits());
+        for (x, quarter) in [(10.1_f32, 10.0_f32), (10.125, 10.0), (10.2, 10.25), (9.8, 9.75), (9.875, 9.75)] {
+            assert_eq!(drawn_x(x, 0.0), quarter, "interface glyph at {x}");
+        }
+    }
+
+    /// Painted for real and read back: terminal text draws `glyph_x` across
+    /// exactly, as Ghostty does (JetBrains Mono 12 pt in a 7 px cell: -0.1
+    /// device px at 1x, -0.2 at 2x), while the same line painted as interface
+    /// text from the same origin keeps gpui's quarter device pixels (0 and
+    /// -0.25). Each row is 40 `l`s on their cells; its ink's centre across is
+    /// measured against the row painted on whole pixels.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_glyphs_draw_ghosttys_fraction_and_interface_text_keeps_quarters() {
+        use super::*;
+        const COLUMNS: usize = 40;
+        const ROW: f32 = 20.0;
+        struct Rows;
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(rgb(0x000000)).child(canvas(
+                    |_, _, _| {},
+                    |_, _, window, cx| {
+                        let text = "l".repeat(COLUMNS);
+                        let run = TextRun {
+                            len: text.len(),
+                            font: font(crate::settings::DEFAULT_FONT),
+                            color: gpui::white(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let positions: Vec<_> = (0..COLUMNS).map(|i| (i, px(7.0) * i as f32)).collect();
+                        let line = window
+                            .text_system()
+                            .shape_line(text.into(), px(12.0), &[run], None)
+                            .with_cell_positions(&positions, px(7.0) * COLUMNS as f32);
+                        let moved = moved_cell(glyph_x(px(7.0), px(7.2), window.scale_factor()));
+                        let row = |y: usize| point(px(8.0), px(ROW * y as f32));
+                        window.with_glyph_thicken(gpui::GlyphThicken::Off, |window| {
+                            paint_cell_text(&line, row(0), None, moved_cell(px(0.0)), window, cx);
+                            paint_cell_text(&line, row(1), None, moved, window, cx);
+                            let interface = text_origin(&line, row(2), None, moved);
+                            let _ = line.paint(interface, moved.size.height, TextAlign::Left, None, window, cx);
+                        });
+                    },
+                ).size_full())
+            }
+        }
+
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        );
+        cx.update(|cx| {
+            let fonts = crate::settings::BUNDLED_FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect();
+            cx.text_system().add_fonts(fonts).unwrap();
+        });
+        let window = cx.open_window(size(px(300.), px(ROW * 3.0)), |_, cx| cx.new(|_| Rows)).unwrap();
+        for (scale, exact, quarter) in [(1.0_f32, -0.1_f32, 0.0_f32), (2.0, -0.2, -0.25)] {
+            cx.simulate_window_scale_factor_change(window.into(), scale);
+            let image = cx
+                .update_window(window.into(), |_, window, cx| {
+                    assert_eq!(window.scale_factor(), scale);
+                    let _ = window.draw(cx);
+                    window.render_to_image().unwrap()
+                })
+                .unwrap();
+            let centre = |y: usize| {
+                let (mut sum, mut weight) = (0.0_f64, 0.0_f64);
+                for py in (ROW * scale * y as f32) as u32..(ROW * scale * (y + 1) as f32) as u32 {
+                    for px_ in 0..image.width() {
+                        let v = f64::from(image.get_pixel(px_, py).0[1]);
+                        sum += v * (f64::from(px_) + 0.5);
+                        weight += v;
+                    }
+                }
+                assert!(weight > 0.0, "row {y} at {scale}x drew nothing");
+                sum / weight
+            };
+            let (whole, terminal, interface) = (centre(0), centre(1), centre(2));
+            let (moved, rounded) = ((terminal - whole) as f32, (interface - whole) as f32);
+            println!("{scale}x: terminal text moved {moved:+.4} device px (Ghostty {exact:+}), interface text {rounded:+.4} (quarters {quarter:+})");
+            assert!((moved - exact).abs() < 0.02, "terminal text at {scale}x moved {moved}, Ghostty {exact}");
+            assert!((rounded - quarter).abs() < 0.02, "interface text at {scale}x moved {rounded}, quarters {quarter}");
         }
     }
 
@@ -4272,7 +5315,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let grid = self.0.clone();
                 canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-                    paint_grid(bounds, &grid, false, None, window, cx);
+                    paint_grid(bounds, &grid, &WeakEntity::new_invalid(), false, None, window, cx);
                 }).size_full()
             }
         }
@@ -4287,7 +5330,7 @@ mod tests {
             let grid = view.read(cx).grid.clone();
             {
                 let mut grid = grid.borrow_mut();
-                grid.fit(6, 3, size(px(9.), px(18.)), window.scale_factor());
+                grid.fit(6, 3, size(px(9.), px(18.)), 14., window.scale_factor());
                 let solid = |rgb: [u8; 3]| base64::engine::general_purpose::STANDARD.encode(rgb.repeat(16));
                 let blue = solid([0, 0, 255]);
                 let green = solid([0, 255, 0]);
@@ -4352,8 +5395,8 @@ mod tests {
                             let mut row = vec![vt::Cell { text: text.to_string(), wide, fg: vt::Rgb(255, 0, 0), ..Default::default() }];
                             if wide { row.push(vt::Cell::default()); }
                             row.push(vt::Cell { text: "a".into(), fg: vt::Rgb(255, 255, 255), ..Default::default() });
-                            for op in row_ops(&row, cell, None, window) {
-                                if let RowOp::Text { x, line } = op {
+                            for op in row_ops(&row, &row_cell(cell), crate::settings::font_size(), None, Default::default(), window) {
+                                if let RowOp::Text { x, line, .. } = op {
                                     line.paint(point(px(4.) + cell.width * x as f32, cell.height * y as f32), cell.height, TextAlign::Left, None, window, cx).unwrap();
                                 }
                             }
@@ -4381,9 +5424,9 @@ mod tests {
             let image = window.render_to_image().unwrap();
             let row: Vec<_> = ["a", "🕹", "a", "🖥", "a", "🌡", "a"].into_iter()
                 .map(|text| vt::Cell { text: text.into(), ..Default::default() }).collect();
-            let ops = row_ops(&row, cell_size(window), None, window);
+            let ops = row_ops(&row, &row_cell(cell_size(window)), crate::settings::font_size(), None, Default::default(), window);
             let text: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.font_size)),
+                RowOp::Text { x, line, .. } => Some((*x, line.font_size)),
                 _ => None,
             }).collect();
             assert_eq!(text.len(), 7, "oversized fallback must break a same-style run");
@@ -4393,7 +5436,7 @@ mod tests {
             }
             for text in ["🕹\u{fe0f}", "🖥\u{fe0f}", "🌡\u{fe0f}"] {
                 let row = [vt::Cell { text: text.into(), wide: true, ..Default::default() }];
-                for op in row_ops(&row, cell_size(window), None, window) {
+                for op in row_ops(&row, &row_cell(cell_size(window)), crate::settings::font_size(), None, Default::default(), window) {
                     if let RowOp::Text { line, .. } = op { assert_eq!(line.font_size, px(24.)); }
                 }
             }
@@ -4419,6 +5462,796 @@ mod tests {
     }
 
     #[test]
+    fn fallback_ink_fits_its_cell_as_ghostty_fits_symbols() {
+        use super::*;
+        let cell = size(px(7.2), px(15.));
+        let ink = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let close = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            let d = [a.origin.x - b.origin.x, a.origin.y - b.origin.y, a.size.width - b.size.width, a.size.height - b.size.height];
+            assert!(d.iter().all(|d| f32::from(*d).abs() < 1e-3), "{a:?} != {b:?}");
+        };
+        // ZedMono Nerd Font Mono at 12px: ⏺ and ◐ overflow a 6px advance.
+        // Each shrinks to the cell's width about its center, flush with the cell.
+        close(fit_ink(ink(2.34, 3.0, 7.32, 7.32), cell), ink(0.0, 3.06, 7.2, 7.2));
+        close(fit_ink(ink(2.088, 3.0, 7.824, 7.824), cell), ink(0.0, 3.312, 7.2, 7.2));
+        // Ink inside its cell stays as the font draws it.
+        assert_eq!(fit_ink(ink(0.29, 4.0, 6.64, 7.45), cell), ink(0.29, 4.0, 6.64, 7.45));
+        // Ink that fits but sits past an edge moves inside, unscaled.
+        close(fit_ink(ink(3.0, -1.0, 6.0, 6.0), cell), ink(1.2, 0.0, 6.0, 6.0));
+        // Ink taller than the cell shrinks to its height.
+        close(fit_ink(ink(0.0, 0.0, 6.0, 30.0), cell), ink(1.5, 0.0, 3.0, 15.0));
+    }
+
+    /// Real CoreText, the bundled fonts and the system's (which every Mac has).
+    #[cfg(target_os = "macos")]
+    fn core_text() -> gpui::WindowTextSystem {
+        use super::*;
+        let system = Arc::new(TextSystem::new(Arc::new(gpui_apple::AppleTextSystem::new())));
+        system.add_fonts(crate::settings::BUNDLED_FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()).unwrap();
+        WindowTextSystem::new(system)
+    }
+
+    /// Prints what a settings.json draws in a terminal row, from the cell to
+    /// the ink: the cell and every `CellMetrics` field, then for each test
+    /// line (regular and bold) each glyph's device origin and subpixel
+    /// variant and the ink of every device pixel row, rasterized by CoreText
+    /// as the grid paints it (`row_ops`, `text_origin`, `ShapedLine::paint`,
+    /// `Window::paint_glyph`). Run with `HERDR_GRID_DUMP=<settings.json>`
+    /// to compare two builds line by line; the file is only read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "a measurement dump: set HERDR_GRID_DUMP to a settings.json"]
+    fn grid_dump() {
+        use super::*;
+        use gpui::PlatformTextSystem;
+        let path = std::env::var("HERDR_GRID_DUMP").expect("HERDR_GRID_DUMP=<settings.json>");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let platform = Arc::new(gpui_apple::AppleTextSystem::new());
+        let system = Arc::new(TextSystem::new(platform.clone()));
+        system
+            .add_fonts(
+                crate::settings::BUNDLED_FONTS
+                    .iter()
+                    .map(|b| std::borrow::Cow::Borrowed(*b))
+                    .collect(),
+            )
+            .unwrap();
+        let ts = WindowTextSystem::new(system);
+        let original = crate::settings::get();
+        let lines = [
+            "The quick brown fox jumps over the lazy dog 0123456789",
+            "abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            "{}[]()<>=!:;.,-_+*/\\|@#$%^&~`\"' il1I| 0Oo rnm",
+            "fn main() { let ok = x != 0x1f; } // => -> <= >= === !== |> ::",
+        ];
+        let mut out = Vec::new();
+        for size in [12.0, 13.0, 14.0, 16.0, 18.0, 24.0] {
+            let mut json = json.clone();
+            json["font_size"] = serde_json::json!(size);
+            let person: crate::settings::Person = serde_json::from_value(json).unwrap();
+            let s =
+                crate::settings::Settings::compose(&person, &crate::layout::Look::default(), true);
+            crate::settings::set(s.clone());
+            for scale in [2.0_f32, 1.0] {
+                let f = cell_font(false, false);
+                let cell = measure_cell(&ts, &f, &s, scale);
+                let metrics = cell_metrics(&ts, &f, cell, s.terminal_font_size(), scale);
+                out.push(format!("{size}px {scale}x: {metrics:?}"));
+                for (n, text) in lines.iter().enumerate() {
+                    for bold in [false, true] {
+                        let mut text_font = cell_font(bold, false);
+                        if s.font_ligatures && needs_ligatures(text, &text_font) {
+                            text_font.features = ligature_features(true);
+                        }
+                        let positions: Vec<_> = (0..text.len())
+                            .map(|i| (i, cell.width * i as f32))
+                            .collect();
+                        let run = TextRun {
+                            len: text.len(),
+                            font: text_font,
+                            color: gpui::black(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = ts
+                            .shape_line(
+                                text.to_string().into(),
+                                px(s.terminal_font_size()),
+                                &[run],
+                                None,
+                            )
+                            .with_cell_positions(&positions, cell.width * text.len() as f32);
+                        let origin = text_origin(&line, point(px(0.), px(0.)), None, metrics);
+                        let baseline =
+                            (metrics.size.height - line.ascent - line.descent) / 2. + line.ascent;
+                        let (mut x, mut prev) = (origin.x, px(0.));
+                        let rows = (f32::from(metrics.size.height) * scale).ceil() as i32 + 16;
+                        let mut ink = vec![0.0_f64; rows as usize];
+                        let mut glyphs = Vec::new();
+                        for run in &line.runs {
+                            for g in &run.glyphs {
+                                x += g.position.x - prev;
+                                prev = g.position.x;
+                                let at = point(x, origin.y + baseline + g.position.y).scale(scale);
+                                let phase = gpui::glyph_phase(cell_text_phase(None, metrics, scale));
+                                let (q, variant) = gpui::glyph_raster_origin(at.map(|c| c.0), phase);
+                                let params = gpui::RenderGlyphParams {
+                                    font_id: run.font_id,
+                                    glyph_id: g.id,
+                                    font_size: line.font_size,
+                                    subpixel_variant: variant,
+                                    subpixel_phase: phase,
+                                    scale_factor: scale,
+                                    is_emoji: false,
+                                    subpixel_rendering: false,
+                                    dilation: 0,
+                                    thicken: glyph_thicken(),
+                                    foreground: [0, 0, 0, 255],
+                                };
+                                let bounds = platform.glyph_raster_bounds(&params).unwrap();
+                                // The phase is printed only where there is one.
+                                glyphs.push(format!(
+                                    "{}@{},{}+{},{}{}",
+                                    g.id.0,
+                                    q.x,
+                                    q.y,
+                                    variant.x,
+                                    variant.y,
+                                    if phase > 0.0 { format!("+{phase:.4}") } else { String::new() }
+                                ));
+                                if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
+                                    continue;
+                                }
+                                let (raster, bytes) =
+                                    platform.rasterize_glyph(&params, bounds).unwrap();
+                                let top = q.y.trunc() as i32 + bounds.origin.y.0 + 8;
+                                let width = raster.width.0 as usize;
+                                for (r, row) in bytes.chunks(width).enumerate() {
+                                    let y = (top + r as i32).clamp(0, rows - 1) as usize;
+                                    ink[y] +=
+                                        row.iter().map(|&a| f64::from(a)).sum::<f64>() / 255.0;
+                                }
+                            }
+                        }
+                        out.push(format!(
+                            "  line {n} bold {bold} glyphs {}",
+                            glyphs.join(" ")
+                        ));
+                        out.push(format!(
+                            "  line {n} bold {bold} ink by row (from 8 above the cell) {}",
+                            ink.iter()
+                                .map(|v| format!("{v:.3}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+        crate::settings::set((*original).clone());
+        println!("{}", out.join("\n"));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cell_settings(font_size: f32, line_height: f32, terminal_cell_width: f32, cell_rounding: crate::settings::CellRounding) -> crate::settings::Settings {
+        crate::settings::Settings { font_size, line_height, terminal_cell_width, cell_rounding, zoom: 1.0, ..crate::settings::Settings::default() }
+    }
+
+    /// Ghostty's `renderGlyph` move: half the cell's difference from the face,
+    /// in device pixels; CoreText keeps only the part under a whole pixel when
+    /// the cell is narrower, FreeType moves only into a wider cell, by whole pixels.
+    #[test]
+    fn glyph_x_recentres_glyphs_as_ghostty() {
+        use super::*;
+        // (cell, face, scale, CoreText, FreeType), logical px
+        for (cell, face, scale, core_text, free_type) in [
+            (7.0, 7.2, 1.0, -0.1, 0.0), // JetBrains Mono 12 pt in a pixel cell
+            (7.0, 7.2, 2.0, -0.1, 0.0), // -0.2 device px
+            (7.2, 7.2, 1.0, 0.0, 0.0),  // a font cell
+            (7.2, 7.2, 2.0, 0.0, 0.0),
+            (7.0, 9.6, 1.0, -0.3, 0.0), // -1.3: the whole pixel is dropped
+            (7.0, 9.6, 2.0, -0.3, 0.0), // -2.6 device px: -0.6
+            (7.5, 7.8, 2.0, -0.15, 0.0), // -0.3 device px
+            (8.0, 7.2, 1.0, 0.4, 0.0),  // a wider cell: all the way, or the nearest pixel
+            (9.0, 7.2, 1.0, 0.9, 1.0),
+            (9.0, 7.2, 2.0, 0.9, 1.0), // 1.8 device px: 2
+        ] {
+            let want = if cfg!(target_os = "macos") {
+                core_text
+            } else {
+                free_type
+            };
+            let got = f32::from(glyph_x(px(cell), px(face), scale));
+            assert!(
+                (got - want).abs() < 1e-5,
+                "cell {cell}, face {face} at {scale}x: {got}, want {want}"
+            );
+        }
+    }
+
+    /// Every glyph a row's text draws moves by `glyph_x` from where its cell
+    /// puts it: each cell of a run, a wide character, and a combining mark with
+    /// its base, against CoreText's JetBrains Mono at 12 pt. gpui then places a
+    /// glyph on the nearest quarter device pixel (`Window::paint_glyph`), so a
+    /// 7 px cell's -0.1 px disappears at 1x and shows as -0.25 device px at 2x;
+    /// narrower and wider cells (`terminal_cell_width`) re-centre the face too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn row_glyphs_sit_where_ghostty_centres_them() {
+        use super::*;
+        let ts = core_text();
+        let f = font(crate::settings::DEFAULT_FONT);
+        let quarter = |v: f32| (v.abs() * 4.0 - 0.5).ceil().copysign(v) / 4.0;
+        for (width, scale, dx, device) in [
+            (1.0, 1.0, -0.1, 0.0),
+            (1.0, 2.0, -0.1, -0.25),
+            // 13 device px: (13 - 14.4) / 2 = -0.7, all under a whole pixel.
+            (0.95, 2.0, -0.35, -0.75),
+            // 9 px: (9 - 7.2) / 2 = 0.9, to the nearest quarter, 1.
+            (1.3, 1.0, 0.9, 1.0),
+        ] {
+            let cell = measure_cell(
+                &ts,
+                &f,
+                &cell_settings(12.0, 1.0, width, crate::settings::CellRounding::Outward),
+                scale,
+            );
+            let metrics = cell_metrics(&ts, &f, cell, 12.0, scale);
+            assert!(
+                (f32::from(metrics.face_width) - 7.2).abs() < 1e-3,
+                "{:?}",
+                metrics.face_width
+            );
+            assert!(
+                (f32::from(metrics.glyph_x) - dx).abs() < 1e-5,
+                "{width:?} at {scale}x: {:?}",
+                metrics.glyph_x
+            );
+            // A fitted fallback is placed on the cell by its ink (`fit_ink`), so it stays inside it.
+            let run = TextRun {
+                len: 1,
+                font: f.clone(),
+                ..Default::default()
+            };
+            let fitted = ts.shape_line("x".into(), px(12.0), &[run], None);
+            let offset = point(px(1.), px(2.));
+            let placed = text_origin(&fitted, point(px(0.), px(0.)), Some(offset), metrics);
+            assert_eq!(placed, offset);
+            // (text, the byte each cell starts at, wide)
+            for (text, starts, wide) in [
+                ("gHg", vec![0, 1, 2], false),
+                ("あ", vec![0], true),
+                ("x\u{301}b", vec![0, 3], false),
+            ] {
+                let run = TextRun {
+                    len: text.len(),
+                    font: f.clone(),
+                    ..Default::default()
+                };
+                let shaped = ts.shape_line(text.into(), px(12.0), &[run], None);
+                let positions: Vec<_> = starts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (*b, cell.width * i as f32))
+                    .collect();
+                let line = shaped.clone().with_cell_positions(
+                    &positions,
+                    cell.width * if wide { 2.0 } else { starts.len() as f32 },
+                );
+                let origin = text_origin(&line, point(px(0.), px(0.)), None, metrics).x;
+                let column = |index: usize| positions.partition_point(|(b, _)| *b <= index) - 1;
+                let glyphs: Vec<_> = line
+                    .runs
+                    .iter()
+                    .flat_map(|r| &r.glyphs)
+                    .zip(shaped.runs.iter().flat_map(|r| &r.glyphs))
+                    .collect();
+                assert!(
+                    text != "x\u{301}b" || glyphs.len() == 3,
+                    "fixture must shape a separate combining mark"
+                );
+                for (glyph, natural) in &glyphs {
+                    // A cell's first glyph is the cell's; the rest keep their shaped offset from it.
+                    let (_, base) = glyphs
+                        .iter()
+                        .find(|(g, _)| column(g.index) == column(glyph.index))
+                        .unwrap();
+                    let x = origin + glyph.position.x;
+                    let cell_x = cell.width * column(glyph.index) as f32
+                        + (natural.position.x - base.position.x);
+                    assert!(
+                        f32::from(x - cell_x - metrics.glyph_x).abs() < 1e-4,
+                        "{text:?} {width:?} {scale}x glyph {}: {x:?} from {cell_x:?}",
+                        glyph.index
+                    );
+                    if std::ptr::eq(*base, *natural) {
+                        let placed =
+                            quarter(f32::from(x) * scale) - quarter(f32::from(cell_x) * scale);
+                        assert_eq!(
+                            placed, device,
+                            "{text:?} {width:?} {scale}x glyph {}: device px moved once placed",
+                            glyph.index
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The rule, against each font's own metrics from CoreText: at "nearest"
+    /// a cell is the advance and a row the height (ascent + descent)
+    /// × line_height, each at the nearest whole device pixel; at "outward"
+    /// the width goes down and the row up. terminal_cell_width scales the
+    /// whole cell and rounds again, the row staying as it was. Several fonts,
+    /// sizes (whole and not) and screen scales.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cells_follow_each_fonts_metrics_by_the_rounding_rule() {
+        use super::*;
+        use crate::settings::CellRounding::{Nearest, Outward};
+        let ts = core_text();
+        for family in ["JetBrains Mono", "Geist Mono", "Menlo", "Monaco", "Courier New"] {
+            let f = font(family);
+            let id = ts.resolve_font(&f);
+            for size in [9.0, 10.0, 11.0, 12.0, 12.5, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0] {
+                let advance = f32::from(ts.advance(id, px(size), 'M').unwrap().width);
+                let height = f32::from(ts.ascent(id, px(size)) + ts.descent(id, px(size)).abs());
+                for scale in [1.0, 2.0] {
+                    for line_height in [1.0, 1.2] {
+                        let at = |cw, r| measure_cell(&ts, &f, &cell_settings(size, line_height, cw, r), scale);
+                        let device = |c: Size<Pixels>| (f32::from(c.width) * scale, f32::from(c.height) * scale);
+                        let (w, h) = device(at(1.0, Nearest));
+                        let what = format!("{family} {size} at {scale}x, line_height {line_height}");
+                        assert_eq!(w, (advance * scale).round().max(1.0), "nearest width, {what}");
+                        assert_eq!(h, (height * line_height * scale).round().max(1.0), "nearest row, {what}");
+                        assert!((w - advance * scale).abs() <= 0.5 && (h - height * line_height * scale).abs() <= 0.5 + 1e-4, "{what}");
+                        let (ow, oh) = device(at(1.0, Outward));
+                        assert_eq!((ow, oh), ((advance * scale).floor().max(1.0), (height * line_height * scale).ceil()), "outward, {what}");
+                        // Ghostty's `adjust-cell-width = <percent>%`: the whole cell times 1 + percent / 100, in f64.
+                        for (m, percent) in [(0.8, -20.0), (0.95, -5.0), (1.3, 30.0), (2.0, 100.0)] {
+                            let times = |whole: f32| f64::from(whole) * (1.0 + percent / 100.0);
+                            let (mw, mh) = device(at(m, Nearest));
+                            assert_eq!((mw, mh), (times(w).round().max(1.0) as f32, h), "nearest × {m}, {what}");
+                            let (mw, mh) = device(at(m, Outward));
+                            assert_eq!((mw, mh), (times(ow).round().max(1.0) as f32, oh), "outward × {m}, {what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The person's configuration (JetBrains Mono 12, line height 1) draws the same grid either way, at 1x and 2x; at 13 to 15 pt
+    /// "nearest" gives Ghostty's cells for the same font (Metrics.zig rounds
+    /// the face's width and height to the nearest pixel), a secondary check.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn nearest_keeps_twelve_point_and_meets_ghostty_when_zoomed() {
+        use super::*;
+        use crate::settings::CellRounding::{Nearest, Outward};
+        let ts = core_text();
+        let f = font(crate::settings::DEFAULT_FONT);
+        let device = |size: f32, r, scale: f32| {
+            let c = measure_cell(&ts, &f, &cell_settings(size, 1.0, 1.0, r), scale);
+            ((f32::from(c.width) * scale) as u32, (f32::from(c.height) * scale) as u32)
+        };
+        for scale in [1.0, 2.0] {
+            assert_eq!(device(12.0, Nearest, scale), device(12.0, Outward, scale), "12 pt at {scale}x");
+        }
+        // Ghostty 1.x with JetBrains Mono at 1x (textcard captures, 2026-11-06).
+        for (size, ghostty) in [(12.0, (7, 16)), (13.0, (8, 17)), (14.0, (8, 18)), (15.0, (9, 20))] {
+            assert_eq!(device(size, Nearest, 1.0), ghostty, "{size} pt");
+        }
+    }
+
+    /// A pane's own text zoom sizes its cells from its own text size: the
+    /// person's JetBrains Mono 12, zoomed a whole point at a time to 14 with
+    /// nearest rounding, gets Ghostty's 14 pt cell, 8 × 18 at 1x.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_pane_zoomed_to_fourteen_points_gets_ghosttys_cell() {
+        use super::*;
+        use crate::settings::CellRounding::Nearest;
+        let ts = core_text();
+        let f = font(crate::settings::DEFAULT_FONT);
+        let s = crate::settings::Settings { zoom_step: crate::settings::ZoomStep::Point, ..cell_settings(12.0, 1.0, 1.0, Nearest) };
+        let z = s.next_pane_zoom(1.0, 2).unwrap();
+        assert_eq!(s.pane_font_size(z), 14.0);
+        let c = measure_cell_at(&ts, &f, &s, s.pane_font_size(z), 1.0);
+        assert_eq!((f32::from(c.width), f32::from(c.height)), (8.0, 18.0));
+    }
+
+    /// The kept row drawings are rebuilt when the text size they were built
+    /// at changes, even at the same cell (a pane's own zoom can move the text
+    /// less than a device pixel).
+    #[test]
+    fn kept_rows_rebuild_when_the_text_size_changes() {
+        let cell = gpui::size(gpui::px(8.0), gpui::px(16.0));
+        assert_ne!(super::painted_with(cell, 14.0, Default::default()), super::painted_with(cell, 15.4, Default::default()));
+    }
+
+    /// A zoomed pane's cells take terminal_cell_width as the window's do,
+    /// scaling the pane's own whole advance.
+    #[gpui::test]
+    fn a_zoomed_panes_cells_take_the_cell_width(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, window, _| {
+                let scale = window.scale_factor();
+                let at = |m: f32| {
+                    crate::settings::set(crate::settings::Settings {
+                        terminal_cell_width: m,
+                        cell_rounding: crate::settings::CellRounding::Nearest,
+                        ..crate::settings::Settings::default()
+                    });
+                    (
+                        f32::from(text_metrics(window, None).0.width) * scale,
+                        f32::from(text_metrics(window, Some(2.0)).0.width) * scale,
+                    )
+                };
+                let ((plain, zoomed), (wide, zoomed_wide)) = (at(1.0), at(1.5));
+                assert!(zoomed > plain, "{plain} {zoomed}");
+                assert_eq!(
+                    (wide, zoomed_wide),
+                    ((plain * 1.5).round(), (zoomed * 1.5).round())
+                );
+                crate::settings::set(crate::settings::Settings::default());
+            })
+            .unwrap();
+    }
+
+    /// A pane's own text zoom: its cells are measured at its text size, it
+    /// reflows to the rows and columns that fit (the program hears of the new
+    /// cell), its rows draw again at that size, and a mouse selection maps
+    /// through its own cells. A reset puts it back on the window's cells.
+    #[gpui::test]
+    fn a_zoomed_pane_reflows_draws_and_selects_at_its_own_size(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        struct Root(Entity<TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(div().w(px(400.)).h(px(200.)).child(self.0.clone()))
+            }
+        }
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx))));
+        let term = root.read_with(cx, |r, _| r.0.clone());
+        term.update(cx, |t, cx| {
+            t.mark_shown();
+            t.ingest(vec![Stream::Data(b"hello world\r\n".to_vec())], cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        // (cell, text px, cols, rows, device cell, every text run's size)
+        let state = |cx: &mut gpui::VisualTestContext| term.read_with(cx, |t, _| {
+            let g = t.grid.borrow();
+            let sizes: Vec<Pixels> = g.painted.iter().flat_map(|p| p.ops.iter()).filter_map(|op| match op { RowOp::Text { line, .. } => Some(line.font_size), _ => None }).collect();
+            (g.cell, g.font, g.vt.cols, g.vt.rows, g.vt_cell, sizes)
+        });
+        let (window_cell, scale) = cx.update(|window, _| (cell_size(window), window.scale_factor()));
+        let plain = state(cx);
+        assert_eq!((plain.0, plain.1), (window_cell, crate::settings::font_size()));
+        assert!(!plain.5.is_empty() && plain.5.iter().all(|s| *s == px(plain.1)));
+
+        term.update(cx, |t, cx| t.zoom_text(3, cx));
+        cx.run_until_parked();
+        let zoomed = state(cx);
+        let want = crate::settings::get().pane_font_size(1.3);
+        let want_cell = cx.update(|window, _| text_metrics(window, Some(1.3)).0);
+        assert_eq!(term.read_with(cx, |t, _| t.text_size()), Some(want));
+        assert_eq!((zoomed.0, zoomed.1), (want_cell, want));
+        assert!(zoomed.0.width > window_cell.width && zoomed.0.height > window_cell.height, "{zoomed:?}");
+        assert_eq!((zoomed.2, zoomed.3), grid_size(size(px(400.), px(200.)), want_cell), "reflowed to what fits");
+        assert!(zoomed.2 < plain.2 && zoomed.3 <= plain.3);
+        assert_eq!(zoomed.4, device_cell(want_cell, scale), "the program is told the new cell");
+        assert!(!zoomed.5.is_empty() && zoomed.5.iter().all(|s| *s == px(want)), "rows drawn again at the pane's size: {:?}", zoomed.5);
+
+        // Drag across "hello" by the pane's own cells.
+        let origin = term.read_with(cx, |t, _| t.grid.borrow().origin);
+        let (cw, ch) = (want_cell.width, want_cell.height);
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(origin + point(cw * 0.2, ch * 0.5), MouseButton::Left, none);
+        cx.simulate_mouse_move(origin + point(cw * 5.3, ch * 0.5), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(origin + point(cw * 5.3, ch * 0.5), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(term.read_with(cx, |t, _| t.grid.borrow().vt.selection_text()).as_deref(), Some("hello"));
+        let report = term.read_with(cx, |t, _| mouse_at(&t.grid.borrow(), origin + point(cw * 2.5, ch * 0.5)));
+        assert_eq!(report.1, (u32::from(zoomed.2), u32::from(zoomed.3), f32::from(cw) * scale, f32::from(ch) * scale), "pixel mouse reports use the pane's cells");
+
+        term.update(cx, |t, cx| t.zoom_text(0, cx));
+        cx.run_until_parked();
+        let reset = state(cx);
+        assert_eq!(term.read_with(cx, |t, _| t.text_size()), None);
+        assert_eq!((reset.0, reset.1, reset.2, reset.3), (plain.0, plain.1, plain.2, plain.3));
+        assert!(reset.5.iter().all(|s| *s == px(plain.1)));
+    }
+
+    /// terminal_cell_width applies on the next frame, without a restart: the
+    /// grid takes the new cell, reflows to the columns that fit, tells the
+    /// program the new cell size, draws its rows again, and maps selections and
+    /// pixel mouse reports through the new cells; going back restores it all.
+    #[gpui::test]
+    fn terminal_cell_width_applies_live(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        struct Root(Entity<TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(div().w(px(400.)).h(px(200.)).child(self.0.clone()))
+            }
+        }
+        let original = crate::settings::get();
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            Root(cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx)))
+        });
+        let term = root.read_with(cx, |r, _| r.0.clone());
+        term.update(cx, |t, cx| {
+            t.mark_shown();
+            t.ingest(vec![Stream::Data(b"hello world\r\n".to_vec())], cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let state = |cx: &mut gpui::VisualTestContext| {
+            term.read_with(cx, |t, _| {
+                let g = t.grid.borrow();
+                let painted = g
+                    .painted
+                    .iter()
+                    .flat_map(|p| p.ops.iter())
+                    .filter(|op| matches!(op, RowOp::Text { .. }))
+                    .count();
+                (
+                    g.cell,
+                    g.vt.cols,
+                    g.vt.rows,
+                    g.vt_cell,
+                    painted,
+                    g.painted_with.clone(),
+                )
+            })
+        };
+        let set = |m: f32, cx: &mut gpui::VisualTestContext| {
+            crate::settings::set(crate::settings::Settings {
+                terminal_cell_width: m,
+                ..(*original).clone()
+            });
+            term.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        };
+        let scale = cx.update(|window, _| window.scale_factor());
+        let plain = state(cx);
+        set(1.5, cx);
+        let wide = state(cx);
+        let want = cx.update(|window, _| cell_size(window));
+        assert_eq!(wide.0, want);
+        assert!(
+            wide.0.width > plain.0.width && wide.0.height == plain.0.height,
+            "{:?} {:?}",
+            plain.0,
+            wide.0
+        );
+        assert_eq!(
+            (wide.1, wide.2),
+            grid_size(size(px(400.), px(200.)), want),
+            "reflowed to what fits"
+        );
+        assert!(wide.1 < plain.1);
+        assert_eq!(
+            wide.3,
+            device_cell(want, scale),
+            "the program is told the new cell"
+        );
+        assert!(
+            wide.4 > 0 && wide.5 != plain.5,
+            "rows drawn again at the new cell"
+        );
+
+        let origin = term.read_with(cx, |t, _| t.grid.borrow().origin);
+        let (cw, ch) = (want.width, want.height);
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(origin + point(cw * 0.2, ch * 0.5), MouseButton::Left, none);
+        cx.simulate_mouse_move(
+            origin + point(cw * 5.3, ch * 0.5),
+            Some(MouseButton::Left),
+            none,
+        );
+        cx.simulate_mouse_up(origin + point(cw * 5.3, ch * 0.5), MouseButton::Left, none);
+        cx.run_until_parked();
+        assert_eq!(
+            term.read_with(cx, |t, _| t.grid.borrow().vt.selection_text())
+                .as_deref(),
+            Some("hello")
+        );
+        let report = term.read_with(cx, |t, _| {
+            mouse_at(&t.grid.borrow(), origin + point(cw * 2.5, ch * 0.5))
+        });
+        assert_eq!(
+            report.1,
+            (
+                u32::from(wide.1),
+                u32::from(wide.2),
+                f32::from(cw) * scale,
+                f32::from(ch) * scale
+            ),
+            "pixel mouse reports use the new cells"
+        );
+
+        set(1.0, cx);
+        let back = state(cx);
+        assert_eq!(
+            (back.0, back.1, back.2, back.3),
+            (plain.0, plain.1, plain.2, plain.3)
+        );
+        crate::settings::set((*original).clone());
+    }
+
+    /// At 0.95 the cell is Ghostty's with `adjust-cell-width = -5%`: Ghostty
+    /// rounds the face's width (its widest ASCII advance at the pixel size) to
+    /// the nearest pixel, then applies the percent it parsed from the config
+    /// (`Metrics.zig`: `Modifier.parse` gives 1 + p / 100, `apply` rounds the
+    /// product), and its CoreText face moves glyphs by the sub-pixel part of
+    /// half the difference (`coretext.zig`). The same font, sizes and scales.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cell_width_at_ninety_five_percent_is_ghosttys_minus_five() {
+        use super::*;
+        use crate::settings::CellRounding::Nearest;
+        let ts = core_text();
+        let percent: f64 = "-5%".trim_end_matches('%').parse::<f64>().unwrap() / 100.0;
+        let modifier = 1.0 + percent;
+        for family in ["JetBrains Mono", "Geist Mono", "Menlo"] {
+            let f = font(family);
+            let id = ts.resolve_font(&f);
+            for size in [
+                9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0,
+            ] {
+                for scale in [1.0_f32, 2.0] {
+                    let face = (' '..='~')
+                        .filter_map(|c| ts.advance(id, px(size * scale), c).ok())
+                        .map(|a| f64::from(f32::from(a.width)))
+                        .fold(0.0, f64::max);
+                    let ghostty = (face.round() * modifier).round().max(1.0);
+                    let cell =
+                        measure_cell(&ts, &f, &cell_settings(size, 1.0, 0.95, Nearest), scale);
+                    let ours = f64::from(f32::from(cell.width) * scale);
+                    assert_eq!(ours, ghostty, "{family} {size} at {scale}x");
+                    let dx = (ghostty - face) / 2.0;
+                    let ghostty_x = if dx < 0.0 { dx - dx.trunc() } else { dx };
+                    let metrics = cell_metrics(&ts, &f, cell, size, scale);
+                    assert!(
+                        (f64::from(f32::from(metrics.glyph_x) * scale) - ghostty_x).abs() < 1e-3,
+                        "{family} {size} at {scale}x: glyph_x {:?}, Ghostty {ghostty_x}",
+                        metrics.glyph_x
+                    );
+                    if family == crate::settings::DEFAULT_FONT && [12.0, 13.0, 14.0].contains(&size)
+                    {
+                        println!(
+                            "ghostty -5%: {family} {size} at {scale}x: face {face:.3} → {} × {modifier} → {ghostty}; ours {ours}; glyph x {ghostty_x:.3} device px",
+                            face.round()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// In a row rounded below the font's height (`"nearest"`, line_height 1),
+    /// text painted at `cell_metrics`' baseline (the face centred in the row on
+    /// a whole device pixel, Ghostty's baseline inside it) keeps the ink of
+    /// glyphs that reach the font's ascent or descent (an accent, a descender)
+    /// within half a device pixel above and below the row, the overhang
+    /// FORK.md states ("Cell rounding"). Nerd icons and symbols fit the cell itself.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_shorter_row_overhangs_half_a_device_pixel_each_side_at_most() {
+        use super::*;
+        use crate::settings::CellRounding::Nearest;
+        let ts = core_text();
+        let f = font(crate::settings::DEFAULT_FONT);
+        let id = ts.resolve_font(&f);
+        let (mut shorter, mut worst) = (0, 0.0_f32);
+        for size in [9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0] {
+            for scale in [1.0, 2.0] {
+                let cell = measure_cell(&ts, &f, &cell_settings(size, 1.0, 1.0, Nearest), scale);
+                let metrics = cell_metrics(&ts, &f, cell, size, scale);
+                if cell.height >= ts.ascent(id, px(size)) + ts.descent(id, px(size)).abs() {
+                    continue;
+                }
+                shorter += 1;
+                for c in ['É', 'g'] {
+                    // Ink about the baseline: `origin.y` is its bottom, up from the baseline.
+                    let b = ts.typographic_bounds(id, px(size), c).unwrap();
+                    let top = metrics.baseline - b.origin.y - b.size.height;
+                    let bottom = metrics.baseline - b.origin.y;
+                    let (above, below) = (f32::from(-top) * scale, f32::from(bottom - cell.height) * scale);
+                    worst = worst.max(above).max(below);
+                    assert!(above <= 0.5 + 1e-3 && below <= 0.5 + 1e-3, "{c} at {size}, {scale}x: {above} device px above, {below} below the {cell:?} row");
+                }
+            }
+        }
+        assert!(shorter > 0, "no size rounds the row down: nothing was checked");
+        eprintln!("shorter rows: {shorter}, worst overhang {worst:.2} device px");
+    }
+
+    // CoreText itself (not MacPlatform, which needs the main thread), with
+    // the system's own fallback fonts, which every Mac has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_fallback_symbols_are_fitted_by_their_ink() {
+        use super::*;
+        assert!(!crate::sprites::is_sprite("\u{23fa}"), "⏺ draws from the fonts, as in Ghostty");
+        let system = Arc::new(TextSystem::new(Arc::new(gpui_apple::AppleTextSystem::new())));
+        system.add_fonts(crate::settings::BUNDLED_FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()).unwrap();
+        let ts = WindowTextSystem::new(system);
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        settings.font_family = crate::settings::DEFAULT_FONT.into();
+        settings.font_size = 12.;
+        settings.font_fallbacks = None;
+        crate::settings::set(settings);
+        let font = cell_font(false, false);
+        let advance = ts.advance(ts.resolve_font(&font), px(12.), 'M').unwrap().width;
+        let natural = |text: &str| {
+            let run = TextRun { len: text.len(), font: font.clone(), ..Default::default() };
+            let line = ts.shape_line(text.to_string().into(), px(12.), &[run], None);
+            glyph_ink(&line, text.chars().next().unwrap(), px(15.), &ts).unwrap()
+        };
+        // Not symbols to Ghostty (Miscellaneous Technical, Geometric Shapes):
+        // drawn as their font draws them, however far their ink spills.
+        for text in ["\u{23fa}", "\u{25d0}"] {
+            let ink = natural(text);
+            let c = vt::Cell { text: text.into(), ..Default::default() };
+            assert!(fallback_fit(&c, &font, size(ink.size.width * 0.5, px(15.)), 1, crate::settings::font_size(), &ts).is_none(), "{text}");
+        }
+        let primary = ts.resolve_font(&font);
+        let symbols: Vec<_> = ["\u{2600}", "\u{2714}", "\u{273b}", "\u{276f}"].into_iter().filter(|t| ts.advance(primary, px(12.), t.chars().next().unwrap()).is_err()).collect();
+        assert!(!symbols.is_empty(), "some symbol falls back");
+        for text in symbols {
+            let ink = natural(text);
+            let c = vt::Cell { text: text.into(), ..Default::default() };
+            // A cell narrower than the ink, though not than every advance.
+            let cell = size(ink.size.width * 0.75, px(15.));
+            let fit = fallback_fit(&c, &font, cell, 1, crate::settings::font_size(), &ts).unwrap_or_else(|| panic!("{text} must be fitted"));
+            assert!((f32::from(fit.ink.size.width - cell.width)).abs() < 0.01, "{text}: as wide as its cell, {fit:?}", fit = fit.ink);
+            assert!(fit.ink.origin.x >= px(0.) && fit.ink.right() <= cell.width + px(0.01), "{text}: inside its cell");
+            // Where the drawn line puts the ink.
+            let run = TextRun { len: text.len(), font: font.clone(), ..Default::default() };
+            let line = ts.shape_line(text.to_string().into(), fit.size, &[run], None).with_cell_positions(&[(0, px(0.))], cell.width);
+            let drawn = glyph_ink(&line, text.chars().next().unwrap(), cell.height, &ts).unwrap();
+            assert!((f32::from(drawn.size.width - fit.ink.size.width)).abs() < 0.05, "{text}: drawn at the fitted size");
+            // Wide characters keep their two cells' natural size.
+            assert!(fallback_fit(&vt::Cell { wide: true, ..c.clone() }, &font, cell, 1, crate::settings::font_size(), &ts).is_none());
+            // In a cell wider than its ink, it stays as the font draws it.
+            let roomy = size(advance.max(ink.right()) + px(1.), px(15.));
+            if ink.origin.x >= px(0.) {
+                assert!(fallback_fit(&c, &font, roomy, 1, crate::settings::font_size(), &ts).is_none(), "{text}: unfitted in room, {ink:?} {roomy:?}");
+                // Before a blank, two cells are room enough.
+                if ink.right() <= cell.width * 2. && ink.origin.y >= px(0.) && ink.bottom() <= px(15.) {
+                    assert!(fallback_fit(&c, &font, cell, 2, crate::settings::font_size(), &ts).is_none(), "{text}: unfitted in two cells");
+                }
+            }
+        }
+        crate::settings::set((*original).clone());
+    }
+
+    #[test]
+    fn symbols_take_two_cells_before_a_blank_as_in_ghostty() {
+        use super::*;
+        let row = |text: &str| -> Vec<vt::Cell> { text.chars().map(|c| vt::Cell { text: if c == '_' { String::new() } else { c.to_string() }, ..Default::default() }).collect() };
+        assert_eq!(symbol_cells(&row("❯ ls"), 0), 2, "a blank after");
+        assert_eq!(symbol_cells(&row("❯_ls"), 0), 2, "an empty cell after");
+        assert_eq!(symbol_cells(&row("❯ls"), 0), 1, "text after");
+        assert_eq!(symbol_cells(&row(" ❯"), 1), 1, "the row's last cell, after a blank");
+        assert_eq!(symbol_cells(&row("★❯ "), 1), 1, "after another symbol");
+        assert_eq!(symbol_cells(&row("\u{e0b0}❯ "), 1), 2, "after a powerline sprite");
+    }
+
+    #[test]
     fn ordinary_output_does_not_enable_ligature_shaping() {
         use super::*;
         let font = font(crate::settings::DEFAULT_FONT);
@@ -4430,6 +6263,49 @@ mod tests {
         assert!(needs_ligatures("fi", &gpui::font("Fira Code")));
     }
 
+    /// ui_zoom and ui_text_scale are the panels': a terminal's cells are the same.
+    /// Switching cell_rounding in settings changes the next cell size, as
+    /// the other settings do.
+    #[gpui::test]
+    fn cell_rounding_applies_live(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use crate::settings::CellRounding::{Nearest, Outward};
+        let original = crate::settings::get();
+        let window = cx.add_window(|_, _| Empty);
+        window.update(cx, |_, window, _| {
+            let at = |rounding| {
+                let mut s = (*original).clone();
+                (s.font_size, s.zoom, s.line_height, s.terminal_cell_width) = (13.0, 1.0, 1.0, 1.0);
+                s.cell_rounding = rounding;
+                crate::settings::set(s.clone());
+                (cell_size(window), measure_cell(window.text_system(), &cell_font(false, false), &s, window.scale_factor()))
+            };
+            let (outward, outward_rule) = at(Outward);
+            let (nearest, nearest_rule) = at(Nearest);
+            assert_eq!((outward, nearest), (outward_rule, nearest_rule));
+            assert_ne!(outward, nearest, "the test text system's 13 pt cell rounds differently each way");
+        }).unwrap();
+        crate::settings::set((*original).clone());
+    }
+
+    #[gpui::test]
+    fn ui_scales_leave_terminal_cells_alone(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        let at = |zoom: f32, ui_zoom: f32, ui_text_scale: f32| {
+            let person = crate::settings::Person { zoom, ui_zoom, ui_text_scale, ..Default::default() };
+            crate::settings::Settings::compose(&person, &crate::layout::Look::default(), true)
+        };
+        let window = cx.add_window(|_, _| Empty);
+        window.update(cx, |_, window, _| {
+            for zoom in [1.0, 1.5] {
+                let plain = cell_size_at(window, &at(zoom, 1.0, 1.0));
+                assert_eq!(cell_size_at(window, &at(zoom, 1.2, 1.0)), plain, "ui_zoom at zoom {zoom}");
+                assert_eq!(cell_size_at(window, &at(zoom, 1.5, 1.3)), plain, "both at zoom {zoom}");
+            }
+            assert_ne!(cell_size_at(window, &at(1.5, 1.0, 1.0)), cell_size_at(window, &at(1.0, 1.0, 1.0)), "zoom still sizes cells");
+        }).unwrap();
+    }
+
     #[gpui::test]
     fn unicode_spaces_are_shaped_but_blank_cells_are_skipped(cx: &mut gpui::TestAppContext) {
         use super::*;
@@ -4437,9 +6313,9 @@ mod tests {
         window.update(cx, |_, window, _| {
             for (text, wide) in [("\u{3000}", true), ("\u{a0}", false), ("\u{2003}", false)] {
                 let row = [vt::Cell { text: text.into(), wide, ..Default::default() }, vt::Cell::default()];
-                let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&row, &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, vec![(0, text)]);
@@ -4447,7 +6323,7 @@ mod tests {
             for text in ["", " ", "   "] {
                 for (underline, strike) in [(false, false), (true, false), (false, true)] {
                     let row = [vt::Cell { text: text.into(), underline: underline.then_some(vt::Underline::Single), strike, ..Default::default() }];
-                    let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                    let ops = row_ops(&row, &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window);
                     assert_eq!(ops.iter().filter(|op| matches!(op, RowOp::Text { .. })).count(), usize::from(underline || strike));
                 }
             }
@@ -4463,7 +6339,7 @@ mod tests {
             let (fg, red, blue) = (Rgb(200, 200, 200), Rgb(255, 0, 0), Rgb(0, 0, 255));
             let cell = |text: &str, underline, underline_color| vt::Cell { text: text.into(), fg, underline, underline_color, ..Default::default() };
             let decorations = |row: &[vt::Cell], window: &mut Window| -> Vec<_> {
-                row_ops(row, size(px(8.), px(16.)), None, window).iter().filter_map(|op| match op {
+                row_ops(row, &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window).iter().filter_map(|op| match op {
                     RowOp::Decoration { from, to, underline, strike } => Some((*from, *to, *underline, *strike)),
                     _ => None,
                 }).collect()
@@ -4483,7 +6359,8 @@ mod tests {
             // Faint dims the underline with the text; a strikethrough is in the text's color.
             let struck = |c: vt::Cell| vt::Cell { strike: true, ..c };
             let faint = vt::Cell { faint: true, ..struck(cell("a", Some(Underline::Dotted), Some(red))) };
-            assert_eq!(decorations(&[faint], window), vec![(0, 1, Some((Underline::Dotted, hsla(red).opacity(0.6))), Some(hsla(fg).opacity(0.6)))]);
+            let alpha = crate::settings::get().faint_alpha();
+            assert_eq!(decorations(&[faint], window), vec![(0, 1, Some((Underline::Dotted, hsla(red).opacity(alpha))), Some(hsla(fg).opacity(alpha)))]);
             // Another text color joins an underline that has its own color, but not a strikethrough.
             let row = [cell("a", Some(Underline::Single), Some(red)), vt::Cell { fg: blue, ..cell("b", Some(Underline::Single), Some(red)) }];
             assert_eq!(decorations(&row, window), vec![(0, 2, Some((Underline::Single, hsla(red))), None)]);
@@ -4502,9 +6379,9 @@ mod tests {
         row[2].bg = Some(vt::Rgb(10, 20, 30));
         let window = cx.add_window(|_, _| Empty);
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&row, &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                 _ => None,
             }).collect();
             assert_eq!(runs, vec![(0, "a=>b 42")]);
@@ -4528,9 +6405,9 @@ mod tests {
                 (Some(1), vec![(0, "a"), (1, "="), (2, ">b")]),
                 (Some(2), vec![(0, "a="), (2, ">"), (3, "b")]),
             ] {
-                let ops = row_ops(&row, size(px(8.), px(16.)), cursor, window);
+                let ops = row_ops(&row, &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), cursor, Default::default(), window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, expected, "cursor: {cursor:?}");
@@ -4664,9 +6541,9 @@ mod tests {
         let window = cx.add_window(|_, _| Empty);
 
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&vt.frame().rows[0], &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                 _ => None,
             }).collect();
             assert_eq!(runs, vec![(0, "a="), (2, ">"), (3, "b")]);
@@ -4688,9 +6565,9 @@ mod tests {
                 settings.font_size = font_size;
                 settings.zoom = zoom;
                 crate::settings::set(settings);
-                let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&vt.frame().rows[0], &row_cell(size(px(8.), px(16.))), crate::settings::font_size(), None, Default::default(), window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
-                    RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
+                    RowOp::Text { x, line, .. } => Some((*x, line.text.as_ref())),
                     _ => None,
                 }).collect();
                 assert_eq!(runs, vec![(0, "界"), (2, "->"), (4, "😀"), (6, "=>"), (8, "中"), (10, "!=x")]);
@@ -4718,7 +6595,7 @@ mod tests {
                         let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                             text: c.to_string(), underline: underline.then_some(crate::vt::Underline::Single), strike, ..Default::default()
                         }).collect();
-                        let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                        let ops = super::row_ops(&row, &row_cell(gpui::size(gpui::px(8.0), gpui::px(16.0))), crate::settings::font_size(), None, Default::default(), window);
                         let rendered: String = ops.iter().filter_map(|op| match op {
                             super::RowOp::Text { line, .. } => Some(line.text.as_ref()),
                             _ => None,
@@ -4727,7 +6604,7 @@ mod tests {
                         assert!(rendered.contains('\u{f10d}'));
                         assert!(!ops.iter().any(|op| matches!(op, super::RowOp::Icon { .. })));
                         let positions: Vec<_> = ops.iter().filter_map(|op| match op {
-                            super::RowOp::Text { x, line } => { assert!(!line.text.is_empty()); Some(*x) }
+                            super::RowOp::Text { x, line, .. } => { assert!(!line.text.is_empty()); Some(*x) }
                             super::RowOp::Icon { x, .. } => Some(*x),
                             _ => None,
                         }).collect();
@@ -4748,14 +6625,66 @@ mod tests {
                     let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                         text: c.to_string(), bold, italic, ..Default::default()
                     }).collect();
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, &row_cell(gpui::size(gpui::px(8.0), gpui::px(16.0))), crate::settings::font_size(), None, Default::default(), window);
                     assert_eq!(ops.len(), 1, "{text:?}");
-                    let super::RowOp::Text { x, line } = &ops[0] else { panic!("configured font was bypassed") };
+                    let super::RowOp::Text { x, line, .. } = &ops[0] else { panic!("configured font was bypassed") };
                     assert_eq!(*x, 0);
                     assert_eq!(line.text.as_ref(), text);
                 }
             }
         }).unwrap();
+    }
+
+    #[test]
+    fn dimming_blends_text_toward_the_background() {
+        use super::{Fade, Rgb, dimmed, hsla};
+        let (fg, bg) = (Rgb(200, 100, 0), Rgb(0, 0, 100));
+        assert_eq!(dimmed(fg, bg, 0.0), fg);
+        assert_eq!(dimmed(fg, bg, 0.5), Rgb(100, 50, 50));
+        assert_eq!(dimmed(fg, bg, 0.25), Rgb(150, 75, 25));
+        assert_eq!(dimmed(fg, bg, 1.0), bg);
+        assert_eq!(Fade::default().of(fg), hsla(fg), "no dim leaves the color alone");
+        assert_eq!(Fade { toward: bg, dim: 0.5 }.of(fg), hsla(Rgb(100, 50, 50)));
+    }
+
+    #[test]
+    fn only_rows_that_changed_are_built_again() {
+        use super::*;
+        fn paint(last: Vec<PaintedRow>, vt: &mut Vt, ligatures: bool, built: &mut Vec<String>) -> Vec<PaintedRow> {
+            let frame = vt.frame();
+            let cursor = frame.cursor_cell.filter(|_| ligatures);
+            keep_rows(last, &frame.rows, cursor, |row, _| {
+                built.push(row.iter().map(|c| c.text.as_str()).collect());
+                Vec::new()
+            })
+        }
+        let mut vt = Vt::new(10, 4);
+        let mut built = Vec::new();
+        vt.write(b"a\r\nb\r\nc\r\nd");
+        let painted = paint(Vec::new(), &mut vt, false, &mut built);
+        assert_eq!(built, ["a", "b", "c", "d"]);
+
+        built.clear();
+        let painted = paint(painted, &mut vt, false, &mut built);
+        assert!(built.is_empty(), "nothing changed: {built:?}");
+
+        // Output scrolls the screen: every row moved, one is new.
+        vt.write(b"\r\ne");
+        let painted = paint(painted, &mut vt, false, &mut built);
+        assert_eq!(built, ["e"]);
+
+        built.clear();
+        vt.write(b"\x1b[2;1HC\x1b[4;2H");
+        let painted = paint(painted, &mut vt, false, &mut built);
+        assert_eq!(built, ["C"]);
+
+        // With ligatures the cursor's row is shaped around it: the row it
+        // leaves and the row it enters are built again.
+        let painted = paint(painted, &mut vt, true, &mut built);
+        built.clear();
+        vt.write(b"\r\nf");
+        paint(painted, &mut vt, true, &mut built);
+        assert_eq!(built, ["e", "f"]);
     }
 
     #[gpui::test]
@@ -4766,10 +6695,10 @@ mod tests {
                 let text = char::from_u32(code).unwrap().to_string();
                 for decorated in [false, true] {
                     let row = [crate::vt::Cell { text: text.clone(), underline: decorated.then_some(crate::vt::Underline::Single), strike: decorated, ..Default::default() }];
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, &row_cell(gpui::size(gpui::px(8.0), gpui::px(16.0))), crate::settings::font_size(), None, Default::default(), window);
                     assert_eq!(ops.iter().filter(|op| !matches!(op, super::RowOp::Decoration { .. })).count(), 1, "U+{code:X}");
                     match &ops[0] {
-                        super::RowOp::Text { x, line } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }
+                        super::RowOp::Text { x, line, .. } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }
                         super::RowOp::Icon { x, .. } => assert_eq!(*x, 0),
                         super::RowOp::Sprite { x, text: rendered, .. } => { assert_eq!(*x, 0); assert_eq!(*rendered, text); }
                         _ => panic!("PUA cell was not rendered: U+{code:X}"),
@@ -4823,6 +6752,12 @@ mod tests {
         assert_eq!(shown_title("herdr \u{2839} task"), "herdr \u{2839} task", "a word is no prefix");
         assert_eq!(shown_title("\u{2839}"), "\u{2839}", "only a spinner: kept");
         assert_eq!(shown_title("\u{2839} \u{2838}"), "\u{2839} \u{2838}");
+        assert_eq!(shown_title("[ ! ] Action Required | herdr-app"), "Action Required | herdr-app", "codex's blink mark");
+        assert_eq!(shown_title("[ . ] Action Required | herdr-app"), "Action Required | herdr-app", "its other phase");
+        assert_eq!(shown_title("\u{25cf} [ ! ] Action Required"), "\u{25cf} Action Required", "after the microphone dot");
+        assert_eq!(shown_title("\u{280b} [ ! ] Action Required"), "Action Required", "after a spinner");
+        assert_eq!(shown_title("[herdr] config"), "[herdr] config", "a bracketed name stays");
+        assert_eq!(shown_title("a [ ! ] b"), "a [ ! ] b", "only before the title");
     }
 
     use super::key_bytes;
@@ -4901,14 +6836,6 @@ mod tests {
         ] {
             assert_eq!(super::adjusted_cell_width(width, multiplier), expected, "{width} x {multiplier}");
         }
-    }
-
-    #[test]
-    fn adjusted_rows_split_odd_pixels_like_ghostty() {
-        assert_eq!(super::adjusted_cell_height(20.0, 20.0, 0.1, 1.3), (26.0, 3.0));
-        assert_eq!(super::adjusted_cell_height(21.0, 21.0, 0.1, 2.0), (42.0, 11.0));
-        assert_eq!(super::adjusted_cell_height(21.0, 21.0, -0.1, 2.0), (42.0, 10.0));
-        assert_eq!(super::adjusted_cell_height(21.0, 21.0, 0.1, 0.8), (17.0, -2.0));
     }
 
     #[test]
@@ -5693,6 +7620,100 @@ mod tests {
         assert_eq!(pages_to_lines(-0.5, 24), -12);
         assert_eq!(pages_to_lines(-0.5, 25), -13, "half of an odd row count rounds away from zero");
         assert_eq!(pages_to_lines(0.02, 24), 0);
+    }
+
+    #[test]
+    fn bold_cells_draw_at_the_bold_weight() {
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        settings.font_weight = 250;
+        for (bold, expected) in [(None, 700.0), (Some(550), 550.0)] {
+            settings.font_weight_bold = bold;
+            crate::settings::set(settings.clone());
+            assert_eq!(super::cell_font(true, false).weight, gpui::FontWeight(expected));
+            assert_eq!(super::cell_font(false, true).weight, gpui::FontWeight(250.0));
+        }
+        crate::settings::set((*original).clone());
+    }
+
+    #[test]
+    fn terminal_text_draws_as_the_cells_do() {
+        use crate::settings::{TextRendering, Thicken};
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        (
+            settings.font_thicken,
+            settings.font_thicken_strength,
+            settings.ui_font_thicken,
+        ) = (Thicken::On, 30, Thicken::Off);
+        (settings.text_contrast, settings.ui_text_contrast) = (0.3, 0.0);
+        (settings.text_rendering, settings.ui_text_rendering) =
+            (TextRendering::Subpixel, TextRendering::Grayscale);
+        settings.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Menlo".into()]));
+        (settings.font_ligatures, settings.font_weight) = (false, 450);
+        crate::settings::set(settings.clone());
+        let look = super::terminal_text();
+        let fallbacks = look
+            .font
+            .fallbacks
+            .as_ref()
+            .map(|f| f.fallback_list().to_vec());
+        assert_eq!(
+            (look.font.family.to_string(), look.font.weight, fallbacks),
+            (
+                crate::settings::terminal_font(),
+                gpui::FontWeight(450.),
+                Some(vec!["Menlo".to_string()])
+            ),
+            "the cells' family, font_weight and fallbacks"
+        );
+        assert_eq!(look.font.features, super::ligature_features(false));
+        assert_eq!(
+            (look.thicken, look.contrast, look.subpixel),
+            (gpui::GlyphThicken::Strength(30), 0.3, true),
+            "the terminals' look, not the panels'"
+        );
+        settings.font_ligatures = true;
+        crate::settings::set(settings);
+        assert_eq!(
+            super::terminal_text().font.features,
+            super::ligature_features(true)
+        );
+        crate::settings::set((*original).clone());
+    }
+
+    #[test]
+    fn every_cell_font_falls_back_to_the_font_fallbacks() {
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        settings.font_fallbacks = None;
+        crate::settings::set(settings.clone());
+        assert_eq!(super::cell_font(false, false).fallbacks, None);
+        settings.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["ZedMono Nerd Font Mono".into(), "Menlo".into()]));
+        crate::settings::set(settings);
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fallbacks = super::cell_font(bold, italic).fallbacks.expect("fallbacks");
+            assert_eq!(fallbacks.fallback_list(), ["ZedMono Nerd Font Mono", "Menlo"]);
+        }
+        crate::settings::set((*original).clone());
+    }
+
+    #[test]
+    fn kept_rows_rebuild_when_faint_opacity_or_font_fallbacks_change() {
+        let original = crate::settings::get();
+        let mut settings = (*original).clone();
+        let key = |settings: &crate::settings::Settings| {
+            crate::settings::set(settings.clone());
+            super::painted_with(gpui::size(gpui::px(8.0), gpui::px(16.0)), crate::settings::font_size(), Default::default())
+        };
+        let before = key(&settings);
+        assert_eq!(key(&settings), before);
+        settings.faint_opacity = 0.7;
+        let faint = key(&settings);
+        assert_ne!(faint, before);
+        settings.font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Menlo".into()]));
+        assert_ne!(key(&settings), faint);
+        crate::settings::set((*original).clone());
     }
 
     #[gpui::test]

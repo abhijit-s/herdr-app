@@ -26,6 +26,8 @@ async-channel = "2"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp"] }
 png = "0.17"
+# Already in the tree through gpui; draws the "theme" app icon.
+resvg = { version = "0.46", default-features = false }
 ttf-parser = "0.25"
 smallvec = "1"
 serde = { version = "1", features = ["derive"] }
@@ -34,8 +36,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 fancy-regex = "0.19"
 regex = "1"
+toml = "0.8"
 notify = "7"
 sha2 = "0.10"
+memmap2 = "0.9"
+
+[[test]]
+name = "trail_pixels"
+path = "tests/trail_pixels.rs"
+harness = false
 
 [[test]]
 name = "shot_pixels"
@@ -84,6 +93,9 @@ herdr-shell = { path = "crates/herdr-shell", features = ["render-test-support"] 
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 swash = "=0.2.10"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSBitmapImageRep", "NSImageRep"] }
+# CoreText shaping off the main thread, where tests run (the platform needs it).
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.14", features = ["font-kit"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui_wgpu = { package = "gpui-pre-wgpu", path = "vendor/gpui-pre-wgpu", features = ["test-support"] }
@@ -94,14 +106,16 @@ tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", features = ["render-to-image"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui-pre-macos", version = "=0.3.14", features = ["render-to-image"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSString"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAccessibility", "NSApplication", "NSDockTile", "NSImage", "NSResponder", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "NSNotification", "NSOperation", "NSString", "block2"] }
+block2 = "0.6"
+dispatch2 = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.14", features = ["render-to-image"] }

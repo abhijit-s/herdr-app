@@ -9,7 +9,7 @@ Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 ## Inspect before acting
 
 ```sh
-herdr-app ls          # spaces > tabs > terminals, including pane IDs
+herdr-app ls          # spaces > tabs > terminals, including pane IDs and each one's label (what to call it) and session
 herdr-app status      # current layout, focus, overlays, zoom and file/mod errors
 herdr-app commands    # available commands, arguments and descriptions
 ```
@@ -70,6 +70,7 @@ including when `--argv` supplies a program. Without `--folder`, it follows the
 focused terminal's folder. If an inherited local folder was deleted, new spaces,
 tabs and splits retry in that machine's home. An explicit invalid folder
 still fails.
+After a reboot, agents with a `resume` rule (Claude Code) that ran in kept terminals can come back: `herdr-app do session.saved` lists them and whether each terminal is a bare shell again; `herdr-app do session.resume --confirmed true` types their resume command into those shells (`--terminal t7` for one). Never resume into a terminal the person is using.
 `hc machine ls` lists machines. Use `hc run --on vps ...`, `hc exec --on vps ...`
 and `hc file ... --on vps ...` for remote work, not your local file tools.
 
@@ -149,7 +150,7 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
-- `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
+- `terminal_line_height` (default 1.15, 0.8..2; `line_height` where it is unset) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
   scrolling, including mouse reports. Set them in settings.json or the
@@ -162,7 +163,7 @@ those files or the generated guide. The app rewrites them on start.
   the curve. A lone pane still rounds when its frame is hidden.
   An enclosing container cover takes precedence.
 - A layout can declare switches and short choices with root `options`.
-  Settings > Look shows them for the active layout. Choices live in
+  Settings > Layout shows them for the active layout. Choices live in
   `settings.json` under `layouts.<layout name>`. Mods read the resolved
   values with `layoutOptions()` and re-render when they change. A value's
   `set` can change look, visibility and size fields of existing nodes before

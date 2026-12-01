@@ -101,6 +101,41 @@ Move a tab (the active one if no id) to a position in its space (1 = first), or 
 | `index` | no |
 | `by` | no |
 
+## `tab.move_left`
+
+Move a tab (default: the shown one) one place left in its space; at the first place, nothing happens.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+
+## `tab.move_right`
+
+Move a tab (default: the shown one) one place right in its space; at the last place, nothing happens.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+
+## `tab.move_to_space`
+
+Move a tab (default: the shown one) to another space on its machine, at a position (1 = first; default: last), and show it there. Its panes, floats, name and terminals go with it; a space it leaves empty closes.
+
+| Argument | Required |
+|---|---|
+| `space` | yes |
+| `id` | no |
+| `index` | no |
+
+## `tab.set_icon`
+
+Choose a tab's icon (default: the selected tab): icon {"kind": "glyph" | "emoji", "value": one glyph or emoji} or {"kind": "letter"} (the first letter of its name); null or absent (a misspelt key too): its focused pane's again. Kept with the tab.
+
+| Argument | Required |
+|---|---|
+| `id` | no |
+| `icon` | no |
+
 ## `pane.split`
 
 Split a pane (default: the focused one) "right" or "down" with a new terminal, or with a mod (`mod`, its `props`) beside it.
@@ -121,6 +156,15 @@ Close a pane and end its terminal.
 |---|---|
 | `pane` | no |
 
+## `pane.set_icon`
+
+Choose a pane's icon (default: the focused one): icon {"kind": "glyph" | "emoji", "value": one glyph or emoji} or {"kind": "letter"} (the first letter of its label); null or absent (a misspelt key too): its automatic icon again. Kept with the pane.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `icon` | no |
+
 ## `terminal.open`
 
 Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the focused pane.
@@ -132,9 +176,22 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `place` | no |
 | `name` | no |
 
+## `terminal.popup`
+
+Run a program on this computer in a popup over the tab (terminal.peek's, with keep-as-tab and close), started without a parent. It closes when the program ends, and the terminal goes with it unless wait is true, which keeps it until `{"wait": terminal}` on the control socket (as `herdr-app popup` sends) has read its exit code and signal (unread for a minute, it goes too). cwd: where it starts (default: home); hold: keep it up after the program ends until a key (not on Windows); width, height: the popup's size (px, or a fraction of the window up to 1; default 0.8). Closing the popup (✕, Esc, the backdrop) ends its program, and so does the next popup; keep-as-tab keeps it.
+
+| Argument | Required |
+|---|---|
+| `argv` | yes |
+| `cwd` | no |
+| `hold` | no |
+| `wait` | no |
+| `width` | no |
+| `height` | no |
+
 ## `terminal.keep`
 
-Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".
+Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down". A peek of it closes; a popup kept is the person's and no longer ends with the popup.
 
 | Argument | Required |
 |---|---|
@@ -174,6 +231,21 @@ End a terminal and its sub-agents. Spare branches whose first sub-agent has a pa
 | Argument | Required |
 |---|---|
 | `terminal` | yes |
+
+## `session.resume`
+
+Resume the recorded agents (programs with a `resume` rule in programs.json, such as Claude Code) whose terminals are back to a bare shell, typically after a restart: types `cd <folder> && <command>` into each (default: every one; terminal: just that one). Asks first unless confirmed; scripts pass confirmed: true. Skips, and says why, a terminal not running, running something else, or sharing its session with another.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+| `confirmed` | no |
+
+## `session.saved`
+
+List the recorded agents session.resume would bring back, each with its terminal, where, folder, command line and session, and whether it can be resumed now (ready, else why not).
+
+No arguments.
 
 ## `space.select`
 
@@ -241,9 +313,41 @@ Show only this pane of its tab, or all again.
 |---|---|
 | `pane` | no |
 
+## `pane.menu`
+
+Open a pane's menu (default: the focused one) at the pointer, as a right-click on its terminal does but with no selection: the layout's terminal_menu mod, else menu. For a pane header's right-click.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `pane.zoom_text_in`
+
+Make a terminal pane's text bigger (default: the focused terminal) by one zoom step, on top of the app's zoom; its program gets the new rows and columns. Kept for the life of the pane's terminal view.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `pane.zoom_text_out`
+
+Make a terminal pane's text smaller (default: the focused terminal) by one zoom step.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `pane.zoom_text_reset`
+
+Put a terminal pane's text (default: the focused terminal) back at the app's size.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
 ## `pane.rename`
 
-Name a pane (default: the focused one; asks the person when no name; an empty name: unnamed again).
+Name a pane (default: the focused one; asks the person when no name, starting from its name or, with pane_auto_names, its automatic one; an empty name: unnamed again).
 
 | Argument | Required |
 |---|---|
@@ -258,6 +362,12 @@ Focus a pane (or the pane showing a terminal).
 |---|---|
 | `pane` | no |
 | `terminal` | no |
+
+## `pane.refocus`
+
+Give the keyboard back to the focused pane (or the agent shown) without changing what it shows: for a mod that took the keyboard for a moment, as the tab bar does while dragging a tab (Esc cancels).
+
+No arguments.
 
 ## `pane.go`
 
@@ -286,6 +396,96 @@ Swap a pane (default: the focused one) with its neighbor in a direction, or with
 | `direction` | no |
 | `pane` | no |
 | `target` | no |
+
+## `pane.arrange`
+
+Rearrange a tab's panes (default: the shown tab) evenly: "tiled" (a grid), "bsp" (each pane takes half of what's left, right then down), "master" (the focused pane on the left half, the rest stacked on the right), "columns", "rows", "next" (the mode after the tab's last one, from tiled), or "off". Panes keep their terminals and go in reading order (top to bottom, then left to right); a zoomed pane unzooms. The tab keeps its mode: a pane split into it or closed in it arranges it again, a new pane right after the one it split. In "bsp" the tree stays instead, as in tuios and bspwm: a split halves the pane it splits in the direction asked, and a closed pane's space goes back to the pane it was split with. "off" clears the mode and leaves the panes where they are.
+
+| Argument | Required |
+|---|---|
+| `mode` | yes |
+| `tab` | no |
+
+## `pane.float`
+
+Float a tiled pane (default: the focused one) above its tab, in front and focused: rect is [x, y, w, h] as fractions of the tab area (default: centred at 60% × 60%). It keeps its id, terminal, name and icon; a zoomed pane unzooms. The tab's document keeps it, so every screen of the machine shows it.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `rect` | no |
+
+## `pane.dock`
+
+Put a floating pane (default: the focused one) back into its tab's tiled panes: beside target (a tiled pane) on edge ("left", "right", "top" or "bottom", default "right"), else beside the pane it floated from on the same side at the same share, else beside the tiled pane focused last. An arranged tab places it in reading order there and arranges again.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `target` | no |
+| `edge` | no |
+
+## `pane.float_toggle`
+
+Float a tiled pane (default: the focused one), or dock a floating one.
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+
+## `pane.float_move`
+
+Move a floating pane (default: the focused one). Give exactly one of: direction ("left", "right", "up", "down") by cells (default 2 columns or 1 row), rect ([x, y, w, h] fractions of the tab area), or to: "center", "left", "right", "top", "bottom" (halves), "top-left", "top-right", "bottom-left", "bottom-right" (quarters) or "full". It stays inside the tab.
+
+| Argument | Required |
+|---|---|
+| `direction` | no |
+| `cells` | no |
+| `rect` | no |
+| `to` | no |
+| `pane` | no |
+
+## `pane.float_resize`
+
+Resize a floating pane (default: the focused one) by cells (default 2 columns or 1 row), its top-left corner staying: "right" and "down" grow its width and height, "left" and "up" shrink them.
+
+| Argument | Required |
+|---|---|
+| `direction` | yes |
+| `cells` | no |
+| `pane` | no |
+
+## `pane.raise`
+
+Bring a floating pane (default: the focused one) one step forward, or to: "front". Floating panes are always above the tiled ones.
+
+| Argument | Required |
+|---|---|
+| `to` | no |
+| `pane` | no |
+
+## `pane.lower`
+
+Send a floating pane (default: the focused one) one step back, or to: "back"; it stays above the tiled panes.
+
+| Argument | Required |
+|---|---|
+| `to` | no |
+| `pane` | no |
+
+## `pane.float_cycle`
+
+Focus the next floating pane of the shown tab, bringing it to the front: from a tiled pane the front one, then back to front (front to back with reverse: true).
+
+| Argument | Required |
+|---|---|
+| `reverse` | no |
+
+## `focus.toggle_follows_mouse`
+
+Turn focus follows mouse on or off (settings.json's focus_follows_mouse): the pointer resting on a terminal pane focuses it.
+
+No arguments.
 
 ## `terminal.peek`
 
@@ -342,9 +542,35 @@ Clear a terminal's selection (default: the focused one).
 
 ## `terminal.copy`
 
-Copy the focused terminal's selection. With nothing selected, that key goes to the program.
+Copy a terminal's selection (default: the focused terminal's). With nothing selected, that key goes to the program.
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
+## `terminal.copy_all`
+
+Copy a terminal's screen and all the history the core keeps (default: the focused terminal), as plain text without the blank lines below the last text: what `hc read` prints. A full-screen program's history is read by scrolling it (typed keys wait meanwhile; up to 1000 lines). It answers at once; a toast says how it went.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
+## `terminal.copy_path`
+
+Copy the folder a terminal is in (default: the focused terminal).
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
+## `terminal.copy_last_output`
+
+Copy the output of the last command that finished in a terminal (default: the focused terminal), wrapped lines joined, without trailing blank lines. Needs a shell that marks its prompts (OSC 133); fails without marks, on a full-screen program, or when that command printed nothing.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
 
 ## `terminal.scroll`
 
@@ -368,9 +594,11 @@ Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the fo
 
 ## `terminal.paste`
 
-Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it).
+Paste into a terminal (default: the focused one; copied files as if dropped; an image alone as terminal.paste_image pastes it).
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `terminal` | no |
 
 ## `terminal.paste_image`
 
@@ -489,6 +717,18 @@ Show one child of a stack.
 | `stack` | yes |
 | `child` | yes |
 
+## `layout.spacing`
+
+Space around the shown tab's panes, px 0 to 40, kept with the layout's clicks (its file is not changed; a later edit of the same field in the file wins): pane_gap (between panes: the tab block's pane.gap), area_padding (number or [y, x]) and area_gap (the row or column holding the tab block), terminal_padding ([x, y]: the layout root's). reset: a list of those names, back to the file's values.
+
+| Argument | Required |
+|---|---|
+| `pane_gap` | no |
+| `area_padding` | no |
+| `area_gap` | no |
+| `terminal_padding` | no |
+| `reset` | no |
+
 ## `layout.reset`
 
 Reset a shipped layout and its clicks (the old file is kept aside).
@@ -499,11 +739,12 @@ Reset a shipped layout and its clicks (the old file is kept aside).
 
 ## `mod.open`
 
-Toggle a mod as the overlay its mod.json describes; calling again closes it.
+Toggle a mod as the overlay its mod.json describes (props: what its props() holds); calling again closes it, or reopens it with other props.
 
 | Argument | Required |
 |---|---|
 | `name` | yes |
+| `props` | no |
 
 ## `overlay.close`
 
@@ -513,11 +754,32 @@ Close an overlay (default: the top dialog or popup).
 |---|---|
 | `id` | no |
 
+## `toast.dismiss_all`
+
+Close every toast without running its action.
+
+No arguments.
+
 ## `app.help`
 
 Toggle the keys dialog.
 
 No arguments.
+
+## `system.notify`
+
+Post a notification as Herdr, for any program. sound: "default" (the default), "none" or a sound's name ("Glass"); agent: a terminal address or an agent's name, whose terminal a click shows (and whose program icon it carries unless icon or notification_icons: false); id: a newer one with the same id replaces the older; icon: an absolute path to a PNG, JPEG, GIF or HEIC up to 10 MB. Follows system_notifications: off fails; background, while Herdr is in front, shows the window's toast instead unless urgent: true. Text is cut at 200 characters (title, subtitle) and 2000 (body); control characters are left out. Fails where macOS won't show it (notifications denied, or a build not run from Herdr.app).
+
+| Argument | Required |
+|---|---|
+| `title` | yes |
+| `body` | no |
+| `subtitle` | no |
+| `sound` | no |
+| `agent` | no |
+| `id` | no |
+| `urgent` | no |
+| `icon` | no |
 
 ## `app.welcome`
 
@@ -548,7 +810,7 @@ No arguments.
 
 ## `app.settings`
 
-Open the settings (section: look, alerts, updates).
+Open the settings at a page (section: themes, layout, window, panes, zoom, fonts, grid, rendering, keyboard on macOS, mouse, activity, alerts, machines, updates, privacy; look opens themes and text zoom).
 
 | Argument | Required |
 |---|---|
@@ -557,6 +819,12 @@ Open the settings (section: look, alerts, updates).
 ## `app.check_updates`
 
 Look for a newer Herdr and herdr-core now.
+
+No arguments.
+
+## `app.test_notification`
+
+Send a test system notification now (macOS asks for permission the first time).
 
 No arguments.
 

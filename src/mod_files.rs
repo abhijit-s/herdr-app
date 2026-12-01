@@ -126,14 +126,11 @@ pub fn write_text(
     text: String,
     expected: Option<String>,
 ) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(write(Path::new(&path), &text, expected.as_deref()));
-    });
+    let written = crate::mods::off_thread(move || write(Path::new(&path), &text, expected.as_deref()));
     async move {
-        rx.recv()
+        written
             .await
-            .map_err(|e| HostError::new(e.to_string()))?
+            .ok_or_else(|| HostError::new("the write was lost"))?
             .map_err(HostError::new)?;
         Ok(HostValue::Null)
     }

@@ -99,7 +99,7 @@ pub(crate) mod watch;
 pub use watch::application_file_counts;
 
 pub use anyhow;
-pub use value::set_pixel_scale;
+pub use value::{set_pixel_scale, set_text_scale};
 pub use assets::AppAssets;
 pub use capability::{Capabilities, ExecuteGrant, HttpRequestGrant, NetworkGrant};
 pub use component::ComponentArgs;
@@ -282,6 +282,7 @@ pub fn init(cx: &mut App) {
     // still derives from each paragraph's own text independently.
     gpui_base::LayoutDirection::Ltr.set_global(cx);
     style::init();
+    root::install_key_bindings(cx);
 }
 
 /// Initializes the runtime and the catalog it will render.

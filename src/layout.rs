@@ -190,18 +190,26 @@ pub struct Look {
     /// The terminals' text weight, 100 to 900.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight: Option<u16>,
-    /// The terminals' bold text weight, 100 to 900.
+    /// The weight bold terminal text draws at, 100 to 900.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_weight_bold: Option<u16>,
-    /// Cell height multiplier, 0.8..2 (1 keeps the font's natural rows).
+    /// The terminals' row height, as a multiple of the font's height.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_line_height: Option<f32>,
+    /// `terminal_line_height` by its other name, used when that is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_height: Option<f32>,
     /// Cell width multiplier, 0.8..2 (1 keeps the font's natural columns).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_cell_width: Option<f32>,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_scroll_speed: Option<f32>,
+    /// Retired, never read: kept as written so Settings reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter_spacing: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_width: Option<serde_json::Value>,
     /// The mods' font.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
@@ -849,9 +857,21 @@ impl Node {
     /// Puts `new` beside `target` along `axis` (after it). Reuses the parent
     /// if it already runs along that axis, else wraps the target.
     pub fn split(&mut self, target: &str, axis: Axis, new: Node, container_id: String) -> bool {
+        self.split_inner(target, axis, new, container_id, true)
+    }
+
+    /// `split`, but `target` and `new` become a pair of their own unless
+    /// `target` is alone in its parent, so closing either one later gives its
+    /// space back to the other (a binary tree, as tuios and bspwm keep).
+    pub fn split_pair(&mut self, target: &str, axis: Axis, new: Node, container_id: String) -> bool {
+        self.split_inner(target, axis, new, container_id, false)
+    }
+
+    fn split_inner(&mut self, target: &str, axis: Axis, new: Node, container_id: String, merge: bool) -> bool {
         if let Some(parent) = self.parent_of(target).map(|p| p.id.clone())
             && let Some(p) = self.find_mut(&parent)
             && p.axis() == Some(axis)
+            && (merge || p.children().len() == 1)
         {
             let c = p.children_mut().unwrap();
             let i = c.iter().position(|n| n.id == target).unwrap();
@@ -1103,13 +1123,14 @@ mod tests {
 
     #[test]
     fn nodes_carry_looks_backgrounds_padding_and_shadows() {
-        let json = r##"{ "id": "root", "type": "column", "theme": "ink", "font": "Berkeley Mono", "font_size": 13, "font_weight": 300, "font_weight_bold": 600,
+        let json = r##"{ "id": "root", "type": "column", "theme": "ink", "font": "Berkeley Mono", "font_size": 13, "line_height": 1.0, "font_weight": 300, "font_weight_bold": 600,
           "terminal_opacity": 0.85, "padding": [16, 12], "shadow": "lg",
           "background": { "gradient": ["#123a6e", "#2a6db3"], "angle": 160 },
           "children": [ { "id": "a", "type": "block", "content": { "mod": "x" }, "background": "surface", "padding": 8 },
                         { "id": "b", "type": "block", "content": { "mod": "y" }, "background": { "image": "bg/sky.jpg" } } ] }"##;
         let n: Node = serde_json::from_str(json).unwrap();
         assert_eq!((n.look.theme.as_ref().map(|t| t.pick(true)), n.look.font_size, n.look.terminal_opacity), (Some("ink"), Some(13.0), Some(0.85)));
+        assert_eq!(n.look.line_height, Some(1.0));
         assert_eq!((n.look.font_weight, n.look.font_weight_bold), (Some(300), Some(600)));
         assert_eq!(n.padding.map(Padding::axes), Some((16.0, 12.0)));
         assert!(matches!(n.background, Some(Background::Gradient { angle, .. }) if angle == 160.0));

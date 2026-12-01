@@ -6,9 +6,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub static WINDOW: AtomicU64 = AtomicU64::new(0);
 pub static TERMINAL: AtomicU64 = AtomicU64::new(0);
 pub static GRID: AtomicU64 = AtomicU64::new(0);
+/// Draws of the window's layout and overlays (a frame only the cursor trail
+/// asked for reuses them), and frames a cursor trail or arrival painted.
+pub static BODY: AtomicU64 = AtomicU64::new(0);
+pub static TRAIL: AtomicU64 = AtomicU64::new(0);
+/// Draws of a tiled tree mid-slide, and terminals resized (window/pane_slide.rs).
+pub static SLIDE: AtomicU64 = AtomicU64::new(0);
+pub static RESIZES: AtomicU64 = AtomicU64::new(0);
 /// Terminal rows whose drawing was built again (the rest were kept).
 pub static ROWS: AtomicU64 = AtomicU64::new(0);
-/// Microseconds spent in the window's own render.
+/// Microseconds spent in the window's renders: its root, and its layout and
+/// overlays when drawn.
 pub static WINDOW_US: AtomicU64 = AtomicU64::new(0);
 
 /// Microseconds from the window's render to the end of its paint: the
@@ -23,6 +31,7 @@ pub fn frame_start() {
 /// Put last in the window: painted last, it ends the frame's clock.
 pub fn frame_end() -> impl gpui::IntoElement {
     gpui::canvas(|_, _, _| {}, |_, _, _, _| {
+        crate::startup_timing::mark("-", "first-frame");
         if let Some(t) = FRAME_START.lock().unwrap().take() {
             FRAME_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         }
@@ -72,19 +81,26 @@ pub fn start() {
             let now = [SCRIPT_RENDERS.load(Relaxed), SCRIPT_US.load(Relaxed), MATERIALIZE.load(Relaxed), MATERIALIZE_US.load(Relaxed)];
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n.saturating_sub(l)).collect();
             last = now;
+            use gpui::frame_counts as fc;
             let _ = writeln!(
                 f,
-                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"window":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{}}}"#,
+                r#"{{"t":{t},"scripts":{},"script_ms":{},"materialize":{},"materialize_ms":{},"window":{},"body":{},"trail":{},"slide":{},"resizes":{},"terminal":{},"grid":{},"rows":{},"window_ms":{},"frame_ms":{},"presents":{},"link_starts":{}}}"#,
                 d[0],
                 d[1] as f64 / 1000.0,
                 d[2],
                 d[3] as f64 / 1000.0,
                 WINDOW.swap(0, Relaxed),
+                BODY.swap(0, Relaxed),
+                TRAIL.swap(0, Relaxed),
+                SLIDE.swap(0, Relaxed),
+                RESIZES.swap(0, Relaxed),
                 TERMINAL.swap(0, Relaxed),
                 GRID.swap(0, Relaxed),
                 ROWS.swap(0, Relaxed),
                 WINDOW_US.swap(0, Relaxed) as f64 / 1000.0,
-                FRAME_US.swap(0, Relaxed) as f64 / 1000.0
+                FRAME_US.swap(0, Relaxed) as f64 / 1000.0,
+                fc::PRESENTS.swap(0, Relaxed),
+                fc::LINK_STARTS.swap(0, Relaxed)
             );
         }
     });

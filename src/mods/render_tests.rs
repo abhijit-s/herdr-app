@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 
@@ -68,7 +68,7 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
         cx.run_until_parked();
-        let copied = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        let copied = cx.update(TextSelection::selected_text);
         assert!(copied.contains("CENTER first block"), "{copied:?}");
         assert!(copied.contains("CENTER middle block"), "end {end:?}: {copied:?}");
         assert!(copied.contains("CENTER second block"), "end {end:?}: {copied:?}");
@@ -77,7 +77,7 @@ fn mod_text_selection_stays_in_its_shell_root(cx: &mut TestAppContext) {
             assert!(copied.contains("CENTER plain text"), "{copied:?}");
         }
         cx.simulate_mouse_move(neighbor.center(), None, Modifiers::default());
-        assert_eq!(cx.update(|window, cx| TextSelection::selected_text(window, cx)), copied);
+        assert_eq!(cx.update(TextSelection::selected_text), copied);
     }
 }
 
@@ -149,12 +149,15 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("props".into(), props),
         ("checking".into(), json!(false)),
         ("machines".into(), json!([{ "name": null, "layout": "ready" }])),
-        ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null),
+        ("spaces".into(), json!([])), ("agents".into(), json!([])), ("terminals".into(), json!([])), ("terminalRows".into(), Value::Null), ("panes".into(), json!([])), ("focused".into(), Value::Null), ("recentPlaces".into(), json!([])),
         ("layout".into(), serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap()),
+        ("layoutSpacing".into(), crate::layout_sync::spacing_fields(&serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap())),
         ("layoutOptions".into(), json!({})),
         ("layouts".into(), json!(crate::window::shipped_layouts())),
+        ("modActions".into(), json!([])),
+        ("menuItems".into(), json!([])),
         ("theme".into(), serde_json::to_value(&*crate::settings::theme()).unwrap()),
-        ("settings".into(), serde_json::to_value(crate::settings::Settings::default()).unwrap()),
+        ("settings".into(), crate::settings::Settings::default().for_mods()),
         ("themes".into(), json!([{"name":"graphite", "colors": &*crate::settings::theme()}])),  ("fonts".into(), json!(["Monospace", "Sans"])),
         ("updates".into(), update),
         ("telemetry".into(), json!({"enabled":true,"setting":true,"sends":true,"off_because":null,"endpoint":"https://invalid.example", "draft":{},"queued":[],"last_sent":null})),
@@ -166,12 +169,12 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
     ]);
     if populated {
         values.insert("spaces".into(), json!([
-            {"id":"s1","index":1,"name":"Local","folder":"/fixture/project","machine":null,"branch":"main","active":true,"status":"working","tabs":[{"id":"tab1","index":1,"name":"Build","active":true,"status":"working","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":1700000000000i64,"working_since":1700000000000i64}]},
+            {"id":"s1","index":1,"name":"Local","folder":"/fixture/project","machine":null,"branch":"main","active":true,"status":"working","tabs":[{"id":"tab1","index":1,"name":"Build","named":true,"active":true,"status":"working","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":1700000000000i64,"working_since":1700000000000i64}]},
             {"id":"s2","index":2,"name":"Remote","folder":"/remote/project","machine":"remote","branch":null,"active":false,"status":"done","tabs":[{"id":"tab2","index":1,"name":"Done","active":true,"status":"done","panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null}]}
         ]));
-        values.insert("panes".into(), json!([{"pane":"p1","terminal":"t1","tab":"tab1","title":"Build","cwd":"/fixture/project","branch":"main","status":"working","app":"pi","program":program,"focused":true,"zoomed":false}, {"pane":"p2","terminal":"t2","tab":"tab2","title":"Remote task","cwd":"/remote/project","branch":null,"status":"done","app":"pi","program":program,"focused":false,"zoomed":false}]));
+        values.insert("panes".into(), json!([{"pane":"p1","terminal":"t1","tab":"tab1","title":"Build","label":"Build","session":null,"cwd":"/fixture/project","branch":"main","status":"working","app":"pi","program":program,"focused":true,"zoomed":false}, {"pane":"p2","terminal":"t2","tab":"tab2","title":"Remote task","label":"Remote task","session":null,"cwd":"/remote/project","branch":null,"status":"done","app":"pi","program":program,"focused":false,"zoomed":false}]));
         values.insert("terminals".into(), json!([{"address":"t1","name":"Build","title":"Build","argv":["pi"],"parent":null,"labels":{},"state":"running","status":"working","report":{"app":"pi"},"program":program,"cwd":"/fixture/project"}, {"address":"t2","name":"Remote task","title":"Remote task","argv":["pi"],"parent":null,"labels":{},"state":"running","status":"done","report":{"app":"pi"},"program":program,"cwd":"/remote/project"}]));
-        values.insert("agents".into(), json!([{"address":"t1","pane":"p1","space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":"working","app":"pi","program":program,"title":"Build","seq":1,"focused":true}, {"address":"t2","pane":"p2","space":"s2","space_name":"Remote","tab":"tab2","tab_index":1,"tab_name":"Done","status":"done","app":"pi","program":program,"title":"Remote task","seq":2,"focused":false}]));
+        values.insert("agents".into(), json!([{"address":"t1","pane":"p1","space":"s1","space_name":"Local","tab":"tab1","tab_index":1,"tab_name":"Build","status":"working","app":"pi","program":program,"title":"Build","label":"Build","session":null,"seq":1,"focused":true}, {"address":"t2","pane":"p2","space":"s2","space_name":"Remote","tab":"tab2","tab_index":1,"tab_name":"Done","status":"done","app":"pi","program":program,"title":"Remote task","label":"Remote task","session":null,"seq":2,"focused":false}]));
         values.insert(
             "focused".into(),
             json!({"space":"s1","tab":"tab1","pane":"p1","terminal":"t1","agent":"t1","shown":null,"cwd":"/fixture/project"}),
@@ -186,6 +189,11 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
+    // The real preview component (a description doesn't build it; the
+    // preview's own tests draw it in a window).
+    module = module.component("CursorPreview", |args, window, cx| {
+        crate::window::cursor_preview::element(args.id(), window, cx)
+    });
     module = module.function("feedbackPreview", |a| {
         Ok(to_host(
             &json!({"available":true,"body":{"message":a.string(0)?,"email":a.string(1)?}}),
@@ -200,7 +208,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
         shared.borrow_mut().shared.insert(a.string(0)?.into(), from_host(a.value(1)?));
         Ok(HostValue::Null)
     });
-    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes"] {
+    for name in ["run", "playSound", "setAgentOrder", "setWindowTitle", "setBadge", "systemNotify", "withdrawSystemNotification", "openOverlay", "closeOverlay", "notify", "presentUpdateNotes"] {
         let calls = calls.clone();
         module = module.function(name, move |a| {
             if name == "run" {
@@ -227,7 +235,22 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("pickFiles", |_| Ok(async { Ok(HostValue::Null) }));
-    module = module.async_function("nextCommand", |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+    module = module.async_function("terminalLines", |_| Ok(async { Ok(HostValue::Null) }));
+    module = module.function("gitStatus", |_| Ok(HostValue::Null));
+    module = module.function("toastLooks", |_| Ok(HostValue::Json(std::sync::Arc::new(crate::settings::Settings::default().toast_looks()))));
+    module = module.function("fitHeaderInfo", |a| {
+        crate::header_info::fit_for_mods(from_host(a.value(0)?), a.number(1)? as f32, a.number(2)? as f32).map(|v| to_host(&v)).map_err(HostError::new)
+    });
+    module = module.function("headerInfoPreview", |a| Ok(to_host(&crate::header_info::preview_for_mods(a.string(0)?))));
+    module = module.function("cardInfoPreview", |a| Ok(to_host(&crate::header_info::card_preview_for_mods(a.get(0).and_then(HostValue::as_str)))));
+    module = module.function("headerTextWidth", |a| Ok(HostValue::Number(crate::header_info::width(a.string(0)?, a.number(1)? as f32) as f64)));
+    module = module.function("refreshGitStatus", |_| Ok(HostValue::Null));
+    module = module.function("modSettings", |_| Ok(to_host(&serde_json::json!({}))));
+    module = module.function("modSchemas", |_| Ok(to_host(&serde_json::json!([]))));
+    module = module.function("setModSetting", |_| Ok(HostValue::Null));
+    for name in ["nextCommand", "nextGitStatus", "nextSystemNotificationClick", "nextModSettings"] {
+        module = module.async_function(name, |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
+    }
     module = module.cancellable_async_function("watchFolder", HostValue::Array(vec![]), |_| Ok(std::future::pending::<herdr_shell::HostResult>()));
     for name in ["exec", "hc", "readTextFile", "writeTextFile", "sendFeedback"] {
         let calls = calls.clone();
@@ -235,6 +258,10 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                "readTextFile" if first.as_str().is_some_and(|p| p.starts_with("/fixture/app/mods/")) => {
+                    let rel = first.as_str().unwrap().strip_prefix("/fixture/app/mods/").unwrap();
+                    DEFAULT_MODS.iter().find(|(p, _)| *p == rel).map(|(_, bytes)| json!(std::str::from_utf8(bytes).unwrap()))
+                }
                 "readTextFile" => first
                     .as_str()
                     .and_then(|p| p.strip_prefix("/fixture/app/layouts/"))
@@ -640,22 +667,27 @@ fn brand_leaves_room_for_macos_traffic_lights_only_outside_full_screen(cx: &mut 
 fn tabs_leave_room_for_macos_traffic_lights(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    for (platform, titlebar, fullscreen, width, lights, zoom, expected) in [
-        ("macos", "none", false, 44, true, 1.0, 32),
-        ("macos", "none", false, 44, true, 0.5, 108),
-        ("macos", "none", false, 44, true, 2.0, 10),
-        ("macos", "none", false, 60, true, 1.0, 16),
-        ("macos", "none", false, 76, true, 1.0, 10),
-        ("macos", "none", false, 268, true, 1.0, 10),
-        ("macos", "none", true, 44, true, 1.0, 10),
-        ("macos", "system", false, 44, true, 1.0, 10),
-        ("macos", "none", false, 44, false, 1.0, 10),
-        ("linux", "none", false, 44, true, 1.0, 10),
-        ("windows", "none", false, 44, true, 1.0, 10),
+    // The traffic lights are window px: the mod divides by the zoom its px are drawn at (zoom × ui_zoom).
+    for (platform, titlebar, fullscreen, width, lights, (zoom, ui_zoom), expected) in [
+        ("macos", "none", false, 44, true, (1.0, 1.0), 32),
+        ("macos", "none", false, 44, true, (0.5, 1.0), 108),
+        ("macos", "none", false, 44, true, (2.0, 1.0), 10),
+        ("macos", "none", false, 44, true, (1.0, 0.5), 108),
+        ("macos", "none", false, 44, true, (0.5, 2.0), 32),
+        ("macos", "none", false, 60, true, (1.0, 1.0), 16),
+        ("macos", "none", false, 76, true, (1.0, 1.0), 10),
+        ("macos", "none", false, 268, true, (1.0, 1.0), 10),
+        ("macos", "none", true, 44, true, (1.0, 1.0), 10),
+        ("macos", "system", false, 44, true, (1.0, 1.0), 10),
+        ("macos", "none", false, 44, false, (1.0, 1.0), 10),
+        ("linux", "none", false, 44, true, (1.0, 1.0), 10),
+        ("windows", "none", false, 44, true, (1.0, 1.0), 10),
     ] {
         let mut values = fixture(true, props(), updates("current", "current"));
         values.insert("window".into(), json!({"platform":platform,"titlebar":titlebar,"fullscreen":fullscreen,"buttons":false}));
         values.get_mut("settings").unwrap()["zoom"] = json!(zoom);
+        values.get_mut("settings").unwrap()["ui_zoom"] = json!(ui_zoom);
+        values.get_mut("settings").unwrap()["ui_scale"] = json!(zoom * ui_zoom);
         let layout = values.get_mut("layout").unwrap();
         layout["children"][0]["size"]["px"] = json!(width);
         if !lights {
@@ -666,6 +698,30 @@ fn tabs_leave_room_for_macos_traffic_lights(cx: &mut TestAppContext) {
         assert!(root.contains(&format!(".pl[Number({expected}.0)]")), "{platform}/{titlebar}/{fullscreen}/{width}/{lights}: {tree}");
         assert!(tree.contains("tab-tab1"), "first tab must remain visible: {tree}");
     }
+}
+
+/// Mid-drag, the tab strip dims the dragged tab, draws a line where it lands
+/// and a ghost under the pointer; the native tree takes all three.
+#[gpui::test]
+fn tabs_draw_a_drag_in_progress(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let tabs = values.get_mut("spaces").unwrap()[0]["tabs"].as_array_mut().unwrap();
+    let mut second = tabs[0].clone();
+    second["id"] = json!("tab3");
+    second["index"] = json!(2);
+    second["name"] = json!("Review");
+    second["active"] = json!(false);
+    tabs.push(second);
+    let idle = describe_with_values(cx, &staged, "mods/tabs", values.clone(), None).unwrap();
+    let setup = r#"this.press = { id: "tab1", x: 40, y: 20, grab: 12, width: 90 }; this.drag = { id: "tab1", x: 300, slot: 2, before: null }; this.strip = { x: 0, y: 0, width: 800, height: 40 };"#;
+    let dragging = describe_with_values(cx, &staged, "mods/tabs", values, Some(setup)).unwrap();
+    assert!(!idle.contains("opacity"), "{idle}");
+    assert!(dragging.contains(".opacity[Number(0.4)]"), "the dragged tab dims: {dragging}");
+    assert!(dragging.contains(".right[Number(-2.5)]"), "the line after the last tab: {dragging}");
+    assert!(dragging.contains(".left[Number(288.0)]") || dragging.contains(".left[Number(288)]"), "the ghost at the pointer less the grab: {dragging}");
+    assert_eq!(dragging.matches("\"Build\"").count(), 2, "the ghost draws the tab again: {dragging}");
 }
 
 #[gpui::test]
@@ -695,7 +751,7 @@ fn font_pickers_contain_scroll_on_the_wrapper(cx: &mut TestAppContext) {
     let staged = Staged::new();
     for which in ["font", "ui_font"] {
         let mut p = props();
-        p["section"] = json!("look");
+        p["section"] = json!("fonts");
         let tree = describe(
             cx, &staged, "frame/settings", true, p, updates("current", "current"),
             Some(&format!("this.picking = '{which}';")),
@@ -1077,21 +1133,286 @@ export default class Demo extends View {
 }
 
 #[gpui::test]
-fn theme_tiles_show_the_full_name_on_hover(cx: &mut TestAppContext) {
+fn terminal_text_rows_show_whose_value_is_in_use(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();
-    let long = "catppuccin-macchiato";
+    let layout = "This layout sets its own; yours shows in the others.";
+    for (person, overridden) in [("{}", 0), ("{font_weight: 300, line_height: 1.4, terminal_cell_width: 1.1}", 3)] {
+        let setup = format!("this.load = async () => {{}}; this.person = {person};");
+        let tree: String = ["fonts", "grid", "rendering"].map(|page| {
+            let mut p = props();
+            p["section"] = json!(page);
+            describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), Some(&setup)).unwrap()
+        }).concat();
+        for id in ["st-font_weight-plus", "st-font_weight_bold-plus", "st-faint_opacity-plus", "st-line_height-plus", "st-terminal_cell_width-plus", "st-cr-Outward", "st-font_ligatures", "Terminal text"] {
+            assert!(tree.contains(id), "missing {id}: {tree}");
+        }
+        assert_eq!(tree.matches(layout).count(), overridden, "{person}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn interface_zoom_and_text_size_rows_show_their_percent(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
     let mut p = props();
-    p["section"] = json!("look");
+    p["section"] = json!("zoom");
+    for ((ui_zoom, ui_text_scale), (zoom_shown, text_shown)) in [((1.0, 1.0), ("100%", "100%")), ((1.2, 1.1), ("120%", "110%"))] {
+        let mut values = fixture(true, p.clone(), updates("current", "current"));
+        values.get_mut("settings").unwrap()["ui_zoom"] = json!(ui_zoom);
+        values.get_mut("settings").unwrap()["ui_text_scale"] = json!(ui_text_scale);
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some("this.load = async () => {}; this.person = {};")).unwrap();
+        for id in ["st-ui_zoom-minus", "st-ui_zoom-plus", "st-ui_text_scale-minus", "st-ui_text_scale-plus", "Interface zoom", "Interface text size"] {
+            assert!(tree.contains(id), "missing {id}: {tree}");
+        }
+        // The value shown between this row's own − and +.
+        let row = |key: &str| {
+            let lines = tree.lines().skip_while(|l| !l.contains(&format!("st-{key}-minus"))).skip(1);
+            lines.take_while(|l| !l.contains(&format!("st-{key}-plus"))).collect::<Vec<_>>().join("\n")
+        };
+        assert!(row("ui_zoom").contains(zoom_shown), "ui_zoom {ui_zoom}: {}", row("ui_zoom"));
+        assert!(row("ui_text_scale").contains(text_shown), "ui_text_scale {ui_text_scale}: {}", row("ui_text_scale"));
+        assert!(zoom_shown == text_shown || !row("ui_zoom").contains(text_shown), "one value per row: {}", row("ui_zoom"));
+    }
+}
+
+/// The Zoom row shows a percent at tenth steps and the terminals' text in
+/// points at whole-point steps, with the "Zoom steps" picker beside it.
+#[gpui::test]
+fn zoom_row_shows_points_at_whole_point_steps(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("zoom");
+    for (step, zoom, shown) in [("tenth", 1.1, "110%"), ("point", 13.0 / 12.0, "13 pt"), ("point", 1.1, "13.2 pt")] {
+        let mut values = fixture(true, p.clone(), updates("current", "current"));
+        let settings = values.get_mut("settings").unwrap();
+        settings["zoom_step"] = json!(step);
+        settings["font_size"] = json!(12.0);
+        settings["zoom"] = json!(zoom);
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {{ zoom_step: \"{step}\" }};"))).unwrap();
+        for id in ["Zoom steps", "st-zs-10%", "st-zs-Whole points"] {
+            assert!(tree.contains(id), "missing {id}: {tree}");
+        }
+        let lines = tree.lines().skip_while(|l| !l.contains("st-zoom-minus")).skip(1);
+        let row = lines.take_while(|l| !l.contains("st-zoom-plus")).collect::<Vec<_>>().join("\n");
+        assert!(row.contains(shown), "{step} at {zoom}: {row}");
+        // The picked choice is the one drawn raised (with a border).
+        let picked: Vec<_> = tree.lines().filter(|l| l.contains("st-zs-") && l.contains(".border_1")).collect();
+        let want = if step == "point" { "st-zs-Whole points" } else { "st-zs-10%" };
+        assert!(picked.len() == 1 && picked[0].contains(want), "{step}: {picked:?}");
+    }
+}
+
+/// The shipped pane header shows the pane's own text size (`text_size` in
+/// `panes()`) while it has one, and nothing at the default size.
+#[gpui::test]
+fn pane_header_shows_a_panes_own_text_size(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for (text_size, shown) in [(None, None), (Some(16.0), Some("16pt")), (Some(15.400001), Some("15.4pt"))] {
+        let mut values = fixture(true, json!({"pane":"p1","terminal":"t1"}), updates("current", "current"));
+        values.get_mut("panes").unwrap()[0]["text_size"] = json!(text_size);
+        let tree = describe_with_values(cx, &staged, "mods/pane", values, None).unwrap();
+        assert!(tree.contains("pane-head-p1"), "{tree}");
+        match shown {
+            Some(label) => {
+                let line = tree.lines().skip_while(|l| !l.contains("pane-text-size-p1")).take(3).collect::<Vec<_>>().join("\n");
+                assert!(line.contains(label), "{text_size:?}: {line}");
+            }
+            None => assert!(!tree.contains("pane-text-size") && !tree.contains("pt\""), "{tree}"),
+        }
+    }
+}
+
+/// The Zoom page has a "Pane zoom keys" toggle under Zoom steps, on unless
+/// settings.json turns it off.
+#[gpui::test]
+fn pane_zoom_keys_toggle_shows_the_setting(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("zoom");
+    for on in [true, false] {
+        let mut values = fixture(true, p.clone(), updates("current", "current"));
+        values.get_mut("settings").unwrap()["pane_zoom_keys"] = json!(on);
+        let person = if on { "{}" } else { "{ pane_zoom_keys: false }" };
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {person};"))).unwrap();
+        let steps = tree.find("Zoom steps").expect("Zoom steps");
+        let keys = tree.find("Pane zoom keys").expect("Pane zoom keys");
+        assert!(steps < keys, "under Zoom steps");
+        let toggle = tree.lines().skip_while(|l| !l.contains("st-pane_zoom_keys")).take(6).collect::<Vec<_>>().join("\n");
+        assert_eq!(toggle.contains("justify_end"), on, "{toggle}");
+    }
+}
+
+/// The Mouse page has a Copy on select switch under Focus follows mouse,
+/// on unless settings.json sets `copy_on_select` to false.
+#[gpui::test]
+fn copy_on_select_toggle_shows_the_setting(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("mouse");
+    for (person, on) in [
+        ("{}", true),
+        ("{ copy_on_select: true }", true),
+        ("{ copy_on_select: false }", false),
+    ] {
+        let tree = describe(
+            cx,
+            &staged,
+            "frame/settings",
+            true,
+            p.clone(),
+            updates("current", "current"),
+            Some(&format!(
+                "this.load = async () => {{}}; this.person = {person};"
+            )),
+        )
+        .unwrap();
+        let follows = tree
+            .find("Focus follows mouse")
+            .expect("Focus follows mouse");
+        let copy = tree.find("Copy on select").expect("Copy on select");
+        assert!(follows < copy, "under Focus follows mouse");
+        let toggle = tree
+            .lines()
+            .skip_while(|l| !l.contains("st-copy_on_select"))
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(toggle.contains("justify_end"), on, "{person}: {toggle}");
+    }
+}
+
+/// The Terminal grid page has a Cell rounding choice under Cell width,
+/// showing the person's pick.
+#[gpui::test]
+fn cell_rounding_row_shows_the_pick(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("grid");
+    for (person, want) in [("{}", "st-cr-Outward"), (r#"{ cell_rounding: "nearest" }"#, "st-cr-Nearest")] {
+        let values = fixture(true, p.clone(), updates("current", "current"));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {person};"))).unwrap();
+        assert!(tree.contains("Cell rounding"), "{tree}");
+        let picked: Vec<_> = tree.lines().filter(|l| l.contains("st-cr-") && l.contains(".border_1")).collect();
+        assert!(picked.len() == 1 && picked[0].contains(want), "{person}: {picked:?}");
+    }
+}
+
+/// The Cursor page draws Herdr's preview above the effect rows while an effect
+/// is on, and none while both are off (the script's description: the component
+/// itself is drawn in window::cursor_preview's tests).
+#[gpui::test]
+fn cursor_page_draws_the_preview_while_an_effect_is_on(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("cursor");
+    for (person, shown) in [("{}", false), (r#"{ cursor_trail: "panes" }"#, true), (r#"{ cursor_arrival: "boom" }"#, true)] {
+        let values = fixture(true, p.clone(), updates("current", "current"));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {person};"))).unwrap();
+        let (caption, trail) = (tree.find("Try it: click a cell"), tree.find("Cursor trail").expect("the trail row"));
+        assert_eq!(caption.is_some(), shown, "{person}: {tree}");
+        assert!(caption.is_none_or(|c| c < trail), "above the rows");
+    }
+}
+
+/// The Panes page has Focus border (From theme, then the
+/// theme's colors as swatches) and Focus border width, each showing the
+/// person's pick.
+#[gpui::test]
+fn focus_border_rows_show_the_pick(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("panes");
+    for (person, colour, width) in [("{}", "st-fc-theme", "st-fw-Layout"), (r##"{ colors: { focus: "#ff8800" }, focus_border_width: 2 }"##, "st-fc-#ff8800", "st-fw-2 px")] {
+        let values = fixture(true, p.clone(), updates("current", "current"));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {person};"))).unwrap();
+        let (names, border, wide) = (tree.find("Name panes automatically").expect("names"), tree.find("Focus border").expect("Focus border"), tree.find("Focus border width").expect("width"));
+        assert!(names < border && border < wide, "under Panes, after Name panes automatically");
+        let picked: Vec<_> = tree.lines().filter(|l| l.contains("st-fw-") && l.contains(".border_1")).collect();
+        assert!(picked.len() == 1 && picked[0].contains(width), "{person}: {picked:?}");
+        let ringed: Vec<_> = tree.lines().filter(|l| l.contains("st-fc-") && l.contains(".border_color") && !l.contains("#00000000")).collect();
+        assert!(ringed.len() == 1 && ringed[0].contains(colour), "{person}: {ringed:?}");
+        assert!(tree.lines().filter(|l| l.contains("st-fc-#")).count() >= 2, "the theme's colors are offered: {tree}");
+    }
+}
+
+/// Searching the Settings window: the field sits in the sidebar, every page
+/// with a match shows under its own heading with only its matches (controls
+/// working), and a search with none says so.
+#[gpui::test]
+fn settings_search_filters_every_page(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut search = |q: &str| {
+        let values = fixture(true, props(), updates("current", "current"));
+        describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {{}}; this.setQuery({q:?});"))).unwrap()
+    };
+    let tree = search("");
+    assert!(tree.contains("st-search"), "{tree}");
+    assert!(!tree.contains("st-found-"), "no results with nothing typed: {tree}");
+
+    let tree = search("rounding");
+    assert!(tree.contains("st-found-grid") && tree.contains("st-cr-Nearest"), "{tree}");
+    assert!(tree.contains("cell_"), "the row's settings.json key: {tree}");
+    for hidden in ["st-found-themes", "st-found-alerts", "st-cw-", "st-font_ligatures", "Ligatures"] {
+        assert!(!tree.contains(hidden), "{hidden} shows: {tree}");
+    }
+
+    let tree = search("sound");
+    assert!(tree.contains("st-found-alerts") && tree.contains("st-sounds"), "{tree}");
+    assert!(!tree.contains("st-found-grid"), "{tree}");
+
+    let tree = search("qqqzzz");
+    assert!(tree.contains("st-none") && tree.contains("No settings match"), "{tree}");
+}
+
+/// The Window page's App icon row: a previewed tile per built-in, the
+/// person's outlined, and an image file shown as its path.
+#[gpui::test]
+fn app_icon_picker_outlines_the_pick(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("window");
+    for (person, picked) in [("{}", Some("classic")), (r#"{ app_icon: "mirage" }"#, Some("mirage")), (r#"{ app_icon: "theme" }"#, Some("theme")), (r#"{ app_icon: "~/mine.icns" }"#, None)] {
+        let values = fixture(true, p.clone(), updates("current", "current"));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, Some(&format!("this.load = async () => {{}}; this.person = {person};"))).unwrap();
+        assert!(tree.contains("App icon"), "{tree}");
+        let tiles: Vec<_> = tree.lines().filter(|l| l.contains("st-icon-") && !l.contains("st-icon-file")).collect();
+        assert_eq!(tiles.len(), 7, "{tiles:?}");
+        for name in ["classic", "theme", "midnight", "mirage", "glass", "phosphor", "graphite"] {
+            assert!(tree.contains(&format!("frame/settings/app-icons/{name}.png")), "{name} preview");
+        }
+        let outlined: Vec<_> = tiles.iter().filter(|l| !l.contains("#00000000")).collect();
+        match picked {
+            Some(name) => assert!(outlined.len() == 1 && outlined[0].contains(&format!("st-icon-{name}")), "{person}: {outlined:?}"),
+            None => assert!(outlined.is_empty() && tree.contains("Your file: ~/mine.icns"), "{person}: {outlined:?}"),
+        }
+    }
+}
+
+/// The Themes page's cards are a virtual list's rows: the page itself builds
+/// none, however many themes there are.
+#[gpui::test]
+fn theme_cards_are_rows_of_a_virtual_list(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["section"] = json!("themes");
     let mut values = fixture(true, p, updates("current", "current"));
     let theme = values["theme"].clone();
-    values.insert("themes".into(), json!([{ "name": long, "light": false, "colors": theme }]));
-    let mut settings = values["settings"].clone();
-    settings["theme_dark"] = json!(long);
-    values.insert("settings".into(), settings);
+    let names: Vec<String> = (0..40).map(|i| format!("dark-{i:02}")).collect();
+    values.insert("themes".into(), json!(names.iter().map(|n| json!({ "name": n, "light": false, "colors": theme })).collect::<Vec<_>>()));
     let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
-    let tile = tree.lines().find(|l| l.contains(&format!("st-t-{long}"))).unwrap();
-    assert!(tile.contains(":tooltip[Str(\"Catppuccin Macchiato\")]"), "the tooltip should show the full title-cased theme name: {tile}");
+    assert!(tree.contains("v_virtual_list \"st-themes\" ×8"), "40 themes in rows of five: {tree}");
+    assert!(!tree.contains("st-t-dark-"), "the page built a card: {tree}");
 }
 
 #[gpui::test]
@@ -1320,10 +1641,11 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let start = Instant::now();
     let staged = Staged::new();
-    for section in ["look", "alerts", "privacy", "updates"] {
+    for section in ["look", "fonts", "alerts", "privacy", "updates"] {
         let mut p = props();
         p["section"] = json!(section);
-        describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+        let tree = describe(cx, &staged, "frame/settings", true, p, updates("current", "current"), None).unwrap();
+        assert_eq!(tree.contains("text \"Terminal text\""), section == "fonts", "{section}: {tree}");
     }
     for app in ["source", "current", "ready"] {
         for core in ["current", "ready", "error", "managed", "updating"] {
@@ -1529,6 +1851,13 @@ fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
         let expected = if query == "settings" { "Settings" } else { "Nothing matches" };
         assert!(tree.contains(expected), "palette query {query}: {tree}");
     }
+    // A mod's palette action lists under the mod's name, found by its keywords too.
+    let mut values = fixture(true, props(), updates("current", "current"));
+    values.insert("modActions".into(), json!([{"mod":"broadcast","title":"Send to all terminals","command":"mod.open","args":{"name":"broadcast"},"keywords":"smart"}]));
+    for query in ["send to all", "smart"] {
+        let tree = describe_with_values(cx, &staged, "frame/palette", values.clone(), Some(&format!("this.query = {query:?};"))).unwrap();
+        assert!(tree.contains("Send") && tree.contains("broadcast"), "palette query {query}: {tree}");
+    }
     // Reviewed overlay contract table, not extracted from arbitrary JS call sites.
     let scenarios = [
         ("mods/menu", json!({"tab":"pane","target":{"pane":"p1","terminal":"t1"}})),
@@ -1679,6 +2008,1268 @@ fn status_bar_shows_the_real_palette_key(cx: &mut TestAppContext) {
     unbound.insert("keys".into(), json!([{"section":"global","keys":"ctrl-k","action":"app.help"}]));
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", unbound, None).unwrap();
     assert!(tree.contains("text \"commands\""), "unbound hint still offers commands without inventing a key: {tree}");
+}
+
+/// The pane headers put the automatic name after the person's and before the
+/// program's (which only shows at a bare shell when there's none).
+#[gpui::test]
+fn pane_headers_show_the_automatic_name_after_the_persons(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let shell = json!({"key":"shell", "name":"zsh", "icon":null, "tint":true, "tile":null, "color":null, "shell":true, "agent":false});
+    // What each shows without one: the shell's program name (its label, as its title is empty).
+    for (entry, fallback) in [("mods/pane", "zsh"), ("mods/terminals-pane", "zsh")] {
+        // A shell's title as Herdr gives it an automatic name: a folder, never empty.
+        let header = |name: Value, auto_name: Value, cx: &mut TestAppContext| {
+            let title = if auto_name.is_null() { "" } else { "~/src" };
+            let mut values = fixture(true, props(), updates("current", "current"));
+            values.insert("panes".into(), labelled(json!([{"pane":"p1","terminal":"t1","tab":"tab1","title":title,"name":name,"auto_name":auto_name,"session":null,"cwd":"/fixture/project","branch":null,"status":null,"app":null,"program":shell,"focused":true,"zoomed":false}])));
+            describe_with_values(cx, &staged, entry, values, None).unwrap()
+        };
+        let tree = header(Value::Null, json!("hazy-inlet"), cx);
+        assert!(tree.contains("\"hazy-inlet\"") && !tree.contains("\"~/src\""), "{entry}: the automatic name before the folder title: {tree}");
+        let tree = header(json!("build"), json!("hazy-inlet"), cx);
+        assert!(tree.contains("\"build\"") && !tree.contains("hazy-inlet"), "{entry}: the person's name first: {tree}");
+        let tree = header(Value::Null, Value::Null, cx);
+        assert!(!tree.contains("hazy-inlet") && tree.contains(&format!("\"{fallback}\"")), "{entry}: without one, as before: {tree}");
+    }
+}
+
+/// The pane header of a working agent, at the default `working_spinner` and
+/// without `pane_header_info`, is the header drawn before those settings
+/// existed, line for line (the ring), plus its right-click menu.
+#[gpui::test]
+fn pane_header_draws_the_ring_by_default_as_it_always_has(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = describe(cx, &staged, "mods/pane", true, json!({"pane":"p1","terminal":"t1"}), updates("current", "current"), None).unwrap();
+    assert_eq!(tree.trim_end(), r##"h_flex :id[Str("pane-head-p1")] .size_full .px[Number(10.0)] .gap[Number(8.0)] .items_center .bg[Str("#17191d")] .border_b[Number(1.0)] .border_color[Str("#34363a")] .text_size[Number(12.0)] :on_hover(fn) :on_click(fn) :on_mouse_down_right(fn)
+  div .flex_none .truncate .max_w[Number(260.0)] .font_medium .text_color[Str("#eeeeef")]
+    text "Pi"
+  div .flex_1 .truncate .text_color[Str("#7a7b7d")]
+    text "~/project"
+  svg "mods/workspace-chrome/spinner.svg" .size[Number(12.0)] .flex_none .text_color[Str("#e5c07b")] :spin[Number(900.0)]"##);
+}
+
+/// Every shipped mod that shows an agent at work draws the person's
+/// `working_spinner`: the ring unless it is set, else its frames, natively,
+/// in the terminal font and the working colour, in a box that keeps its width.
+#[gpui::test]
+fn agent_spinners_follow_the_working_spinner_setting(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let braille = r#":frames[Number(80.0), Str("⠋"), Str("⠙"), Str("⠹"), Str("⠸"), Str("⠼"), Str("⠴"), Str("⠦"), Str("⠧"), Str("⠇"), Str("⠏")]"#;
+    let working = crate::settings::theme()["working"].clone();
+    for (entry, p) in [("mods/pane", json!({"pane":"p1","terminal":"t1"})), ("mods/peek", json!({"terminal":"t1","overlay":"o1"})), ("mods/picker", props()), ("mods/tabs", props()), ("mods/agents", props())] {
+        let tree = describe(cx, &staged, entry, true, p.clone(), updates("current", "current"), None).unwrap();
+        assert!(tree.contains(r#"svg "mods/workspace-chrome/spinner.svg""#) && tree.contains(":spin[Number(900.0)]") && !tree.contains(":frames"), "{entry} draws the ring by default: {tree}");
+        let mut values = fixture(true, p, updates("current", "current"));
+        let settings = values.get_mut("settings").unwrap();
+        *settings = crate::settings::Settings::compose(&serde_json::from_value(json!({"working_spinner": "braille"})).unwrap(), &crate::layout::Look::default(), true).for_mods();
+        let font = settings["font_family"].as_str().unwrap().to_owned();
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(!tree.contains(":spin["), "{entry}: no ring with braille chosen: {tree}");
+        let spinner = tree.lines().skip_while(|l| !l.contains(":frames[")).take(2).collect::<Vec<_>>();
+        assert_eq!(spinner.len(), 2, "{entry} draws the frames: {tree}");
+        assert!(spinner[0].contains(braille), "{entry}: {}", spinner[0]);
+        for style in [".min_w[Number(12.0)]", ".flex_none", ".justify_center", &format!(".font_family[Str({font:?})]"), &format!(".text_color[Str({working:?})]")] {
+            assert!(spinner[0].contains(style), "{entry} spinner lacks {style}: {}", spinner[0]);
+        }
+        assert_eq!(spinner[1].trim(), r#"text "⠋""#, "{entry} starts on the first frame");
+    }
+}
+
+/// The Changes panel draws its diff as terminal text (`terminal_text()`), at
+/// the size that lands on the terminals' own under the panels' text scale
+/// (`settings().terminal_font`), in rows as tall as the terminals' line
+/// height makes theirs.
+#[gpui::test]
+fn changes_diff_follows_the_terminal_font(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(false, props(), updates("current", "current"));
+    let person = json!({"font": "Fixture Mono", "font_size": 15, "font_weight": 400, "line_height": 1.2, "ui_text_scale": 1.25, "ui_font_weight": 500});
+    values.insert(
+        "settings".into(),
+        crate::settings::Settings::compose(
+            &serde_json::from_value(person).unwrap(),
+            &crate::layout::Look::default(),
+            true,
+        )
+        .for_mods(),
+    );
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "mods/changes",
+        values,
+        Some(r#"this.setLines(["@@ -1 +1 @@", "+let x = 1;"]);"#),
+    )
+    .unwrap();
+    let diff = tree
+        .lines()
+        .find(|l| l.contains(".terminal_text"))
+        .unwrap_or_else(|| panic!("no terminal text: {tree}"));
+    // The virtual list's rows aren't described; the line box is the row's
+    // height over the text's, 24 px over 15 (12 at text scale 1.25).
+    for style in [".text_size[Number(12.0)]", ".line_height[Number(1.6)]"] {
+        assert!(diff.contains(style), "diff lacks {style}: {diff}");
+    }
+    assert!(
+        !diff.contains(".font_family[") && !diff.contains(".font_weight["),
+        "terminal_text() brings the family and weight: {diff}"
+    );
+    assert!(
+        tree.contains(r#"v_virtual_list "changes-diff" ×2"#),
+        "both diff lines are rows: {tree}"
+    );
+
+    // Builds without `terminal_font`: terminal text at the old 11 px, no line box.
+    let mut values = fixture(false, props(), updates("current", "current"));
+    let mut settings = crate::settings::Settings::default().for_mods();
+    settings.as_object_mut().unwrap().remove("terminal_font");
+    values.insert("settings".into(), settings);
+    let tree = describe_with_values(
+        cx,
+        &staged,
+        "mods/changes",
+        values,
+        Some(r#"this.setLines(["+x"]);"#),
+    )
+    .unwrap();
+    let diff = tree
+        .lines()
+        .find(|l| l.contains(".terminal_text"))
+        .unwrap_or_else(|| panic!("no terminal text: {tree}"));
+    assert!(
+        diff.contains(".text_size[Number(11.0)]") && !diff.contains(".line_height["),
+        "{diff}"
+    );
+}
+
+/// `terminal_text()` text takes the window's terminal look: its font under
+/// the element's own font styles, shaped with no weight shift (text measured
+/// when the root lays out too), and its glyph rendering, for the whole
+/// subtree; text beside it keeps the window's.
+#[test]
+fn terminal_text_takes_the_windows_terminal_look() {
+    use gpui::{ParentElement as _, Styled as _};
+    type Seen = Rc<RefCell<Vec<(gpui::Font, f32, (gpui::GlyphThicken, f32, bool))>>>;
+    struct Root(Seen);
+    impl gpui::Render for Root {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            window.set_font_weight_shift(100.);
+            window.set_glyph_thicken(gpui::GlyphThicken::Strength(192));
+            window.set_terminal_text(Some(gpui::TerminalText {
+                font: gpui::Font {
+                    family: "Fixture Mono".into(),
+                    features: crate::terminal::ligature_features(true),
+                    fallbacks: Some(gpui::FontFallbacks::from_fonts(vec!["Menlo".into()])),
+                    weight: gpui::FontWeight(350.),
+                    style: Default::default(),
+                },
+                thicken: gpui::GlyphThicken::Strength(30),
+                contrast: 0.3,
+                subpixel: true,
+            }));
+            let probe = |seen: Seen| {
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        seen.borrow_mut().push((
+                            window.text_style().font(),
+                            window.text_system().weight_shift(),
+                            window.glyph_look(),
+                        ))
+                    },
+                )
+                .size_full()
+            };
+            gpui::div()
+                .size_full()
+                .font_family("Panel Sans")
+                .child(
+                    gpui::div()
+                        .h(gpui::px(10.))
+                        .terminal_text()
+                        .child(gpui::div().size_full().child(probe(self.0.clone()))),
+                )
+                .child(
+                    gpui::div()
+                        .h(gpui::px(10.))
+                        .terminal_text()
+                        .font_weight(gpui::FontWeight(700.))
+                        .child(probe(self.0.clone())),
+                )
+                .child(gpui::div().h(gpui::px(10.)).child(probe(self.0.clone())))
+                .child(gpui::div().terminal_text().child("terminal"))
+                .child(gpui::div().child("panel"))
+        }
+    }
+    let text = std::sync::Arc::new(RecordingText::default());
+    let cx = &mut TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        text.clone(),
+    );
+    let seen: Seen = Default::default();
+    let window = cx.add_window(|_, _| Root(seen.clone()));
+    cx.run_until_parked();
+    let seen = seen.borrow().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    let terminal_look = (gpui::GlyphThicken::Strength(30), 0.3, true);
+    let (
+        (nested, nested_shift, nested_look),
+        (bold, bold_shift, bold_look),
+        (panel, panel_shift, panel_look),
+    ) = (&seen[0], &seen[1], &seen[2]);
+    assert_eq!(
+        (
+            nested.family.as_ref(),
+            nested.weight,
+            *nested_shift,
+            *nested_look
+        ),
+        ("Fixture Mono", gpui::FontWeight(350.), 0., terminal_look),
+        "a child of terminal text is terminal text"
+    );
+    assert_eq!(
+        nested
+            .fallbacks
+            .as_ref()
+            .map(|f| f.fallback_list().to_vec()),
+        Some(vec!["Menlo".to_string()])
+    );
+    assert_eq!(nested.features, crate::terminal::ligature_features(true));
+    assert_eq!(
+        (bold.family.as_ref(), bold.weight, *bold_shift, *bold_look),
+        ("Fixture Mono", gpui::FontWeight(700.), 0., terminal_look),
+        "the element's own weight wins"
+    );
+    assert_eq!(
+        (
+            panel.family.as_ref(),
+            panel.fallbacks.clone(),
+            *panel_shift,
+            panel_look.0
+        ),
+        ("Panel Sans", None, 100., gpui::GlyphThicken::Strength(192))
+    );
+    // The strings are measured when the root lays out, outside the scopes.
+    // The line wrapper resolves the unshifted font either way: the check that
+    // no terminal text shaped at 450 (350 + the shift) is the one that counts.
+    let shaped = text.fonts.lock().unwrap().clone();
+    assert!(
+        shaped
+            .iter()
+            .any(|f| f.family.as_ref() == "Fixture Mono" && f.weight == gpui::FontWeight(350.)),
+        "terminal text shapes unshifted: {shaped:?}"
+    );
+    assert!(
+        !shaped
+            .iter()
+            .any(|f| f.family.as_ref() == "Fixture Mono" && f.weight == gpui::FontWeight(450.)),
+        "{shaped:?}"
+    );
+    assert!(
+        shaped
+            .iter()
+            .any(|f| f.family.as_ref() == "Panel Sans" && f.weight == gpui::FontWeight(500.)),
+        "panel text keeps the shift: {shaped:?}"
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+/// A text system that gives each font it resolves its own id and records,
+/// for every glyph it is asked to raster, the font (as shaped, its weight
+/// shifted) and the thickening. Lines shape in their first run's font.
+#[derive(Default)]
+struct RecordingText {
+    fonts: std::sync::Mutex<Vec<gpui::Font>>,
+    glyphs: std::sync::Mutex<Vec<(gpui::FontId, gpui::GlyphThicken)>>,
+}
+
+impl gpui::PlatformTextSystem for RecordingText {
+    fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn all_font_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn font_id(&self, font: &gpui::Font) -> anyhow::Result<gpui::FontId> {
+        let mut fonts = self.fonts.lock().unwrap();
+        let index = fonts.iter().position(|f| f == font).unwrap_or_else(|| {
+            fonts.push(font.clone());
+            fonts.len() - 1
+        });
+        Ok(gpui::FontId(index))
+    }
+    fn font_metrics(&self, id: gpui::FontId) -> gpui::FontMetrics {
+        gpui::NoopTextSystem.font_metrics(id)
+    }
+    fn typographic_bounds(
+        &self,
+        id: gpui::FontId,
+        glyph: gpui::GlyphId,
+    ) -> anyhow::Result<gpui::Bounds<f32>> {
+        gpui::NoopTextSystem.typographic_bounds(id, glyph)
+    }
+    fn advance(&self, id: gpui::FontId, glyph: gpui::GlyphId) -> anyhow::Result<gpui::Size<f32>> {
+        gpui::NoopTextSystem.advance(id, glyph)
+    }
+    fn glyph_for_char(&self, id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        gpui::NoopTextSystem.glyph_for_char(id, ch)
+    }
+    fn glyph_raster_bounds(
+        &self,
+        params: &gpui::RenderGlyphParams,
+    ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
+        self.glyphs
+            .lock()
+            .unwrap()
+            .push((params.font_id, params.thicken));
+        Ok(Default::default())
+    }
+    fn rasterize_glyph(
+        &self,
+        params: &gpui::RenderGlyphParams,
+        bounds: gpui::Bounds<gpui::DevicePixels>,
+    ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+        gpui::NoopTextSystem.rasterize_glyph(params, bounds)
+    }
+    fn layout_line(
+        &self,
+        text: &str,
+        font_size: gpui::Pixels,
+        runs: &[gpui::FontRun],
+    ) -> gpui::LineLayout {
+        let mut layout = gpui::NoopTextSystem.layout_line(text, font_size, runs);
+        for run in &mut layout.runs {
+            run.font_id = runs.first().map_or(run.font_id, |r| r.font_id);
+        }
+        layout
+    }
+    fn recommended_rendering_mode(
+        &self,
+        id: gpui::FontId,
+        size: gpui::Pixels,
+    ) -> gpui::TextRenderingMode {
+        gpui::NoopTextSystem.recommended_rendering_mode(id, size)
+    }
+}
+
+/// The diff's glyphs draw as a terminal's: the terminals' family, unshifted
+/// weight, fallbacks, ligature features and `font_thicken` strength. The
+/// panel's own text beside it keeps the panels' look.
+#[test]
+fn changes_diff_draws_as_terminal_text() {
+    let text = std::sync::Arc::new(RecordingText::default());
+    let cx = &mut TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        None,
+        text.clone(),
+    );
+    cx.update(herdr_shell::init);
+    let original = crate::settings::get();
+    let person = json!({
+        "font": "Fixture Mono", "font_weight": 400, "font_fallbacks": ["ZedMono Nerd Font Mono", "AdwaitaMono Nerd Font Mono"], "font_ligatures": true,
+        "font_thicken": true, "font_thicken_strength": 30, "ui_font_thicken": true, "ui_font_thicken_strength": 192, "ui_font_weight": 500,
+    });
+    let settings = crate::settings::Settings::compose(
+        &serde_json::from_value(person).unwrap(),
+        &crate::layout::Look::default(),
+        true,
+    );
+    crate::settings::set(settings.clone());
+    let staged = Staged::new();
+    let mut values = fixture(false, props(), updates("current", "current"));
+    values.insert("settings".into(), settings.for_mods());
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store.json"))
+        .with_capabilities(
+            Capabilities::new()
+                .storage(true)
+                .read_roots([staged.0.clone()]),
+        )
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    let root = staged.wrapper(
+        "mods/changes",
+        r#"this.setLines(["@@ -1 +1 @@", "+let x = 1;"]);"#,
+    );
+    struct Panel(DescriptionSession);
+    impl gpui::Render for Panel {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            crate::window::set_text_look(window);
+            self.0.view()
+        }
+    }
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| {
+        Panel(DescriptionSession::load(runtime, root, policy, window, cx).unwrap())
+    });
+    let handle: gpui::AnyWindowHandle = window.into();
+    handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+
+    let fonts = text.fonts.lock().unwrap().clone();
+    let mut drawn: Vec<_> = text
+        .glyphs
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, thicken)| (id.0, *thicken))
+        .collect();
+    drawn.dedup();
+    let font = |id: usize| &fonts[id];
+    let (terminal, panel): (Vec<_>, Vec<_>) = drawn
+        .iter()
+        .partition(|(id, _)| font(*id).family.as_ref() == "Fixture Mono");
+    assert!(
+        !terminal.is_empty() && !panel.is_empty(),
+        "both the diff and the panel draw text: {fonts:?}"
+    );
+    for (id, thicken) in &terminal {
+        let f = font(*id);
+        assert_eq!(*thicken, gpui::GlyphThicken::Strength(30), "{f:?}");
+        assert_eq!(
+            f.fallbacks.as_ref().map(|f| f.fallback_list().to_vec()),
+            Some(vec![
+                "ZedMono Nerd Font Mono".to_string(),
+                "AdwaitaMono Nerd Font Mono".to_string()
+            ])
+        );
+        assert_eq!(f.features, crate::terminal::ligature_features(true));
+        assert_eq!(f.weight, gpui::FontWeight(400.), "no ui_font_weight shift");
+    }
+    for (id, thicken) in &panel {
+        let f = font(*id);
+        assert_eq!(
+            (*thicken, &f.fallbacks),
+            (gpui::GlyphThicken::Strength(192), &None),
+            "{f:?}"
+        );
+        assert_ne!(f.features, crate::terminal::ligature_features(true));
+        assert!(f.weight.0 > 400., "the panels' +100: {f:?}");
+    }
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    crate::settings::set((*original).clone());
+}
+
+/// Panes as the app publishes them: `label` and `session` filled in by the
+/// app's own resolver (pane_label.rs) from the other fields.
+fn labelled(mut panes: Value) -> Value {
+    for p in panes.as_array_mut().unwrap() {
+        let label = crate::pane_label::label(&crate::pane_label::Parts {
+            name: p["name"].as_str(), auto_name: p["auto_name"].as_str(), title: p["title"].as_str().unwrap_or_default(),
+            session: p["session"].as_str(), program: &p["program"], address: p["terminal"].as_str().unwrap_or_default(),
+        });
+        p["label"] = json!(label);
+    }
+    panes
+}
+
+fn texts(tree: &str) -> Vec<&str> {
+    tree.lines().filter_map(|l| l.trim().strip_prefix("text ")).collect()
+}
+
+/// The mods that name a pane read its `label`: with telling titles they draw
+/// what they drew from the title, byte for byte (the whole populated fixture
+/// was diffed when they moved to `label`; the names are pinned here), and a
+/// title that names nothing gives way to the session's name, else the program's.
+#[gpui::test]
+fn mods_name_panes_by_their_label(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let p2 = json!({"pane":"p2","terminal":"t2"});
+    let w1 = json!({"role":"window","pane":"p1"});
+    let w2 = json!({"role":"window","pane":"p2"});
+    let shown = |entry: &str, p: &Value, values: Option<BTreeMap<String, Value>>, cx: &mut TestAppContext| {
+        let values = values.unwrap_or_else(|| fixture(true, p.clone(), updates("current", "current")));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        texts(&tree).into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let telling: [(&str, &Value, &[&str]); 6] = [
+        ("mods/agents", &props(), &["\"Agents\"", "\"Done\"", "\"1\"", "\"Remote\"", "\"· Remote task\"", "\"<1m\"", "\"Working\"", "\"1\"", "\"Local\"", "\"· Build\"", "\"<1m\""]),
+        ("mods/pane", &p2, &["\"Pi\"", "\"/remote/project\""]),
+        ("mods/terminals-pane", &props(), &["\"Build\"", "\"~/project\""]),
+        ("mods/terminals-pane", &p2, &["\"Remote task\"", "\"/remote/project\""]),
+        ("mods/win98", &w1, &["\"Pi - Build\""]),
+        ("mods/win98", &w2, &["\"Pi - Remote task\""]),
+    ];
+    for (entry, p, want) in telling {
+        assert_eq!(shown(entry, p, None, cx), want, "{entry} {p}");
+    }
+
+    // Claude Code's prompt left in Neovim's title: the session names the agent.
+    let nvim = "claude-prompt-9acc2eb1-37f2-4d7e-9c1a-5b6f0e2d8a11.md + (/private/tmp/claude-501) - Nvim";
+    let throwaway = |p: &Value, session: Value| {
+        let mut values = fixture(true, p.clone(), updates("current", "current"));
+        let mut panes = values["panes"].clone();
+        panes[1]["title"] = json!(nvim);
+        panes[1]["session"] = session;
+        let panes = labelled(panes);
+        let mut agents = values["agents"].clone();
+        agents[1]["title"] = json!(nvim);
+        agents[1]["label"] = panes[1]["label"].clone();
+        values.insert("panes".into(), panes);
+        values.insert("agents".into(), agents);
+        values
+    };
+    let named = |p: &Value| Some(throwaway(p, json!("vendor-insights")));
+    assert!(shown("mods/agents", &props(), named(&props()), cx).contains(&"\"· vendor-insights\"".to_owned()));
+    assert_eq!(shown("mods/terminals-pane", &p2, named(&p2), cx)[0], "\"vendor-insights\"");
+    assert_eq!(shown("mods/win98", &w2, named(&w2), cx), ["\"Pi - vendor-insights\""]);
+    assert_eq!(shown("mods/pane", &p2, named(&p2), cx)[0], "\"Pi\"", "an unnamed agent's header shows its program");
+    // No session: the program's name, which the agents panel never shows as the tab.
+    let unnamed = |p: &Value| Some(throwaway(p, Value::Null));
+    assert!(shown("mods/agents", &props(), unnamed(&props()), cx).contains(&"\"· Done\"".to_owned()));
+    assert_eq!(shown("mods/terminals-pane", &p2, unnamed(&p2), cx)[0], "\"Pi\"");
+    assert_eq!(shown("mods/win98", &w2, unnamed(&w2), cx), [r#""Pi - C:\\remote\\project""#]);
+
+    // A status glyph or a bracket before a telling title is shown as before.
+    for title in ["\u{2713} build passed", "[3/5] Building crates"] {
+        let titled = |p: &Value| {
+            let mut values = fixture(true, p.clone(), updates("current", "current"));
+            let mut panes = values["panes"].clone();
+            panes[1]["title"] = json!(title);
+            values.insert("panes".into(), labelled(panes));
+            Some(values)
+        };
+        assert_eq!(shown("mods/terminals-pane", &p2, titled(&p2), cx)[0], format!("{title:?}"));
+        assert_eq!(shown("mods/win98", &w2, titled(&w2), cx), [format!("\"Pi - {title}\"")]);
+    }
+
+    // A program that is neither an agent nor a shell: the header shows its label.
+    let neovim = json!({"key":"nvim", "name":"Neovim", "icon":null, "tint":true, "tile":null, "color":null, "shell":false, "agent":false});
+    let editor = |title: &str, cx: &mut TestAppContext| {
+        let mut values = fixture(true, p2.clone(), updates("current", "current"));
+        let mut panes = values["panes"].clone();
+        panes[1]["title"] = json!(title);
+        panes[1]["program"] = neovim.clone();
+        values.insert("panes".into(), labelled(panes));
+        shown("mods/pane", &p2, Some(values), cx)[0].clone()
+    };
+    assert_eq!(editor("Fix nvim config", cx), "\"Fix nvim config\"");
+    assert_eq!(editor(nvim, cx), "\"Neovim\"");
+}
+
+/// The pane menu's copy group: Copy only over a selection, Copy last output
+/// only with a finished command's marked output, Copy path only with a known
+/// folder, Copy all and Paste always, all above Split.
+#[gpui::test]
+fn pane_menu_copy_items(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let labels = |target: Value, cx: &mut TestAppContext| {
+        let mut p = props();
+        p["target"] = target;
+        let tree = describe(cx, &staged, "mods/menu", true, p, updates("current", "current"), None).unwrap();
+        texts(&tree).into_iter().filter(|t| !t.is_empty() && *t != "\"\"").map(str::to_owned).collect::<Vec<_>>()
+    };
+    let all = labels(json!({"pane":"p1","terminal":"t1","selected":true,"cwd":"/fixture/project"}), cx);
+    assert_eq!(all[..6], ["\"Copy\"", "\"Copy all\"", "\"Paste\"", "\"Copy path\"", "\"Rename\"", "\"Split right\""], "{all:?}");
+    let bare = labels(json!({"pane":"p1","terminal":"t1","selected":false,"cwd":null,"last_output":false}), cx);
+    assert_eq!(bare[..4], ["\"Copy all\"", "\"Paste\"", "\"Rename\"", "\"Split right\""], "{bare:?}");
+    // A finished command's output the shell marked (OSC 133): next to Copy.
+    let output = labels(json!({"pane":"p1","terminal":"t1","selected":true,"cwd":"/fixture/project","last_output":true}), cx);
+    assert_eq!(output[..6], ["\"Copy\"", "\"Copy last output\"", "\"Copy all\"", "\"Paste\"", "\"Copy path\"", "\"Rename\""], "{output:?}");
+    let alone = labels(json!({"pane":"p1","terminal":"t1","selected":false,"cwd":null,"last_output":true}), cx);
+    assert_eq!(alone[..3], ["\"Copy last output\"", "\"Copy all\"", "\"Paste\""], "{alone:?}");
+    // No such terminal: nothing to copy from.
+    let gone = labels(json!({"pane":"p1","terminal":"t9","selected":true,"cwd":"/x","last_output":true}), cx);
+    assert!(!gone.iter().any(|t| t.contains("Copy") || t.contains("Paste")), "{gone:?}");
+}
+
+/// The populated fixture with what the app publishes for icons: `icon` and
+/// `own_icon` on every pane and tab, `icon` on every agent.
+fn with_icons(values: &mut BTreeMap<String, Value>, pane: (Value, Value), tab: (Value, Value)) {
+    for p in values.get_mut("panes").unwrap().as_array_mut().unwrap() {
+        p["icon"] = pane.0.clone();
+        p["own_icon"] = pane.1.clone();
+    }
+    for a in values.get_mut("agents").unwrap().as_array_mut().unwrap() {
+        a["icon"] = pane.0.clone();
+    }
+    for s in values.get_mut("spaces").unwrap().as_array_mut().unwrap() {
+        for c in s["tabs"].as_array_mut().unwrap() {
+            c["icon"] = tab.0.clone();
+            c["own_icon"] = tab.1.clone();
+        }
+    }
+}
+
+/// Letter mode with nothing chosen publishes null icons: every shipped mod
+/// draws exactly what it drew before the fields existed.
+#[gpui::test]
+fn null_icons_draw_every_shipped_mod_as_before(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut count = 0;
+    for entry in staged.entries() {
+        let before = describe(cx, &staged, &entry, true, props(), updates("current", "current"), None).unwrap();
+        let mut values = fixture(true, props(), updates("current", "current"));
+        with_icons(&mut values, (Value::Null, Value::Null), (Value::Null, Value::Null));
+        let after = describe_with_values(cx, &staged, &entry, values, None).unwrap();
+        // Focus and scroll handles and native elements are numbered per window.
+        let handles = regex::Regex::new(r"(:track_(?:focus|scroll)\[Number\(| #)[0-9]+").unwrap();
+        let same = |tree: &str| handles.replace_all(tree, "${1}N").into_owned();
+        let (before, after) = (same(&before), same(&after));
+        let differ = before.lines().zip(after.lines()).find(|(a, b)| a != b);
+        assert_eq!(before, after, "{entry}: first difference {differ:?}");
+        count += 1;
+    }
+    assert!(count > 20, "{count} entries");
+}
+
+/// A pane's and a tab's own icon: the pane header and the tab bar draw its
+/// glyph in the Nerd Font, an emoji or a letter, in place of the program's.
+#[gpui::test]
+fn pane_header_and_tabs_draw_an_icon_in_place_of_the_programs(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let font = r#".font_family[Str("Symbols Nerd Font")]"#;
+    for (entry, p) in [("mods/pane", json!({"pane":"p1","terminal":"t1"})), ("mods/tabs", props())] {
+        for (icon, text, glyph) in [(json!({"kind":"glyph","text":"\u{f0073}"}), "\u{f0073}", true), (json!({"kind":"emoji","text":"🌾"}), "🌾", false), (json!({"kind":"letter","text":"B"}), "B", false)] {
+            let mut values = fixture(true, p.clone(), updates("current", "current"));
+            with_icons(&mut values, (icon.clone(), Value::Null), (icon.clone(), Value::Null));
+            values.get_mut("panes").unwrap()[0]["program"]["icon"] = json!("icons/pi.svg");
+            let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+            let line = tree.lines().position(|l| l.trim() == format!("text {text:?}")).unwrap_or_else(|| panic!("{entry} {icon}: {tree}"));
+            let parent = tree.lines().nth(line - 1).unwrap();
+            assert_eq!(parent.contains(font), glyph, "{entry} {icon}: {parent}");
+            assert!(parent.contains(".flex_none") && parent.contains(".text_size[Number(13.0)]"), "{entry}: {parent}");
+            assert!(!tree.contains("icons/pi.svg"), "{entry} {icon}: not the program's as well: {tree}");
+        }
+    }
+}
+
+/// Change icon… in the pane and tab menus (the pane's also where the program
+/// takes right-clicks: Shift+right-click opens it), and Clear icon only while
+/// one is chosen.
+#[gpui::test]
+fn pane_and_tab_menus_offer_change_and_clear_icon(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let items = |p: Value, own: Value, to_program: bool, cx: &mut TestAppContext| {
+        let mut values = fixture(true, p, updates("current", "current"));
+        with_icons(&mut values, (Value::Null, own.clone()), (Value::Null, own));
+        if to_program {
+            values.get_mut("terminals").unwrap()[0]["labels"] = json!({"herdr.right-click": "program"});
+        }
+        let tree = describe_with_values(cx, &staged, "mods/menu", values, None).unwrap();
+        // Items only (each in its `flex_1` label), not the key hints beside them.
+        let lines: Vec<&str> = tree.lines().collect();
+        lines.windows(2).filter(|w| w[0].trim() == "div .flex_1").filter_map(|w| w[1].trim().strip_prefix("text ")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let pane = json!({"tab":"pane","target":{"pane":"p1","terminal":"t1"}});
+    let tab = json!({"tab":"tab","target":{"id":"tab1","space":"s1"}});
+    let own = json!({"kind":"emoji","value":"🌾"});
+    for (p, after) in [(&pane, "\"Zoom\""), (&tab, "\"Rename\"")] {
+        let none = items(p.clone(), Value::Null, false, cx);
+        let at = none.iter().position(|t| t == after).unwrap();
+        assert_eq!(none[at + 1], "\"Change icon…\"", "{none:?}");
+        assert!(!none.iter().any(|t| t == "\"Clear icon\""), "{none:?}");
+        let chosen = items(p.clone(), own.clone(), false, cx);
+        assert_eq!(chosen[at + 1..at + 3], ["\"Change icon…\"", "\"Clear icon\""], "{chosen:?}");
+    }
+    assert!(items(pane.clone(), Value::Null, true, cx).iter().any(|t| t == "\"Change icon…\""), "the Shift+right-click menu has it too");
+    let tiled = items(pane.clone(), Value::Null, false, cx);
+    assert_eq!(tiled[tiled.iter().position(|t| t == "\"Change icon…\"").unwrap() + 1], "\"Float pane\"", "a tiled pane can float: {tiled:?}");
+    // A terminal block outside a tab has no pane to give an icon.
+    assert!(!items(json!({"tab":"pane","target":{"pane":"block","terminal":"t1"}}), Value::Null, false, cx).iter().any(|t| t.contains("icon")));
+    let space = items(json!({"tab":"space","target":{"id":"s1"}}), own, false, cx);
+    assert!(!space.iter().any(|t| t.contains("icon")), "spaces have their own: {space:?}");
+}
+
+/// Spaces on this machine besides the fixture's: Docs (two tabs) and Ops.
+fn with_more_local_spaces(values: &mut BTreeMap<String, Value>) {
+    let tab = |id: &str, name: &str, index: u64| json!({"id":id,"index":index,"name":name,"active":index == 1,"status":null,"panes":1,"zoomed":false,"settled":false,"settled_at":null,"changed_at":null,"working_since":null});
+    let spaces = values.get_mut("spaces").unwrap().as_array_mut().unwrap();
+    spaces.push(json!({"id":"s3","index":3,"name":"Docs","folder":"/fixture/docs","machine":null,"branch":null,"active":false,"status":null,"tabs":[tab("tab3", "Write", 1), tab("tab4", "", 2)]}));
+    spaces.push(json!({"id":"s4","index":4,"name":"Ops","folder":"/fixture/ops","machine":null,"branch":null,"active":false,"status":null,"tabs":[tab("tab5", "Logs", 1)]}));
+}
+
+/// Move to space… in a tab's menu, right after the moves within its space,
+/// only when the tab's machine has another space: the fixture's other space is
+/// on another machine, and a tab's terminals stay on their own.
+#[gpui::test]
+fn tab_menu_offers_move_to_space_only_with_another_space_on_its_machine(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let items = |id: &str, more: bool, cx: &mut TestAppContext| {
+        let mut values = fixture(true, json!({"tab":"tab","target":{"id":id,"space":"s1"}}), updates("current", "current"));
+        if more {
+            with_more_local_spaces(&mut values);
+        }
+        let tree = describe_with_values(cx, &staged, "mods/menu", values, None).unwrap();
+        let lines: Vec<&str> = tree.lines().collect();
+        let labels = lines.windows(2).filter(|w| w[0].trim() == "div .flex_1").filter_map(|w| w[1].trim().strip_prefix("text ")).map(|t| t.trim_matches('"').to_owned()).collect::<Vec<_>>();
+        (labels, tree)
+    };
+    let (alone, _) = items("tab1", false, cx);
+    assert!(!alone.iter().any(|t| t == "Move to space…"), "{alone:?}");
+    let (local, tree) = items("tab1", true, cx);
+    assert_eq!(local[..3], ["Rename", "Move to space…", "Change icon…"], "{local:?}");
+    assert!(tree.contains("mods/workspace-chrome/layers.svg"), "{tree}");
+    let (second, _) = items("tab4", true, cx);
+    assert_eq!(second[..4], ["Rename", "Move left", "Move to space…", "Change icon…"], "{second:?}");
+    let (remote, _) = items("tab2", true, cx);
+    assert!(!remote.iter().any(|t| t == "Move to space…"), "the remote space is alone on its machine: {remote:?}");
+}
+
+/// The tab-move picker: the other spaces of the tab's machine, numbered, with
+/// their tab counts; a search keeps the matching ones; none to go to says so.
+#[gpui::test]
+fn tab_move_picker_lists_the_other_spaces_of_the_tabs_machine(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = |more: bool, setup: Option<&str>, cx: &mut TestAppContext| {
+        let mut values = fixture(true, json!({"id":"tab1","overlay":"o1"}), updates("current", "current"));
+        if more {
+            with_more_local_spaces(&mut values);
+        }
+        describe_with_values(cx, &staged, "mods/tab-move", values, setup).unwrap()
+    };
+    let all = tree(true, None, cx);
+    for text in ["Move Build to a space", "Docs", "2 tabs", "Ops", "1 tab", "Type to search spaces", "1-9 or Enter moves it there · / or type to search · Esc closes"] {
+        assert!(all.contains(&format!("text {text:?}")), "{text}: {all}");
+    }
+    assert!(!all.contains("text \"Local\"") && !all.contains("text \"Remote\""), "not its own space, nor another machine's: {all}");
+    let found = tree(true, Some("this.search(\"op\");"), cx);
+    assert!(found.contains("text \"Ops\"") && !found.contains("text \"Docs\""), "{found}");
+    assert!(found.contains("text \"op▏\""), "the query shows: {found}");
+    let none = tree(false, None, cx);
+    assert!(none.contains("text \"No other space on this machine.\""), "{none}");
+}
+
+/// Mods' terminal menu items: after Herdr's own, before Close pane, one group
+/// per mod under a divider, each with its `when` and its target.
+#[gpui::test]
+fn pane_menu_lists_mods_items_in_groups(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = |target: Value, cx: &mut TestAppContext| {
+        let mut values = fixture(true, json!({"tab":"pane","target":target}), updates("current", "current"));
+        values.insert("menuItems".into(), json!([
+            {"mod":"mover","title":"Move to…","command":"mod.open","args":{"name":"mover"},"when":"pane","icon":"mods/mover/move.svg","fill":["props"]},
+            {"mod":"mover","title":"Split under","command":"pane.split","args":{"direction":"down"},"when":null,"icon":null,"fill":["pane"]},
+            {"mod":"grab","title":"Grab selection","command":"terminal.copy","args":{},"when":"selected","icon":null,"fill":["terminal"]},
+            {"mod":"grab","title":"Open folder","command":"terminal.copy_path","args":{},"when":"cwd","icon":null,"fill":["terminal"]},
+            {"mod":"grab","title":"Zoom it","command":"pane.zoom","args":{},"when":"cwd","icon":null,"fill":["pane"]},
+        ]));
+        describe_with_values(cx, &staged, "mods/menu", values, None).unwrap()
+    };
+    let labels = |tree: &str| {
+        let lines: Vec<&str> = tree.lines().collect();
+        lines.windows(2).filter(|w| w[0].trim() == "div .flex_1").filter_map(|w| w[1].trim().strip_prefix("text ")).map(|t| t.trim_matches('"').to_owned()).collect::<Vec<_>>()
+    };
+    let all = tree(json!({"pane":"p1","terminal":"t1","selected":true,"cwd":"/fixture/project"}), cx);
+    let items = labels(&all);
+    let at = items.iter().position(|t| t == "Move to…").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(items[at..], ["Move to…", "Split under", "Grab selection", "Open folder", "Zoom it", "Close pane"], "{items:?}");
+    assert!(all.contains("mods/mover/move.svg"), "a mod's own icon: {all}");
+    // A divider (a 1 px rule) before each mod's group and before Close pane.
+    let rules = all.matches(".h[Number(1.0)]").count();
+    let bare = tree(json!({"pane":"p1","terminal":"t1"}), cx);
+    assert_eq!(labels(&bare)[labels(&bare).len() - 3..], ["Move to…", "Split under", "Close pane"], "no selection, no folder: {bare}");
+    assert_eq!(rules, bare.matches(".h[Number(1.0)]").count() + 1, "one group fewer, one divider fewer");
+    let block = labels(&tree(json!({"pane":"block","terminal":"t1","selected":true}), cx));
+    assert!(block.contains(&"Grab selection".into()) && !block.iter().any(|t| t == "Move to…" || t == "Split under"), "a terminal outside a tab has no pane: {block:?}");
+}
+
+/// A pane menu taller than its popup: the items scroll within `props.height`,
+/// Close pane stays pinned below them, and the keyboard's selection scrolls
+/// into view.
+#[gpui::test]
+fn a_long_pane_menu_scrolls_and_keeps_close_pane_in_reach(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let tree = |setup: Option<&str>, cx: &mut TestAppContext| {
+        let target = json!({"pane":"p1","terminal":"t1","selected":true,"cwd":"/fixture/project","last_output":true});
+        let mut values = fixture(true, json!({"tab":"pane","target":target,"height":420.0,"overlay":"o1"}), updates("current", "current"));
+        values.insert("menuItems".into(), json!([
+            {"mod":"mover","title":"Move to…","command":"mod.open","args":{"name":"mover"},"when":"pane","icon":null,"fill":["props"]},
+            {"mod":"grab","title":"Zoom it","command":"pane.zoom","args":{},"when":null,"icon":null,"fill":["pane"]},
+        ]));
+        describe_with_values(cx, &staged, "mods/menu", values, setup).unwrap()
+    };
+    // The scrolled part: the lines under `menu-body`, indented deeper than it.
+    let body = |tree: &str| -> (Vec<String>, Vec<String>) {
+        let lines: Vec<&str> = tree.lines().collect();
+        let at = lines.iter().position(|l| l.contains("menu-body")).unwrap_or_else(|| panic!("14 rows overflow 420 px: {tree}"));
+        let indent = |l: &str| l.len() - l.trim_start().len();
+        let end = lines[at + 1..].iter().position(|l| indent(l) <= indent(lines[at])).map_or(lines.len(), |n| at + 1 + n);
+        (lines[at..end].iter().map(|l| l.to_string()).collect(), lines[end..].iter().map(|l| l.to_string()).collect())
+    };
+    let offset = |inside: &[String]| -> f64 {
+        let l = inside.iter().find(|l| l.contains(".top[Number(")).expect("the list is placed by its scroll");
+        let n = &l[l.find(".top[Number(").unwrap() + 12..];
+        n[..n.find(')').unwrap()].parse().unwrap()
+    };
+    let first = tree(None, cx);
+    let (inside, after) = body(&first);
+    assert!(inside.iter().any(|l| l.contains("\"Zoom it\"")) && !inside.iter().any(|l| l.contains("\"Close pane\"")), "{first}");
+    assert!(after.iter().any(|l| l.contains("\"Close pane\"")), "Close pane pinned below the scrolled items: {first}");
+    assert!(inside[0].contains(".h[Number(370.0)]"), "420 less padding and the pinned row with its rule: {}", inside[0]);
+    assert_eq!(offset(&inside), 0.0);
+    // Selected by the keyboard, the last scrolled item comes into view.
+    let moved = tree(Some("this.at = 12; this.follow = true;"), cx);
+    let (inside, _) = body(&moved);
+    assert!(offset(&inside) < -50.0, "{moved}");
+}
+
+/// The picker: Suggested first, its tiles a virtual grid's rows; the chosen
+/// one shown and Clear icon only while one is chosen; a pane's or a tab's.
+#[gpui::test]
+fn icon_picker_shows_the_sets_and_the_choice(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let picker = |p: Value, own: Value, cx: &mut TestAppContext| {
+        let mut values = fixture(true, p, updates("current", "current"));
+        let icon = if own.is_null() { Value::Null } else { json!({"kind": own["kind"], "text": own["value"]}) };
+        with_icons(&mut values, (icon.clone(), own.clone()), (icon, own));
+        describe_with_values(cx, &staged, "mods/icon-picker", values, None).unwrap()
+    };
+    let rocket = json!({"kind":"glyph","value":"\u{f135}"});
+    let tree = picker(json!({"pane":"p1","overlay":"o1"}), Value::Null, cx);
+    assert!(tree.contains("\"Icon for Build\"") && tree.contains("\"Automatic\"") && !tree.contains("Clear icon"), "{tree}");
+    assert!(tree.contains("v_virtual_list \"icon-grid\" ×14"), "Suggested first: 60 glyphs and 60 emoji in rows of ten, two headings: {tree}");
+    assert!(!tree.contains("icon-glyph-") && !tree.contains("icon-emoji-"), "the page built a tile: {tree}");
+    assert!(tree.contains("\"its program's\""), "{tree}");
+    let tree = picker(json!({"pane":"p1","overlay":"o1"}), rocket.clone(), cx);
+    assert!(tree.contains("\"Chosen\"") && tree.contains("\"Clear icon\""), "{tree}");
+    let emoji = json!({"kind":"emoji","value":"🐙"});
+    let tree = picker(json!({"tab_id":"tab1","overlay":"o1"}), emoji, cx);
+    assert!(tree.contains("\"Icon for Build\"") && tree.contains("v_virtual_list \"icon-grid\" ×14"), "a tab, on Suggested too: {tree}");
+    // A tab's letter is the one Herdr works out (its focused pane's label when unnamed).
+    let mut values = fixture(true, json!({"tab_id":"tab1","overlay":"o1"}), updates("current", "current"));
+    let letter = json!({"kind":"letter"});
+    with_icons(&mut values, (Value::Null, Value::Null), (json!({"kind":"letter","text":"Z"}), letter));
+    values.get_mut("spaces").unwrap()[0]["tabs"][0]["letter"] = json!("Z");
+    let tree = describe_with_values(cx, &staged, "mods/icon-picker", values, None).unwrap();
+    let tile = tree.lines().skip_while(|l| !l.contains("\"icon-letter\"")).nth(2).unwrap_or_default();
+    assert_eq!(tile.trim(), "text \"Z\"", "{tree}");
+    let tree = picker(json!({"tab_id":"gone","overlay":"o1"}), Value::Null, cx);
+    assert!(tree.contains("That pane or tab is gone."), "{tree}");
+}
+
+/// The agent pane's info as `publish` gives it, on the populated fixture's working pane.
+fn with_header_info(values: &mut BTreeMap<String, Value>, info: Value) {
+    for p in values.get_mut("panes").unwrap().as_array_mut().unwrap() {
+        p["header_info"] = info.clone();
+    }
+}
+
+/// `pane_header_info` unset: panes carry `header_info: null`, and every
+/// shipped mod draws what it drew without the field, byte for byte.
+#[gpui::test]
+fn null_header_info_draws_every_shipped_mod_as_before(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let handles = regex::Regex::new(r"(:track_(?:focus|scroll)\[Number\(| #)[0-9]+").unwrap();
+    let same = |tree: &str| handles.replace_all(tree, "${1}N").into_owned();
+    for entry in staged.entries() {
+        let before = describe(cx, &staged, &entry, true, props(), updates("current", "current"), None).unwrap();
+        let mut values = fixture(true, props(), updates("current", "current"));
+        with_header_info(&mut values, Value::Null);
+        let after = describe_with_values(cx, &staged, &entry, values, None).unwrap();
+        assert_eq!(same(&before), same(&after), "{entry}");
+    }
+}
+
+/// The shipped pane header with info, at a width (`this.width`, from
+/// `on_size_change`) and hovered or not: the name keeps its width, segments go
+/// from the right with a waiting ask last, the last one left truncates, the
+/// whole line is the tooltip, and the hover buttons keep their room.
+#[gpui::test]
+fn pane_header_fits_its_info_beside_the_name_and_buttons(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let info = crate::header_info::Template::parse("{ask} · {branch}{ahead}{behind}{dirty} · {state} {elapsed}").resolve(&crate::header_info::Values::sample()).unwrap();
+    let header = |width: f64, hovered: bool, cx: &mut TestAppContext| {
+        let mut values = fixture(true, json!({"pane":"p1","terminal":"t1"}), updates("current", "current"));
+        with_header_info(&mut values, json!(info));
+        describe_with_values(cx, &staged, "mods/pane", values, Some(&format!("this.width = {width}; this.hovered = {hovered};"))).unwrap()
+    };
+    let shown = |tree: &str| -> Vec<String> {
+        let mut lines = tree.lines().skip_while(|l| !l.contains("pane-info-p1"));
+        let Some(head) = lines.next() else { return vec![] };
+        let depth = head.len() - head.trim_start().len();
+        lines.take_while(|l| l.len() - l.trim_start().len() > depth).filter_map(|l| l.trim().strip_prefix("text ")).map(|t| t.trim_matches('"').to_owned()).collect()
+    };
+    let title = r#"div .flex_none .truncate .max_w[Number(260.0)] .font_medium"#;
+    // The name ("Pi", 14 px), the ring (12), padding and gaps take 66 px; the
+    // segments 130, 210 or 297 (a separator 15: its mark and 4 px either side); the five buttons 140.
+    let all = header(400.0, false, cx);
+    assert_eq!(shown(&all), ["approve Bash: make", "·", "main ↑2 *", "·", "blocked 3m"], "room for all: {all}");
+    assert!(all.contains(":tooltip[Str(\"approve Bash: make · main ↑2 * · blocked 3m\")]"), "the whole line in the tooltip: {all}");
+    // Even gaps: each separator is its mark alone, padded the same either side,
+    // in the folder's colour and size (it sets neither size nor font).
+    let dim = crate::settings::theme()["dim"].clone();
+    // The padding fit measures (Rust's SEP_PAD) is the padding the mod draws.
+    let sep = format!("div .flex_none .px[Number({:?})] .text_color[Str({dim:?})]", crate::header_info::SEP_PAD as f64);
+    let seps: Vec<&str> = all.lines().filter(|l| l.trim() == sep).collect();
+    assert_eq!(seps.len(), 2, "both separators padded alike: {all}");
+    let folder = format!("div .flex_1 .truncate .text_color[Str({dim:?})]");
+    assert!(all.contains(&folder), "the folder in the same colour: {all}");
+    let mut from_info = all.lines().skip_while(|l| !l.contains("pane-info-p1"));
+    let head = from_info.next().unwrap();
+    let depth = head.len() - head.trim_start().len();
+    let info_lines: Vec<&str> = std::iter::once(head).chain(from_info.take_while(|l| l.len() - l.trim_start().len() > depth)).collect();
+    assert!(!info_lines.iter().any(|l| l.contains(".text_size[") || l.contains(".font_family[")), "the info takes the header's size and font, as the folder does: {all}");
+    assert!(all.contains(&format!(".text_color[Str({:?})]", crate::settings::theme()["blocked"].clone())), "the ask in the blocked colour: {all}");
+    assert!(all.contains(title) && all.contains("text \"Pi\""), "the name as without info: {all}");
+    assert!(all.contains(":on_size_change(fn)"), "it watches its width only with info: {all}");
+
+    let hovered = header(428.0, true, cx);
+    assert_eq!(hovered.matches("svg \"mods/pane/").count(), 5, "the buttons: {hovered}");
+    assert_eq!(shown(&header(410.0, true, cx)), ["approve Bash: make"], "the buttons' room is all five's (four would leave two segments room)");
+    assert_eq!(shown(&hovered), ["approve Bash: make", "·", "main ↑2 *"], "hovered: a segment goes, from the right: {hovered}");
+    assert!(hovered.contains(title) && hovered.contains("text \"Pi\""), "the name stays: {hovered}");
+
+    let lone = header(248.0, true, cx);
+    assert_eq!(shown(&lone), ["approve Bash: make"], "the ask goes last: {lone}");
+    let last = lone.lines().skip_while(|l| !l.contains("pane-info-p1")).nth(1).unwrap();
+    assert!(last.contains(".min_w[Number(0.0)] .truncate"), "the lone segment ends in an ellipsis: {last}");
+
+    let gone = header(150.0, true, cx);
+    assert!(!gone.contains("pane-info-p1") && gone.contains("text \"Pi\"") && gone.matches("svg \"mods/pane/").count() == 5, "too narrow: no info, name and buttons stay: {gone}");
+}
+
+/// The pane header's float button: Float on a tiled pane, Dock on a floating
+/// one, each its own icon and tooltip, beside split and before zoom.
+#[gpui::test]
+fn pane_header_floats_and_docks_its_pane(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let header = |floating: Value, cx: &mut TestAppContext| {
+        let mut values = fixture(true, json!({"pane":"p1","terminal":"t1"}), updates("current", "current"));
+        for p in values.get_mut("panes").unwrap().as_array_mut().unwrap() {
+            p["floating"] = floating.clone();
+        }
+        describe_with_values(cx, &staged, "mods/pane", values, Some("this.hovered = true;")).unwrap()
+    };
+    let button = |tree: &str| -> Vec<String> {
+        let mut lines = tree.lines().skip_while(|l| !l.contains("ph-f-p1"));
+        let head = lines.next().unwrap_or_else(|| panic!("no float button: {tree}")).trim().to_owned();
+        vec![head, lines.next().unwrap().trim().to_owned()]
+    };
+    let tiled = header(Value::Null, cx);
+    let [head, icon] = button(&tiled).try_into().unwrap();
+    assert!(head.contains(":tooltip[Str(\"Float\")]") && icon.contains("svg \"mods/pane/float.svg\""), "{head} {icon}");
+    let floating = header(json!({"rect":[0.2,0.2,0.6,0.6],"z":0,"hidden":false}), cx);
+    let [head, icon] = button(&floating).try_into().unwrap();
+    assert!(head.contains(":tooltip[Str(\"Dock\")]") && icon.contains("svg \"mods/pane/dock.svg\""), "{head} {icon}");
+    let order: Vec<&str> = tiled.lines().filter_map(|l| l.trim().strip_prefix("svg \"mods/pane/")?.split('"').next()).collect();
+    assert_eq!(order, ["split-right.svg", "split-down.svg", "float.svg", "zoom.svg", "close.svg"], "{tiled}");
+}
+
+/// The agents mod's sub-agent count: its number, and its element's line.
+fn sub_count(tree: &str) -> Option<(String, String)> {
+    let mut lines = tree.lines().skip_while(|l| !l.contains("\"sub-count\""));
+    let head = lines.next()?;
+    let depth = head.len() - head.trim_start().len();
+    let inner: Vec<&str> = lines.take_while(|l| l.len() - l.trim_start().len() > depth).collect();
+    assert!(inner.iter().any(|l| l.contains("svg \"mods/workspace-chrome/copy.svg\"")), "{head}");
+    let n = inner.iter().find_map(|l| l.trim().strip_prefix("text ")).map(|t| t.trim_matches('"').to_owned())?;
+    Some((n, head.to_owned()))
+}
+
+fn sub_count_line(tree: &str) -> String {
+    tree.lines().find(|l| l.contains("\"sub-count\"")).unwrap_or_else(|| panic!("no count: {tree}")).to_owned()
+}
+
+/// A parent agent's row counts its live sub-agents (a copy icon and N, the rows its tree
+/// shows, nested ones too), unless the sidebar is too narrow; folded, then the
+/// chevron counts instead.
+#[gpui::test]
+fn agents_rows_count_their_live_sub_agents(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let program = json!({"key":"pi", "name":"Pi", "icon":null, "tint":true, "tile":null, "color":null, "shell":false, "agent":true});
+    let row = |sidebar: Option<f64>, cx: &mut TestAppContext| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
+        for (address, parent, state) in [("k1", "t1", "live"), ("k2", "t1", "live"), ("k3", "k1", "live"), ("k4", "t1", "exited"), ("k5", "t9", "live")] {
+            terminals.push(json!({"address":address,"name":address,"title":"","argv":["pi"],"parent":parent,"labels":{},"state":state,"status":"working","report":{"app":"pi"},"program":program}));
+        }
+        if let Some(px) = sidebar {
+            values.insert("layout".into(), json!({"id":"root","type":"row","children":[{"id":"sidebar","type":"block","size":{"px":px},"content":{"mod":"agents"}}]}));
+        }
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let wide = row(None, cx);
+    assert_eq!(sub_count(&wide), Some(("3".into(), sub_count_line(&wide))), "three live under t1, one nested: {wide}");
+    assert_eq!(wide.matches("\"sub-count\"").count(), 1, "only the parent counts: {wide}");
+    assert!(!wide.contains('\u{29c9}'), "a drawn icon, not a mark the UI font lacks: {wide}");
+    let narrow = row(Some(200.0), cx);
+    assert!(!narrow.contains("\"sub-count\""), "a narrow sidebar drops it: {narrow}");
+}
+
+/// The count takes its most urgent live sub-agent's colour (blocked or error:
+/// blocked; working; else dim), and a program's OSC 7501 child records (Claude
+/// Code's own sub-agents, reported by a hook) are sub-agents too: counted, a
+/// row each named by its title, coloured with the rest.
+#[gpui::test]
+fn agents_sub_agent_count_takes_the_most_urgent_colour_and_counts_child_records(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let program = json!({"key":"pi", "name":"Pi", "icon":null, "tint":true, "tile":null, "color":null, "shell":false, "agent":true});
+    let theme = crate::settings::theme();
+    let colour = |name: &str| format!(".text_color[Str({:?})]", theme[name].clone());
+    let draw = |kids: &[&str], records: Value, cx: &mut TestAppContext| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
+        terminals.iter_mut().filter(|t| t["address"] == "t1").for_each(|t| t["records"] = records.clone());
+        for (i, status) in kids.iter().enumerate() {
+            terminals.push(json!({"address":format!("k{i}"),"name":format!("k{i}"),"title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":status,"report":{"app":"pi"},"program":program}));
+        }
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let count = |tree: &str| sub_count(tree).map(|(n, _)| n).unwrap_or_else(|| panic!("no count: {tree}"));
+    let count_el = |tree: &str| sub_count_line(tree);
+    for (kids, expect) in [(&["idle", "done"][..], "dim"), (&["idle", "working"][..], "working"), (&["working", "blocked"][..], "blocked"), (&["idle", "error"][..], "blocked")] {
+        let tree = draw(kids, Value::Null, cx);
+        assert!(count_el(&tree).contains(&colour(expect)), "{kids:?}: {expect}: {}", count_el(&tree));
+        assert_eq!(count(&tree), "2", "{tree}");
+    }
+    let records = json!({"agent/a1":{"state":"working","title":"Explore"},"agent/b2":{"state":"blocked","title":"Plan"}});
+    let tree = draw(&["idle"], records, cx);
+    assert_eq!(count(&tree), "3", "two records and a terminal: {tree}");
+    assert!(count_el(&tree).contains(&colour("blocked")), "a blocked record: {tree}");
+    assert!(tree.contains("\"sub-t1#agent/a1\"") && tree.contains("text \"Explore\"") && tree.contains("text \"Plan\""), "a row each, by title: {tree}");
+    let idle = draw(&[], json!({"agent/a1":{"state":"idle"}}), cx);
+    assert!(count(&idle) == "1" && count_el(&idle).contains(&colour("dim")) && idle.contains("text \"agent/a1\""), "no title: its id: {idle}");
+}
+
+/// `agents_subagents`: tree (and unset) draws t1's sub-agents under it with
+/// their count and chevron; folded only the count and chevron until opened;
+/// off none of them. A fold the person made is read back from localStorage
+/// at start, over the setting, and fold all / unfold all reach every agent.
+#[gpui::test]
+fn agents_sub_agents_follow_the_setting_remembered_folds_and_fold_all(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let program = json!({"key":"pi", "name":"Pi", "icon":null, "tint":true, "tile":null, "color":null, "shell":false, "agent":true});
+    let draw = |mode: Option<&str>, setup: Option<&str>, cx: &mut TestAppContext| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        if let Some(mode) = mode {
+            values.get_mut("settings").unwrap()["agents_subagents"] = json!(mode);
+        }
+        let terminals = values.get_mut("terminals").unwrap().as_array_mut().unwrap();
+        terminals.iter_mut().filter(|t| t["address"] == "t1").for_each(|t| t["records"] = json!({"agent/a1":{"state":"working","title":"Explore"}}));
+        terminals.push(json!({"address":"k1","name":"k1","title":"","argv":["pi"],"parent":"t1","labels":{},"state":"live","status":"working","report":{"app":"pi"},"program":program}));
+        describe_with_values(cx, &staged, "mods/agents", values, setup).unwrap()
+    };
+    let shows = |tree: &str| (tree.contains("\"sub-k1\"") && tree.contains("\"sub-t1#agent/a1\""), tree.contains("\"sub-count\""), tree.contains("\"fold-t1\""));
+    for mode in [None, Some("tree")] {
+        let tree = draw(mode, None, cx);
+        assert_eq!(shows(&tree), (true, true, true), "{mode:?}: {tree}");
+        assert_eq!(sub_count(&tree).map(|(n, _)| n).as_deref(), Some("2"), "{tree}");
+    }
+    let folded = draw(Some("folded"), None, cx);
+    assert_eq!(shows(&folded), (false, true, true), "folded: {folded}");
+    assert!(!folded.contains("text \"Explore\""), "{folded}");
+    let off = draw(Some("off"), None, cx);
+    assert_eq!(shows(&off), (false, false, false), "off: {off}");
+    // A restart: the fold written, forgotten in memory, read back at init.
+    let restart = |folded: bool| format!("this.setFolds([\"t1\"], {folded}); this.folds = {{}}; super.init(props, cx);");
+    assert_eq!(shows(&draw(None, Some(&restart(true)), cx)), (false, true, true), "kept folded");
+    assert_eq!(shows(&draw(Some("folded"), Some(&restart(false)), cx)), (true, true, true), "kept open over folded");
+    assert_eq!(shows(&draw(Some("off"), Some(&restart(false)), cx)), (false, false, false), "off stays off");
+    assert_eq!(shows(&draw(None, Some("this.command(\"fold_all\");"), cx)), (false, true, true), "fold all");
+    assert_eq!(shows(&draw(Some("folded"), Some("this.command(\"unfold_all\");"), cx)), (true, true, true), "unfold all");
+}
+
+/// The agents mod's `card_info` always has a template (its schema default
+/// names another machine), so the shipped rows draw whatever card info the
+/// agents carry, without the space (named by the header or the name), with no
+/// "is it set" check; nothing when there is nothing, and the machine's bare
+/// name only on builds without card info.
+#[gpui::test]
+fn agents_rows_draw_card_info_the_default_too(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let draw = |remote: bool, card: Option<Value>, cx: &mut TestAppContext| {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.get_mut("agents").unwrap().as_array_mut().unwrap().iter_mut().for_each(|a| {
+            if remote {
+                a["address"] = json!(format!("vps/{}", a["address"].as_str().unwrap()));
+            }
+            match &card {
+                Some(card) => a["card_info"] = card.clone(),
+                None => drop(a.as_object_mut().unwrap().remove("card_info")),
+            }
+        });
+        describe_with_values(cx, &staged, "mods/agents", values, None).unwrap()
+    };
+    let default = json!({"text":"vps · Local","segments":[{"sep":"","text":"vps","ask":false},{"sep":" · ","text":"Local","ask":false}],"no_space":{"text":"vps","segments":[]}});
+    let shown = draw(true, Some(default), cx);
+    assert!(shown.contains("text \"vps\"") && !shown.contains("@vps") && !shown.contains("vps · Local"), "the default, without its space: the bare machine: {shown}");
+    let own = json!({"text":"main · Local","segments":[],"no_space":{"text":"main","segments":[]}});
+    let set = draw(false, Some(own), cx);
+    assert!(set.contains("text \"main\"") && !set.contains("main · Local"), "{set}");
+    let none = draw(true, Some(Value::Null), cx);
+    assert!(!none.contains("text \"vps\"") && !none.contains("@vps"), "nothing to show: no machine either: {none}");
+    let older = draw(true, None, cx);
+    assert!(older.contains("text \"vps\""), "a build without card info: the machine: {older}");
+}
+
+
+/// The pane menu names the pane first among the pane's own items, as the tab
+/// menu does its tab; a pane header's right-click opens that menu for its pane
+/// and terminal, with no selection to copy.
+#[gpui::test]
+fn pane_header_right_click_opens_the_pane_menu_with_rename(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let mut p = props();
+    p["target"] = json!({"pane":"p1","terminal":"t1"});
+    let menu = describe(cx, &staged, "mods/menu", true, p, updates("current", "current"), None).unwrap();
+    let items: Vec<&str> = texts(&menu).into_iter().filter(|t| !t.is_empty() && *t != "\"\"").collect();
+    let at = items.iter().position(|t| *t == "\"Rename\"").unwrap_or_else(|| panic!("{items:?}"));
+    assert_eq!(items[at + 1], "\"Split right\"", "{items:?}");
+    let header = describe(cx, &staged, "mods/pane", true, json!({"pane":"p1","terminal":"t1"}), updates("current", "current"), None).unwrap();
+    let head = header.lines().next().unwrap();
+    assert!(head.contains("pane-head-p1") && head.contains(":on_mouse_down_right(fn)"), "the header takes right-clicks: {head}");
+}
+
+/// This thread's CPU time. A test thread on a loaded machine waits for a core
+/// for as long as the load lasts; this counts only the work it did.
+fn thread_cpu() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: clock_gettime only writes the timespec it is given.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
+    }
+}
+
+/// What the picker's limits stand on: thread_cpu counts work and not waiting.
+#[cfg(unix)]
+#[test]
+fn thread_cpu_counts_work_and_not_waiting() {
+    let start = thread_cpu();
+    std::thread::sleep(Duration::from_millis(100));
+    let asleep = thread_cpu() - start;
+    assert!(asleep < Duration::from_millis(20), "asleep {asleep:?}");
+    let (start, wall) = (thread_cpu(), Instant::now());
+    while thread_cpu() - start < Duration::from_millis(30) {
+        assert!(wall.elapsed() < Duration::from_secs(10), "30 ms of work never counted");
+        std::hint::black_box(0u64);
+    }
+}
+
+/// Describes a shipped mod, lets its async work (reading files) finish, and
+/// describes it again: the first description and the CPU time it took, the
+/// time to settle, and the settled description and the CPU time it took.
+fn describe_settled(cx: &mut TestAppContext, staged: &Staged, entry: &str, values: BTreeMap<String, Value>, setup: Option<&str>) -> (String, Duration, Duration, String, Duration) {
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store-settled.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone()))
+        .unwrap();
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
+    let window = cx.add_window(|_, _| Empty);
+    let start = thread_cpu();
+    let (mut session, first) = window.update(cx, |_, window, cx| {
+        let mut session = DescriptionSession::load(runtime, root, policy, window, cx).unwrap();
+        let first = session.describe(window, cx).unwrap();
+        (session, first)
+    }).unwrap();
+    let open = thread_cpu() - start;
+    let start = Instant::now();
+    cx.run_until_parked();
+    let settle = start.elapsed();
+    let start = thread_cpu();
+    let settled = window.update(cx, |_, window, cx| session.describe(window, cx).unwrap()).unwrap();
+    let redraw = thread_cpu() - start;
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert!(calls.borrow().unexpected.is_empty(), "{entry}: {:?}", calls.borrow().unexpected);
+    (first, open, settle, settled, redraw)
+}
+
+/// The names are read when the picker opens and every glyph and emoji is a
+/// virtual grid's row: the page builds none of them. Opening and a keystroke's
+/// search stay inside a frame or so, counted in CPU time so a loaded machine's
+/// wait for a core doesn't count as the picker's own.
+#[gpui::test]
+fn icon_picker_reads_every_name_and_searches_them_quickly(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    let values = || fixture(true, json!({"pane":"p1","overlay":"o1"}), updates("current", "current"));
+    // Before the names are read: Suggested, with nothing else waiting on them.
+    let (first, open, settle, glyphs, _) = describe_settled(cx, &staged, "mods/icon-picker", values(), Some("this.tab = 'glyph';"));
+    assert!(first.contains("\"Reading names…\""), "{first}");
+    let count = glyphs.lines().find_map(|l| l.trim().strip_prefix("v_virtual_list \"icon-grid\" ×")).and_then(|n| n.split_whitespace().next()?.parse::<usize>().ok()).unwrap_or_else(|| panic!("{glyphs}"));
+    assert!(count > 1000, "every glyph, in rows of ten with a heading per set: {count}");
+    assert!(!glyphs.contains("icon-glyph-"), "the page built a tile");
+    assert!(glyphs.contains("\"Font Awesome\"") && glyphs.contains("\"Powerline\""), "a chip per set: {glyphs}");
+    let mut keystrokes = Vec::new();
+    for query in ["r", "ro", "roc", "rock", "rocket", "arrow", "partly cloudy", "zzzz"] {
+        let (_, _, _, found, redraw) = describe_settled(cx, &staged, "mods/icon-picker", values(), Some(&format!("this.query = {query:?};")));
+        keystrokes.push(redraw);
+        if query == "rocket" {
+            assert!(found.contains("v_virtual_list \"icon-grid\" ×"), "{found}");
+            assert!(found.contains("\"fa-rocket\"") || found.contains("\"md-rocket\"") || found.contains("\"rocket\""), "the best match is selected and named: {found}");
+        }
+        if query == "zzzz" {
+            assert!(found.contains("\"Nothing by that name.\""), "{found}");
+        }
+    }
+    let worst = keystrokes.iter().max().unwrap();
+    eprintln!("icon picker CPU time: open {open:?}, search + describe per keystroke worst {worst:?} (all {keystrokes:?}); names read and parsed in {settle:?}");
+    assert!(open < Duration::from_millis(500), "open took {open:?} of CPU");
+    assert!(*worst < Duration::from_millis(250), "a keystroke took {worst:?} of CPU");
+}
+
+/// The picker's name files are the bundled font's: every glyph is in its cmap,
+/// and every glyph and emoji is a value pane.set_icon and tab.set_icon take.
+#[test]
+fn icon_picker_names_match_the_font_and_the_commands() {
+    let file = |name: &str| -> Value {
+        let bytes = DEFAULT_MODS.iter().find(|(p, _)| *p == format!("icon-picker/names/{name}")).unwrap().1;
+        serde_json::from_slice(bytes).unwrap()
+    };
+    let face = ttf_parser::Face::parse(crate::settings::SYMBOLS_FONT_FILE, 0).unwrap();
+    let glyphs = file("glyphs.json");
+    let rows = glyphs["glyphs"].as_array().unwrap();
+    assert!(rows.len() > 10_000, "{}", rows.len());
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let code = u32::from_str_radix(row[1].as_str().unwrap(), 16).unwrap();
+        let ch = char::from_u32(code).unwrap();
+        assert!(face.glyph_index(ch).is_some(), "{row}: U+{code:X} isn't in the Symbols Nerd Font");
+        assert!(seen.insert(code), "{row}: one row per code point");
+        let choice = json!({"kind": "glyph", "value": ch.to_string()});
+        assert!(crate::pane_icons::Choice::parse(&choice).is_ok(), "{row}");
+    }
+    let emoji = file("emoji.json");
+    for row in emoji["emoji"].as_array().unwrap() {
+        let choice = json!({"kind": "emoji", "value": row[0]});
+        assert!(crate::pane_icons::Choice::parse(&choice).is_ok(), "{row}");
+    }
 }
 
 #[gpui::test]

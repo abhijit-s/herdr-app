@@ -68,8 +68,18 @@ function displayColumns(text) {
   return columns;
 }
 
-// The diff was laid out for 11px text: 20px rows, 7px characters.
-const rowHeight = size => Math.ceil(size * 1.8), charWidth = size => size * 0.64;
+// The diff draws as terminal text (`terminal_text()`: the terminals' family,
+// weight, fallbacks, ligatures and thickening) at their size, its rows close
+// to a terminal's: the font's height (ascent plus descent, which mods can't
+// measure) times line_height. 1.3 em is a middle value (JetBrains Mono is
+// about 1.32, Menlo 1.16, Fira Code 1.4). Advances are about 0.64 em. Builds
+// without `terminal_font` draw it at 11 px in 20 px rows.
+function codeMetrics() {
+  const s = settings(), font = s.terminal_font;
+  if (!font) return { font: { size: 11 }, row: 20, char: 7 };
+  const em = font.size * (s.ui_text_scale ?? 1), row = Math.ceil(em * 1.3 * font.line_height);
+  return { font, row, line: row / em, char: em * 0.64 };
+}
 
 // Text draws a tab as nothing: pad each to the next 4-column stop.
 const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
@@ -283,20 +293,19 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  gutter(size) { return Math.ceil(this.gutterChars * charWidth(size)) + 2; }
+  gutter(code) { return Math.ceil(this.gutterChars * code.char) + 2; }
 
-  diffRow({ kind, number, text }, t, size) {
-    const height = rowHeight(size);
-    if (kind === "@") return div().w_full().px(12).h(height).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
-    return h_flex().w_full().h(height).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
-      .child(div().w(this.gutter(size)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+  diffRow({ kind, number, text }, t, code) {
+    if (kind === "@") return div().w_full().px(12).h(code.row).flex_none().truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w_full().h(code.row).flex_none().gap(10).when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .child(div().w(this.gutter(code)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
 
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
-    const t = theme(), size = settings().font_size, add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+    const t = theme(), code = codeMetrics(), add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
     const enabled = Boolean(this.message.trim() && this.root && !this.busy && !this.loading);
     const bare = props()?.bare === true;
     return v_flex().id("changes").size_full().min_h(0).overflow_hidden().text_color(t.foreground).text_size(13)
@@ -322,10 +331,11 @@ export default class Changes extends View {
       })).when(!this.files.length, (e) => e.child(div().p(8).text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder")))))
         .child(Scrollbar.vertical("changes-list").absolute().inset_0()))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
-      .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(size)
-        .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(Math.max(300, this.longest * charWidth(size) + this.gutter(size) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, rowHeight(size), (i) => String(i),
-            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, size))).size_full())))
+      .child(div().flex_1().min_h(0).relative()
+        .child(div().id("changes-diff-x").size_full().overflow_x_scrollbar().terminal_text().text_size(code.font.size)
+          .when(code.line !== undefined, (e) => e.line_height(code.line))
+          .child(div().w_full().min_w(Math.max(300, this.longest * code.char + this.gutter(code) + 20)).h_full().child(v_virtual_list("changes-diff", this.rows.length, code.row, (i) => String(i),
+            (range) => this.rows.slice(range.start, range.end).map((row) => this.diffRow(row, t, code))).size_full())))
         .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
         .when(!this.open && this.files.length > 0, (e) => e.child(div().absolute().top(6).px(12).text_size(11).text_color(t.dim).child("Select a file to view its changes"))))
       .when(Boolean(this.note), (e) => e.child(div().px(10).pb(8).text_size(11).text_color(t.ansi1).child(this.note)))

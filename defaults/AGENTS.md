@@ -27,6 +27,8 @@ from the same parts you have.
   (`hc --help`). The Herdr app is one client of it.
 
 `herdr-app` controls this app; `hc` controls herdr-core.
+`herdr-app --version` prints the version, and on this fork's builds the
+commit beside it (`herdr-app 0.1.13 (fork c7a05ef)`).
 
 ## What you can and can't do
 
@@ -107,6 +109,7 @@ Mod pane props are stored as given, never machine-qualified. Space order is loca
 machine first, then machines by name; `space.move` stays inside its machine's block.
 In the expanded Spaces sidebar, drag a space to reorder it within its machine;
 the highlighted line shows where it will land.
+In the tab bar, drag a tab to reorder it: it follows the pointer and a line shows where it will land (either end and the gaps count); Esc or leaving the bar cancels. A tab's right-click menu has Move left and Move right, and Move to space… when its machine has another space: the shipped `tab-move` picker (`mod.open {name: "tab-move", props: {id?}}`, also in the palette as Move tab to space…) runs `tab.move_to_space`. `tab.move_left` / `tab.move_right` move the shown tab by keys (Cmd+Shift+Left / Right on macOS; elsewhere unbound by default, so Alt+Shift+[ / ] stay with terminal programs: bind them in keys.json).
 
 - A **space** is a place to work, on one machine: this one, or another
   from `hc machine ls` (`spaces()[i].machine`). Herdr leaves out machines
@@ -133,7 +136,24 @@ the highlighted line shows where it will land.
   tab); a mod that does can hide or fold settled tabs. Showing one, or an
   agent in it needing the user, brings it back.
 - A **pane** is a terminal on screen, or a **mod** beside them (a markdown
-  viewer, a board, a git panel): `pane.split {direction, mod, props}`. A
+  viewer, a board, a git panel): `pane.split {direction, mod, props}`. One
+  nobody named shows its `label` (below); `pane.rename` names it
+  ("server"), saved with its tab, and
+  `panes()[i].name` gives the name (null: none). With `pane_auto_names` on, a pane at a bare shell nobody named shows two words of its own instead (`panes()[i].auto_name`, "hazy-inlet"; see The person).
+  What a pane or agent is called is one value, `label`, on `panes()`,
+  `agents()` and `herdr-app ls`: the first of the pane's name (one with a
+  letter or digit), its `auto_name`, its title when telling, the agent
+  session's own name (`session`), the program's name, the terminal's
+  address. A title is telling when it says something of its own:
+  `✓ build passed` is; a path, a `user@host`, only digits, the program's
+  name or command line, or a throwaway (anything holding a UUID, or
+  universally unique identifier, `tmp.…` files, an editor's
+  `claude-prompt-<id>.md - Nvim`) is not. `session` is read from the program's
+  session file (`session_name` in Programs; Claude Code's `/rename`) for
+  the process running in the terminal on this computer; null otherwise.
+  Name things by `label` rather than re-deriving it from `title`, which
+  stays the title as the program set it (spinners cut).
+  A
   mod pane splits, zooms, closes and gets a header like any pane, keeps
   the keyboard when clicked, and is saved with its tab; its `props` tell
   it what to show (a file, a folder). Closing a terminal pane ends its
@@ -161,12 +181,35 @@ the highlighted line shows where it will land.
   `working`, `blocked`, `idle`, or `done` = finished while the user wasn't
   looking (it becomes `idle` once they look). A space's and a tab's
   status is the most urgent of its agents: blocked > done > working > idle.
+  A terminal with no 7501 report whose foreground process is a known agent
+  (Claude Code, Codex, OpenCode, Pi, Hermes and others: the manifests in
+  `defaults/harnesses`, plus your own in `harnesses/*.toml` in the home
+  folder, read at start) is an agent too, with `app` set to the manifest's
+  `id`. Its status is read off the bottom of its screen, or else its window
+  title, when either changes (checked about twice a second): needs-input
+  prompts are `blocked`, a turn in progress `working`, the empty prompt box
+  `idle`. It starts `idle` and keeps its last status while no rule matches,
+  except that `working` with no screen change for 30s becomes `idle`; an
+  `idle` after `working` waits about a second to be sure. A turn it ends
+  while you aren't looking shows `done` until you look; that is kept in
+  the app, not shared with other clients through `herdr.seen`, and isn't
+  remembered across a restart. This covers
+  a backgrounded Claude Code session resumed into a pane, which no longer
+  reports. A 7501 report always wins; the entry goes when the process in
+  front stops being the agent or the terminal ends.
 - **Sub-agents** are terminals an agent started with `hc run`: the core
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
-  parent's tab without a pane; the `agents` mod shows them,
-  `terminal.peek` opens one, `terminal.keep` gives one a pane.
+  parent's tab without a pane; the `agents` mod shows them (a parent's
+  row counts its live ones, a copy icon and 2, in the colour of the most urgent:
+  blocked, working, else dim; `agents_subagents` folds or hides them), `terminal.peek` opens one,
+  `terminal.keep` gives one a pane. A program's OSC 7501 child records
+  (reports with an `id`, in `terminals()[i].records` by id) are sub-agents
+  too, with no terminal of their own: a row each under the terminal,
+  named by the record's `title`, else its id. Claude Code reports its own
+  sub-agents (the Task tool) this way: one record each, `id=<agentId>`,
+  `app=claude-code`, `title=<description>`.
   When the shown space is on another machine, the peek's Keep button uses the
   nearest ancestor's space on the terminal's machine, or the first space there
   if no ancestor has a pane there. Keep is hidden if that machine has no space.
@@ -234,9 +277,19 @@ No-longer-shipped things go if
 untouched, otherwise they stay.
 
 Clicks (sizes, shown/hidden, stack child, floating spots, theme picks,
-background, text size, pane header height and border/focus look) live
-in `layouts/.state/` and survive restarts. Don't edit those files.
+background, text size, pane header height and border/focus look, and
+spacing) live in `layouts/.state/` and survive restarts. Don't edit those files.
 A deliberate layout-file edit beats a click on that field.
+Spacing clicks come from `layout.spacing` (the Settings window's Layout page,
+under Spacing): the tab block's `pane.gap`, the `padding` and `gap` of the
+row or column holding the tab block, and the root's `terminal_padding`.
+They work on shipped and personal layouts alike and never change the file.
+The tab block is the one on screen (not a hidden one or a stack's other
+child). Spacing clicks are 0 to 40 px; a file value above 40 shows as is, and
+the first step moves it to 40. An area click stays on its node if the file
+later moves the tab block elsewhere; `layout.reset` clears it.
+`layout.spacing` fails while the layout file has errors. Mods read the
+result with `layoutSpacing()`, which redraws only when spacing changes.
 `layout.reset {name}` resets a shipped layout and its clicks, keeping its
 previous file aside as `<name>.json.old-<time>`.
 
@@ -332,11 +385,13 @@ Properties any node can have:
 - Colors are theme names (`border`, `accent`, `surface`, ...) or `#rrggbb[aa]`.
 
 A personal terminal menu replaces the whole menu; it doesn't merge items.
+To add an item to the shipped menu instead, give a mod `"menu_items"` (see
+Mods); a personal menu reads them with `menuItems()` and shows what it likes.
 Create `mods/my-menu/main.js` and `mod.json` (e.g.
 `{"place":"none","overlay":{"width":280,"height":100}}`), then set the layout root's
-`"terminal_menu": "my-menu"`. It opens as a pointer popup, default 220×260 px;
+`"terminal_menu": "my-menu"`. It opens as a pointer popup, default 220 px wide and at most 420 px tall (it fits its items);
 its `mod.json` overlay width/height override those defaults. It gets
-`props()` = `{tab: "pane", target: {pane, terminal}, overlay}`. Always use
+`props()` = `{tab: "pane", target: {pane, terminal, selected, cwd, last_output}, height, overlay}`: `height` is the room inside the popup in px (its most, or what fits in the window, less its border), to scroll a long list in (the shipped menu scrolls its items and keeps Close pane pinned below them); `selected` is whether the terminal had a text selection when right-clicked (the right-click leaves it in place), `cwd` its folder or null, `last_output` whether `terminal.copy_last_output` has a finished command's output to copy. Always use
 `target.terminal` or `target.pane` in actions, not the focused terminal:
 right-clicking a different terminal must act on the one clicked. A terminal
 shown outside a tab (a layout terminal block, a window) has no pane:
@@ -360,7 +415,7 @@ export default class MyMenu extends View {
 ### Layout options
 
 Add an `options` object at the root of the layout. While the layout is active,
-its options appear in file order in the layout's card at the top of Settings > Look.
+its options appear in file order in the layout's card at the top of Settings > Layout.
 
 ```json
 {
@@ -465,16 +520,35 @@ layout's look and a block can differ:
   writing hex when a layout should work light and dark.
 - `themes/<name>.json`: `{ "background", "foreground", "selection",
   "cursor"?, "ansi": [16 colors], "colors"?: {...} }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them. Herdr ships
+  colors are derived from these, `colors` overrides them.
+  With `panel_colors` at its default, each derived panel color is the
+  background stepped toward the theme's own `foreground`, so panels carry
+  the theme's tint: `canvas` a hair darker than the terminal, then
+  `chrome` (sidebars, bars), `popover`, `raised`, `border` and `input`
+  further on; `hover` and `selected` are the `foreground` at low alpha.
+  `ring` (focus rings) and `focus` (the active pane's border in the
+  shipped Herdr layout) are the accent in use when it reads at 3:1 on the
+  background, else a stand-in that does; `colors.focus` sets `focus` apart
+  from the accent. Toasts have their own colors, held to contrast floors
+  on every theme: `toast`, `toast_border`, `toast_shadow`,
+  `toast_foreground`, `toast_muted`, and `toast_info`, `toast_success`,
+  `toast_warning` and `toast_error` (the level stripe); set any in
+  `colors` to replace it. A `colors` value that isn't `#rrggbb` or
+  `#rrggbbaa` is reported as a problem. A theme file or layout look whose
+  own `colors` paint its panels (`surface`, `popover` or `raised`: Win98,
+  Terminals), or whose `foreground` sits under 3:1 on its background or
+  on the wrong side of it,
+  derives what it leaves unset the classic way (`panel_colors`).
+  Herdr ships
   `atom-one-dark`. The original unedited Atom One Dark and Win98 theme files
   are upgraded to readable terminal colors; edited theme files are kept.
   A theme named like a layout (`themes/win98.json`) is
   that layout's own: Settings offers it only there.
-- `terminal_line_height`: row height multiplier (default 1, clamped to 0.8..2).
-  Text stays centred; joining characters, cursors and images follow the rows.
+  `herdr-app rex-themes` writes `themes/rex-<name>.json` for each theme of the installed Rex app (read from the app on every run, never shipped), replacing only `rex-*` files; `--dry-run` lists what it would write.
 - `terminal_cell_width`: column width multiplier (default 1, clamped to 0.8..2),
-  like Ghostty's `adjust-cell-width` as a percentage (`-5%` is 0.95). Glyphs
-  are placed in their cells as Ghostty places them.
+  like Ghostty's `adjust-cell-width` as a percentage (`-5%` is 0.95; the
+  same cells with `cell_rounding` `"nearest"`). Glyphs are placed in their
+  cells as Ghostty places them.
 - `terminal_padding`: space around the terminal grid, in pixels at zoom 1.
   In tab panes with a square frame, full-screen programs on the alternate
   screen fill the padding with the terminal's default background unless one
@@ -488,8 +562,8 @@ layout's look and a block can differ:
   to 0.1..5), including mouse reports to programs. Small moves accumulate.
 - `font` / `font_size`: the terminals', the Files preview's and the Changes
   diff's (px at zoom 1); `ui_font`: the mods' (their text sizes are their own,
-  in px, and follow zoom). Optional: without them a layout uses settings.json's,
-  else Herdr's (JetBrains Mono 14, Geist).
+  in px, and follow zoom, `ui_zoom` and `ui_text_scale`). Optional: without
+  them a layout uses settings.json's, else Herdr's (JetBrains Mono 14, Geist).
   Herdr (main) leaves these unset; Terminals sets text size 15, and Herdr 98
   brings its own fonts.
   JetBrains Mono, Geist Mono and Geist ship with Herdr; any installed font
@@ -498,9 +572,16 @@ layout's look and a block can differ:
   folder (or the home's `fonts/`) load at start and on the next look change,
   so a layout and its mod folder travel together (Herdr 98's do: its pixel
   fonts are in `mods/win98/fonts/`).
+- `terminal_line_height` (0.8..2): the terminals' row height, as a multiple of the
+  font's height (its ascent plus descent). Default 1.15; 1 packs rows like most terminals do.
+  Text stays centred in the row. `line_height` is the same setting by its other name, read
+  where `terminal_line_height` is unset.
 - `font_weight` (100..900): the terminals' text weight. Default 500
   (Medium); 400 is Regular, 300 Light, using the family's nearest face.
-- `font_weight_bold` (100..900): bold terminal weight (default 700), using the nearest face.
+  Bold text uses 700, or `font_weight` when that is heavier.
+- `font_weight_bold` (100..900): the weight bold terminal text draws at.
+  Unset, 700 or `font_weight` when that is heavier. Set it to keep bold
+  close to a light `font_weight` (250 with bold 550, say).
 - `pane_scrollbars` in settings.json (default `true`): show terminal scrollback
   with a slim thumb and track. Drag the thumb or click the track to jump there.
   With little or no terminal padding, the hit lane overlays the last 8px;
@@ -518,13 +599,14 @@ The tab block says how each pane of the shown tab is wrapped:
 ```json
 { "tab": "active",
   "pane": { "gap": 6, "radius": 6, "background": "surface",
-            "border": { "width": 1, "color": "border" }, "focus": { "width": 1, "color": "accent" },
+            "border": { "width": 1, "color": "border" }, "focus": { "width": 1, "color": "focus" },
             "header": { "content": { "mod": "pane" }, "height": 30, "position": "top", "reveal": "always" },
             "lone": false } }
 ```
 
 - The look applies to every pane; `focus` replaces the border while the
   pane has the keyboard; `gap` is the space between panes.
+- Each pane's content sits in by the wider of `border` and `focus`, so moving the focus never resizes a terminal; with the narrower line drawn, the rest shows the frame's `background` if it sets one. settings.json's `focus_border_width` replaces the `focus` width.
 - For rounded panes with a gap, give the tab block a solid `"background": "chrome"`
   and its pane style `"gap": 6, "corners": { "radii": [11, 11, 11, 11], "outside": "chrome" }`.
   Use the actual tab block background for `outside`, since that is what shows
@@ -555,7 +637,7 @@ The tab block says how each pane of the shown tab is wrapped:
   veiled. Clicks go through it.
 - `header`: a mod drawn on each pane, one copy per pane, with
   `props().pane` and `props().terminal`. It reads its live facts from
-  `panes()` (title, folder, branch, agent status, focused, zoomed, scroll)
+  `panes()` (name, auto_name, label, session, title, folder, branch, agent status, focused, zoomed, text_size, scroll)
   and its buttons run pane commands with that pane (`pane.split`, `pane.zoom`,
   `pane.close`). `scroll` is `{ total, offset, len, from_bottom }` for a
   terminal pane's history viewport (`from_bottom` is 0 at the end; `scroll`
@@ -627,7 +709,7 @@ The default window:
         { "id": "tabs", "type": "block", "size": { "px": 30 }, "content": { "mod": "tabs" } },
         { "id": "main", "type": "block", "content": { "tab": "active",
           "pane": { "gap": 6, "radius": 6, "border": { "width": 1, "color": "border" },
-                    "focus": { "width": 1, "color": "accent" } } } } ] } ] }
+                    "focus": { "width": 1, "color": "focus" } } } } ] } ] }
 ```
 
 Sidebar on the right: swap the two children of `root`. No sidebar: set
@@ -713,6 +795,11 @@ shortcuts must then be added by hand.
   command's first argument), `send:<text>` (types into the terminal),
   `<mod>.<command>` (delivered to that mod's `nextCommand()`), or `terminal`
   (the program gets the key).
+- Tab and Shift-Tab move focus between a mod's focusable elements and never reach its `on_key_down`. A mod that wants them binds them in its `mod:<name>` section to `<mod>.<command>` and reads the command with `nextCommand()`:
+  ```js
+  // keys.json: "mod:chooser": { "tab": "chooser.next", "shift-tab": "chooser.prev" }
+  cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); if (c === "next") this.move(1); else if (c === "prev") this.move(-1); cx.notify(); } });
+  ```
 - Named, typed command arguments use an object instead of a string:
   `"ctrl-shift-r": {"command": "layout.resize", "args": {"id": "sidebar", "px": 240}}`.
   `command` names an app command; `args` is an object (optional, defaults to `{}`).
@@ -774,6 +861,10 @@ The main ones:
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
   `tab.rename {id?, name}` ("": its number again), `tab.move {id?, index | by}` (by: places left (-) or right (+), skipping settled tabs as `tab.next` does, wrapping),
+  `tab.move_left {id?}`, `tab.move_right {id?}` (one place; nothing at the end),
+  `tab.move_to_space {space, id?, index?}` (the whole tab, the shown one by
+  default, to another space on its machine, last unless index; shown there,
+  its terminals keep running; a space it leaves empty closes),
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
@@ -782,15 +873,30 @@ The main ones:
   space shown, the new space is shown), for work the person looks at later;
   such tabs go last in their space, in the order made. `focus` is a boolean.
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
-  terminal, or a mod pane), `pane.close {pane?}`,
-  `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`,
-  `pane.swap {pane?, direction | target}`, `pane.rename {pane?, name}` ("": unnamed
-  again; `panes()[i].name`, kept with its tab), `pane.resize {direction, pane?, px?}` (moves
-  the nearest border along that axis by px, default 40, as a drag would; a keyboard
-  resize mode is a mod that runs it on h/j/k/l).
+  terminal, or a mod pane), `pane.close {pane?}`, `pane.rename {pane?, name}` ("": unnamed again; `panes()[i].name`, kept with its tab),
+  `pane.set_icon {pane?, icon}` and `tab.set_icon {id?, icon}` (`icon`: `{kind: "glyph" | "emoji", value}` or `{kind: "letter"}`; null or absent: the automatic icon again, so a misspelt key clears it; kept by id in the machine's layout and gone with the pane or tab; the shipped `menu` offers them as Change icon… and Clear icon, through the shipped `icon-picker`: Suggested, every Symbols Nerd Font glyph and every emoji, searchable by name and keyword. A mod keeping icons of its own opens the same picker with `openOverlay({mod: "icon-picker", kind: "dialog", width: 452, height: 392, props: {shared: "<key>", id, name, letter?, now?, extra?}})`: the pick is written to `shared(key)[id]` as `{kind, value?}` and Clear icon deletes it; `now` (`{kind, text}`) is the icon shown today, `extra` (`[{kind, text, word}]`) adds the mod's own kinds beside the letter),
+  `pane.zoom {pane?}`, `pane.menu {pane?}` (the pane's menu at the pointer, the layout's `terminal_menu` as a terminal right-click opens it, with no selection: what a pane header's right-click runs; the shipped `menu` lists Copy with a selection, Copy all, Paste, Copy path when the folder is known, then Rename, Split right and down, Zoom, Change icon… and Clear icon, Float pane (or Dock pane and Bring to front), then where right-clicks go, Send back for a kept sub-agent, and Close pane), `pane.focus {pane | terminal}`, `pane.refocus` (the keyboard back to what has the focus after a mod took it for a moment, as a tab drag does: a focused mod pane gets its `focus` command again, else the focused pane or the agent shown), `pane.go {direction}`, `pane.swap {pane?, direction | target}`, `pane.resize {direction, pane?, px?}` (moves the nearest border along that axis by px, default 40, as a drag would; a keyboard resize mode is a mod that runs it on h/j/k/l).
   `pane.zoom` also makes the pane its tab's focused one (the tab isn't
   selected); on the zoomed pane it unzooms and focus stays. A tab with one
-  pane doesn't zoom, and a zoom ends when its tab is back to one pane.
+  pane doesn't zoom, and a zoom ends when its tab is back to one pane
+  (a zoomed float: while the tab has another pane, tiled or floating).
+  Floats don't count for a tiled pane: the only tiled pane under floats
+  doesn't zoom.
+  Floating panes: `pane.float {pane?, rect?}` lifts a tiled pane above its tab's tiled panes, in front and focused (`rect`: `[x, y, w, h]`, fractions of the tab area; default centred at 60% × 60%); `pane.dock {pane?, target?, edge?}` puts it back: beside `target` (a tiled pane) on `edge` (`left`, `right`, `top`, `bottom`), else beside the pane it floated from on the same side at the same share, else beside the tiled pane focused last (an arranged tab places it there in reading order and arranges again, so a master pane comes back as master); `pane.float_toggle {pane?}` does either. `pane.float_move {pane?, direction? | rect? | to?, cells?}` moves one (by `cells`, default 2 columns or 1 row; or to `center`, `full`, a half `left`/`right`/`top`/`bottom` or a quarter `top-left`…; the shorthand `pane.float_move:center` works), `pane.float_resize {direction, cells?, pane?}` grows it right or down and shrinks it left or up, its top-left corner staying. `pane.raise {to?, pane?}` and `pane.lower {to?, pane?}` step it forward or back (`to: "front"` / `"back"`); focusing a float brings it to the front. `pane.float_cycle {reverse?}` focuses the shown tab's floats in turn. A float keeps its id, terminal, name and icon; it is one pane (no splits inside: `pane.split` on a float splits the tiled pane it would dock beside). Floats are part of the tab's structure: kept in the machine's document with their rects and order, so every screen of the machine shows them; focus and zoom stay this screen's. Floats always draw above the tiled panes, also over a zoomed tiled pane; `pane.zoom` on a float fills the tab with it on this screen. `pane.go` reaches floats (the front one wins a tie) when one lies in that direction nearer than a tiled pane; `pane.swap {target}` between a float and a tiled pane trades their places, `pane.swap {direction}` moves tiled panes only, and `pane.arrange` leaves floats where they are. Float commands on a tiled pane fail ("doesn't float"). `panes()[i].floating` is `{rect, z, hidden}` for a float (`z` 0 at the back), else null; `herdr-app ls` gives a float's terminal its `floating` rect. The shipped `menu` offers Float pane, or Dock pane and Bring to front, and the shipped `pane` header has a float button among its hover buttons (Float, or Dock on a floating pane: `pane.float_toggle`). Default keys: Cmd+Alt+Enter float or dock, Cmd+Ctrl+arrows move, Cmd+Ctrl+Shift+arrows resize (macOS); unbound elsewhere.
+  `pane.zoom_text_in {pane?}`, `pane.zoom_text_out {pane?}`,
+  `pane.zoom_text_reset {pane?}` zoom one terminal pane's text (default:
+  the terminal with the keyboard, else the focused pane) a `zoom_step` at
+  a time, on top of the app's `zoom`, as Ghostty's per-surface font size
+  does: its program gets the new rows and columns, and other panes and the
+  panels don't change. The size is `font_size × its zoom × zoom`, kept
+  within `font_size × 0.5` to `× 3`; resetting either zoom keeps the
+  other. It lasts as long as the pane and isn't saved; `panes()` has the
+  pane's `text_size` while it differs, and the shipped `pane` header shows
+  it ("16pt"). macOS binds Ctrl+= (and Ctrl++), Ctrl+- and Ctrl+0 in
+  `global`; other platforms leave them unbound, since Ctrl+= is
+  `app.zoom_in` there. With `pane_zoom_keys` off, or no terminal holding
+  the keyboard, those keys reach the program; object-form bindings
+  (`{"command": "pane.zoom_text_in"}`) follow it too.
   `pane.go` prefers the most recently focused pane along the nearest edge in that
   direction; unvisited panes fall back to overlap, then top/left layout order.
   `pane.go` also reaches visible mods whose `mod.json` says `"focusable": true`, and
@@ -799,6 +905,30 @@ The main ones:
   `pane.swap {target}` trades the places of `pane` (default: the focused one) and
   `target`, another pane of the same tab; give `direction` or `target`, not both.
   A swap moves panes, not focus: the focused pane stays focused in its new place.
+  `pane.arrange {mode, tab?}` rebuilds a tab's panes (default: the shown tab) with
+  even sizes: `tiled` (a grid row by row, `ceil(sqrt(n))` across; a short last
+  row's panes widen), `bsp` (each pane takes half of what's left: right, down,
+  right…), `master` (the focused pane on the left half, the rest stacked on the
+  right), `columns`, `rows`, `next` (the mode after the tab's last, from
+  `tiled`; the tab's `arrange` field says which), or `off`. Panes go in reading order: by
+  top edge, then left edge. Terminals, mod panes, names and focus stay; a zoomed
+  pane unzooms. The new tree is saved like any split. The tab keeps the mode
+  (on this screen): every pane split into the tab or closed in it, by a key, a
+  mod or an agent, arranges it again with even sizes, the new pane right after
+  the one it split in reading order (in `master` the master stays). A dragged
+  divider holds until the next split or close; `pane.swap` and pane drags keep
+  the mode, and the next arrangement follows the new order. `bsp` is the
+  exception, as in tuios and bspwm: after the first arrangement a split halves
+  the pane it splits in the direction asked, a closed pane's space goes back to
+  the pane it was split with, and dragged sizes stay; a terminal added for an
+  agent splits across the parent of the pane it splits, so several dwindle. `off` clears the mode and leaves the panes
+  where they are; `next` never picks it. settings.json's `default_arrange`
+  gives new tabs a mode. Default key: Cmd+Shift+Space (macOS), Ctrl+Shift+Space
+  (Linux, Windows).
+  `focus.toggle_follows_mouse` turns `focus_follows_mouse` (below) on or off in
+  settings.json and says which in a toast; when settings.json has errors or
+  can't be written, the change applies unsaved, the toast warns why, and a
+  control-socket caller gets that as an error.
   `pane.focus {terminal}` prefers the first visible layout terminal block showing that
   address, then its model pane. Clicking a terminal block focuses it too.
   While a layout terminal block is focused, implicit split/close/zoom/go/swap and
@@ -815,10 +945,14 @@ The main ones:
   pane or `herdr.space` label; core still applies parent-lifetime rules),
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
+  `terminal.popup {argv, cwd?, hold?, wait?, width?, height?}` (start a program on
+  this computer without a parent and peek at it in one step; the terminal is removed
+  when it ends unless `wait`, which keeps it until `{"wait": terminal}` on the
+  control socket returns its `exit_code` (and `signal`), or for a minute; `hold`
+  keeps the popup up until a key; closing the popup (✕, Esc, the backdrop) ends
+  its program, and so does the next popup; keep-as-tab keeps it; `herdr-app popup` wraps it),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
-  find bar state stays with that terminal), `terminal.select_all {terminal?}` (selects the whole
-  screen and scrollback for copying; only the alternate screen in vim and similar apps;
-  Cmd+A on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste` (copied
+  find bar state stays with that terminal), `terminal.select_all {terminal?}` (selects the whole screen and scrollback for copying; only the alternate screen in vim and similar apps; Cmd+A on macOS, no default on Linux/Windows), `terminal.copy {terminal?}` (the selection), `terminal.copy_all {terminal?}` (the screen and all the history the core keeps, as plain text: what `hc read` prints, without the blank lines below the last text; a toast says how many lines), `terminal.copy_path {terminal?}` (the folder the terminal is in), `terminal.copy_last_output {terminal?}` (the output of the last command that finished, wrapped lines joined, without trailing blank lines; see "Copy last output" below), `terminal.paste {terminal?}` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
   image, into a terminal on another machine: copied there, its path pasted; on
@@ -853,7 +987,7 @@ The main ones:
   Selection is null when absent or when no terminal view is attached.
   `terminal.pin {terminal, pinned}` (pins an agent to the top of the agent lists;
   kept on the terminal as `herdr.pinned`, so every Herdr client shows it, and
-  gone when the terminal ends; read it as `agents()` `pinned`). Copy, paste, paste-image and implicit
+  gone when the terminal ends; read it as `agents()` `pinned`). Without `terminal`, copy, paste, paste-image and implicit
   right-click targeting follow keyboard focus, including peek and floating terminals;
   with no terminal holding keyboard focus, they use the focused pane or block.
   Dragging a text selection past the terminal's top or bottom scrolls while held;
@@ -863,17 +997,55 @@ The main ones:
   Shift+click with a selection moves its end to the clicked cell, keeping its start.
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
+- Copy last output: `terminal.copy_last_output` and the pane menu's "Copy last output" copy what the last finished command printed, read from the marks a shell writes around its prompts (OSC 133: `A` prompt start, `B` input start, `C` output start, `D` command end). The menu shows the item only when there is such output. It covers output in the scrollback (as far as Herdr's view of the terminal keeps), joins lines the terminal wrapped, and drops trailing blank lines. A command still running doesn't count: the one before it does. Enter on an empty prompt is skipped; a command that printed nothing, or a half-typed line left with Ctrl+C, leaves nothing to copy. There's nothing on a full-screen program (the alternate screen), in a terminal whose shell writes no marks (most agents and TUIs), or for a command typed at a prompt drawn before Herdr attached to the terminal (the core's first paint carries no marks: after Herdr restarts, the first command in a terminal doesn't count, the ones after it do). Shells write the marks through shell integration: fish does by itself, oh-my-posh does with `shell_integration = true` in its config. A terminal app's integration (Ghostty's, kitty's) reaches only shells that app starts, not Herdr's. Plain zsh needs two hooks in `~/.zshrc`:
+
+  ```zsh
+  autoload -Uz add-zsh-hook
+  _osc133_precmd() {
+    print -n "\e]133;D;$?\a"
+    [[ $PROMPT == *$'\e]133;A\a'* ]] || PROMPT=$'%{\e]133;A\a%}'"$PROMPT"$'%{\e]133;B\a%}'
+    [[ -z $RPROMPT || $RPROMPT == *$'\e]133;P'* ]] || RPROMPT=$'%{\e]133;P;k=r\a%}'"$RPROMPT"$'%{\e]133;B\a%}'
+  }
+  _osc133_preexec() { print -n "\e]133;C\a"; }
+  add-zsh-hook precmd _osc133_precmd
+  add-zsh-hook preexec _osc133_preexec
+  ```
+
+  Bash: `PS0=$'\e]133;C\a'`, `PROMPT_COMMAND='printf "\e]133;D;%s\a" $?'"${PROMPT_COMMAND:+;$PROMPT_COMMAND}"` (first, so it reads the command's `$?`) and `PS1=$'\[\e]133;A\a\]'"$PS1"$'\[\e]133;B\a\]'`. The marks go inside `PROMPT` and `RPROMPT`, not printed once from precmd, so a prompt zsh redraws (a resize, `reset-prompt`) and a right prompt stay marked as prompt rather than as typed input. Register the zsh hooks after any prompt tool that rebuilds `PROMPT` each time (oh-my-posh, starship), so the marks are added to its prompt.
+
+  A transient prompt (the short prompt left in the history once a command is entered) is a redraw precmd never sees: the prompt tool sets `PS1` inside the line editor and redraws. Unmarked, it reads as typed input, so after Enter on an empty prompt there is nothing to copy. Mark its `PS1` too. For oh-my-posh's `[transient_prompt]`, after `oh-my-posh init` and the hooks above, with `_osc133_mark_prompt` holding the two `PROMPT`/`RPROMPT` lines of `_osc133_precmd`:
+
+  ```zsh
+  if [[ $functions[_omp_get_prompt] != *_osc133_omp_get_prompt* ]]; then
+    functions[_osc133_omp_get_prompt]=$functions[_omp_get_prompt]
+    _omp_get_prompt() {
+      _osc133_omp_get_prompt "$@"; local ret=$?
+      [[ $1 == transient ]] && print -r -- $'\n_osc133_mark_prompt'
+      return ret
+    }
+  fi
+  ```
+
+  The guard reads the current body, so sourcing `.zshrc` again (which re-runs `oh-my-posh init` and redefines `_omp_get_prompt`) wraps the fresh one, and a second wrap can never make the wrapper call itself.
+
+  Starship's transient prompt (a zsh plugin or your own `zle-line-init` widget) needs the same: wrap the `PS1` it sets in `%{\e]133;A\a%}`…`%{\e]133;B\a%}` before it redraws.
 - Agents: `agent.next`, `agent.prev`, `agent.select {index}`, `agent.focus {terminal}`.
+- Notifications: `system.notify {title, body?, subtitle?, sound?, agent?, id?, urgent?, icon?}` posts a notification as Herdr for any program: `herdr-app do system.notify '{"title": "Build", "body": "passed", "sound": "Glass", "id": "build"}'`. `sound` as one `notification_sounds` value (default `"default"`); `agent` (a terminal address, or an agent's name when only one has it) makes a click show that terminal and attaches its program's icon (unless `icon` is given or `notification_icons` is `false`); a newer one with the same `id` (1 to 64 of `A-Z a-z 0-9 . _ : -`) replaces the older; `icon` is an absolute path to an image up to 10 MB (megabytes): PNG (Portable Network Graphics), JPEG (Joint Photographic Experts Group), GIF (Graphics Interchange Format) or HEIC (High Efficiency Image Container); Herdr attaches a copy. It follows `system_notifications`: `off` fails; `background` while Herdr is the app in front shows the window's toast instead (answer `{"shown": "toast"}`) unless `urgent: true`; otherwise it posts (answer `{"shown": "notification", "tag": ...}`). Title and subtitle are cut at 200 characters and the body at 2000; control characters (the body keeps its line breaks) and direction overrides are left out. It fails, exiting 1, where macOS won't show it: notifications for Herdr turned off in System Settings, or a build not run from Herdr.app.
+- Sessions: `session.saved` lists the recorded agents (programs with a `resume` rule in `programs.json`) with `terminal`, `where`, `program`, `name`, `cwd`, the resuming `argv`, `session`, `saved_ms`, and `ready` (its terminal is live and back to a bare shell) or `why` not. `session.resume {terminal?, confirmed?}` types `cd <cwd> && <argv>` (each word shell-quoted; PowerShell: `Set-Location`) into every ready one (or just `terminal`) and answers `{resumed, skipped: [{terminal, why}]}`; it asks the person first unless `confirmed`, and scripts must pass `confirmed: true` (`herdr-app do session.resume --confirmed true`). It never types into a terminal whose foreground isn't a shell, and skips a session two terminals share.
 - Layout: `layout.switch {name?}`, `layout.toggle {id}`, `layout.show {id}`, `layout.hide {id}`,
   `layout.resize {id, px | weight}`, `layout.select {stack, child}`, `layout.set {layout}`
   (personal tree edits; on shipped layouts only click/look fields change),
   `layout.reset {name?}` (reset a shipped layout and its clicks),
+  `layout.spacing {pane_gap?, area_padding?, area_gap?, terminal_padding?, reset?}`
+  (space around the shown tab's panes as clicks, px 0 to 40; `area_*` is the row or
+  column holding the tab block, `terminal_padding` `[x, y]` the root's; `reset` lists
+  names to put back as the file has them),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
-- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name, props?}` (as the overlay its mod.json describes, `props` being what its `props()` holds; again: closes it, or opens it afresh with other props), `overlay.close {id?}`, `toast.dismiss_all` (closes every toast without running its action; the palette's Dismiss notifications), `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (a Settings page: `themes`, `layout`, `window`, `panes`, `zoom`, `fonts`, `grid`, `rendering`, `keyboard` (macOS), `mouse`, `activity`, `alerts`, `machines`, `updates`, `privacy`, or `mod:<name>` for a mod's own settings; `look` and `text` are aliases for Themes and Zoom)
+  (Machines lists, updates, renames and removes ssh machines; settings edit the same files you do; its search field, focused by cmd-f or ctrl-f or by typing, finds a setting by its name, description or settings.json key, such as `cell_rounding`, and shows each page's matches with their controls).
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
-  `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
+  `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset` (the whole app; a terminal pane's own text: `pane.zoom_text_*`),
   `app.update` (restart into a downloaded update).
   Add machine lists all named ssh-config hosts in a scrollable list. Machines
   that need a password, a new host key or herdr-core installed show what to run
@@ -902,9 +1074,10 @@ From a shell:
 ```sh
 herdr-app do tab.new --name "fix login" --argv '["claude"]' --task "look at the login bug"
 herdr-app do pane.split:right
-herdr-app ls          # spaces, their tabs and terminals (sub-agents under their parent)
+herdr-app ls          # spaces, their tabs (with each tab's arrange mode) and terminals with their label and session (sub-agents under their parent)
 herdr-app status      # what's on screen: layout, focus, overlays, zoom, errors from files and mods
 herdr-app commands    # every command and its arguments
+herdr-app popup --wait -- make test   # a command in a popup; exits with its exit code
 ```
 
 `herdr-app do` prints what the command made (`{ "space", "tab",
@@ -918,19 +1091,105 @@ What's about the user, never a look:
 { "zoom": 1, "sounds": { "enabled": true } }
 ```
 
-- `layouts` holds choices made in Settings > Look, under
+- `layouts` holds choices made in Settings > Layout, under
   `layouts.<layout name>.<option key>`. A chosen value is saved even if it
   equals the declared default. Unknown keys and outdated values stay in
   the file. Missing or invalid choices use the layout’s declared defaults.
   Updating, resetting or re-syncing the layout keeps these settings.
 - `zoom` scales the whole app: terminals, mods, the layout's px sizes
   (0.5 to 3; the zoom keys change it). Write sizes as designed at zoom 1.
+- `zoom_step`: what one press of the zoom keys moves. `"tenth"` (default) steps `zoom` by 0.1, so 12 pt text goes 13.2, 14.4, 15.6. `"point"` steps the terminals' text a whole point at a time, as Ghostty's font size does (12 to 13, 14, 15), by setting `zoom` to the new size over `font_size`; the panels scale by the same factor. From between two points (a zoom set in tenths), the first press goes to the nearest whole point in its direction. Reset still goes to zoom 1. Changing `font_size` (or switching to a layout with its own) keeps `zoom`, so the text can sit between points until the next press.
+- `pane_zoom_keys` (default true): keys bound to `pane.zoom_text_in`, `pane.zoom_text_out` and `pane.zoom_text_reset` (Ctrl+=, Ctrl+- and Ctrl+0 on macOS) zoom the focused terminal's text. `false` leaves those keys to the program; the commands still run from the palette, mods and `herdr-app do`. The Settings window's Zoom page has it under Zoom steps ("Pane zoom keys").
+- `ui_zoom` (0.75 to 1.5, default 1): the panels only, on top of `zoom`: the layout's px sizes, pane headers, tabs, overlays, popups, toasts and every mod's px (text, spacing, icons). Terminals keep their text, cells and padding (`zoom` alone). A mod's px are drawn at `zoom × ui_zoom` (at most 3): divide window px by `settings().ui_scale`, which is that product. `settings().ui_scale_ranges` has both ranges.
+- `ui_text_scale` (0.8 to 1.3, default 1): the panels' text only, on top of their zoom: mods' `text_size(...)` (px or `"1rem"`), px and rem `line_height`s, editor `font_size`, and Herdr's own panel text. The window's rem leaves it out, so rem spacing, icons, row heights and terminals keep their size, and a big scale can crowd a fixed-height row.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
   it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. `done` / `blocked` replace the bundled MP3s
+  goes there when clicked. Alerts of one kind within 3 seconds of the last
+  share one toast ("3 agents finished", names newest first; a click goes to
+  the newest). `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+- `resume_agents`: `"ask"` (default), `"auto"` or `"off"`: what happens after Herdr starts or reconnects to the core when recorded agents (see `resume` in Programs) are in terminals back to a bare shell, as after a reboot. `ask`: one toast, "Resume N sessions", whose click runs `session.resume`; `auto`: resumes them at once; `off`: leaves the shells (records are still kept, and `session.resume` still works). Settings > Agents > Activity has it under After a restart, as "Resume agents after restart".
+- `system_notifications`: `"background"` (default), `"always"` or `"off"`.
+  The same alerts also go to the system's notification center, posted by
+  the shipped `notifications` mod (`mods/notifications/`, run in every
+  layout without drawing): titled as the toast, the agent's own message
+  over "space / tab" as the body, one per agent (a newer alert replaces
+  the older one). `background` sends them only while Herdr isn't
+  the app in front; `always` also while it is. Never for the agent the
+  person is looking at. Clicking one brings Herdr forward on that agent.
+  A "needs you" one stays until the agent is no longer blocked (see
+  `notification_sticky`); the others go once the person looks at
+  the agent or it starts working again. The toast shows either way. macOS asks permission the first
+  time; a build not run from an app bundle sends none.
+- `notification_sounds`: the sound each system notification plays (macOS). Absent: silent, as macOS plays none unless asked. One value for every state, or one per state: `{"done": "Glass", "blocked": "Purr", "error": "Basso"}` (a state left out is silent). Each value is `"default"` (the system's notification sound), `"none"` or `false` (silent), `true` (the system's), or a sound's name: a file in `~/Library/Sounds`, `/Library/Sounds` or `/System/Library/Sounds` without its extension (`Glass`, `Purr`, `Basso`, `Tink`, `Ping`, `Hero`, ...). Up to 64 letters, digits, spaces, `-`, `_` and `.`; anything else, or another key, leaves them silent and is reported as a settings problem. A name macOS can't find plays the default sound. These are the notification's own sounds, beside Herdr's `sounds`, which play in the app whether or not a notification goes. Settings > Alerts > Notifications has it as "Notification sound".
+- `notification_marks`: `true` puts the agent's glyph before an agent notification's title (Claude 🤖, Codex 🧠, Gemini ✨, Cursor 🖱️, Copilot 🚀, Aider 🛠️, Crush 💜, OpenCode 📂, Amp ⚡, others 🤖) and the state's mark before its body (✋ needs you, 🔴 error, ✅ finished): "🤖 Claude needs you" over "✋ approve Bash: make". Off by default; Settings > Alerts > Notifications has it as "Marks".
+- `notification_icons`: the agent's program icon (programs.json's `icon`, drawn as the agents list draws it: a one-color glyph in its `color` on its `tile`, or a picture) shows with its system notification on macOS. Drawn once per program and look into `cache/notification-icons/` in the home folder. A program without an icon, or one that can't be read, shows none. On by default; `false` leaves them off. Settings > Alerts > Notifications has it as "Agent icons".
+- `notification_sticky`: a "needs you" system notification (an agent blocked on a question, a permission or a login) stays in the notification center until the agent leaves blocked or error: it reports working, idle or done, stops reporting, or its pane closes or its terminal ends. It goes when the program exits back to its shell only once the core reports that change; until then the agents list still shows it as needing you. One still up when Herdr quits or restarts is picked up again on its next start. Looking at the agent doesn't take it down, so one seen in passing is still there to come back to. Blocked again later, the agent's new notification replaces the old one. Error and finished notifications still go once the person looks at the agent. On by default; `false` takes a "needs you" notification down once seen, as the others are. settings.json only.
+- `dock_bounce`: `true` bounces the Dock icon when an agent needs the
+  person while Herdr is in the background. Off by default. Settings >
+  Alerts > Notifications has it as "Bounce the Dock icon".
+- `dock_badge`: on macOS the Dock icon counts the agents waiting on the person, the way Mail counts unread mail: each row the agents list shows as needing you (blocked on a question, a permission or a login, or stopped on an error, its own or a sub-agent's) or as finished and not yet seen. Looking at a finished agent, or it starting work again, takes it off the count; no badge when none waits. A mod's `setBadge` shows over the count until it clears it. On by default; `false` takes the badge off. Settings > Alerts > Notifications has it as "Count waiting agents on the Dock icon".
+- `dock_bounce_on_wait`: `true` bounces the Dock icon once (macOS's short, informational bounce) when an agent starts waiting and none was, while Herdr is in the background. Off by default.
+- `pane_auto_names`: `true` gives each pane nobody named two calm words of
+  its own, such as `hazy-inlet`, picked from its id so they last across
+  redraws and restarts. Two panes of one tab never share them: the one
+  whose id sorts later takes the next pair, so a split can move an
+  existing pane's name on until it closes. A pane
+  shows them only at a bare shell whose title says nothing more (empty,
+  its address, the shell's name, a folder such as `~/src`); a name given
+  with `pane.rename`, an agent or a running command comes first. Mods read
+  `panes()[i].auto_name` (null when off or not shown); the shipped `pane`
+  and `terminals-pane` headers show it. Display only: never written into a
+  layout or settings.json, though `pane.rename`'s prompt starts from it.
+  The words are `defaults/pane-names.json` in the app. Off by default;
+  Settings > Appearance > Panes has it as "Name panes automatically".
+- `space_avatar`: how mods that draw space avatars (a space's tile in a spaces list) draw them: `"letter"` its first letter on its color, `"glyph"` (the default) a one-color icon on its color, `"emoji"` an emoji on a neutral tile, `"repo"` the language or tool of the project in its folder (else a glyph). Herdr also uses it for pane and tab icons: in glyph, emoji or repo (glyph) mode, a bare shell showing its `pane_auto_names` name gets its noun's icon (meadow: wheat; the nouns' icons are `defaults/pane-icons.json` in the app), as `panes()[i].icon`, and a tab shows its focused pane's; in letter mode `icon` is null unless one was chosen (pane.set_icon, tab.set_icon), so panes and tabs draw their program's icon. Mods read the setting as `settings().space_avatar`, `"glyph"` when unset; a value other than those four is reported as a settings problem and mods see `"glyph"`. The Settings window doesn't set it. For glyph and emoji avatars that match a space's name, read the icon picker's name files once, when first needed: `readTextFile(appHome() + "/mods/icon-picker/names/keywords.json")` (`icons: [{words, glyph, emoji}]`: curated words such as docs, api or infra, a glyph by its `glyphs.json` name such as `md-book_open_variant`, an emoji as `emoji.json` writes it, each word once; `glyph_sets`: the glyph name prefixes to match, best first; `no_emoji_groups`: emoji groups to leave out; `deny: {words, emoji}`: words and emoji that read as an agent's state, such as check, done or a warning sign, never to match), then `glyphs.json` and `emoji.json` for words that are a glyph's or an emoji's own name; a name matching nothing can fall back to a hash of the name, settled in an order that doesn't depend on the list's.
+- `working_spinner`: the spinner shown while an agent works, in the pane header, tabs, agents list, picker and peek. `"ring"` (the default) is the spinning ring icon. Presets, each at its own speed: `"braille"` ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏, `"braille-heavy"` ⣾⣽⣻⢿⡿⣟⣯⣷, `"orbit"` ⠁⠂⠄⡀⢀⠠⠐⠈, `"line"` | / - \, `"arc"` ◜◠◝◞◡◟, `"quarters"` ◴◷◶◵, `"pulse"` · • ● •, `"sparkle"` · ✢ ✳ ✶ ✻ ✽ and back. Or your own: `{"frames": ["◐", "◓", "◑", "◒"], "interval_ms": 120}`, 1 to 32 frames of 1 to 4 characters (Unicode code points) each, 16 to 1000 ms apart. An unknown name or a frames object outside those limits draws the ring and is reported as a settings problem. Mods read it as `settings().working_spinner`: `null` for the ring, else `{ frames, interval_ms }` with the frames padded with spaces to one length, and `settings().working_spinner_presets` lists `{ name, frames, interval_ms }` for each preset besides the ring (for a picker); draw it as `div().font_family(settings().font_family).frames(frames, interval_ms).child(frames[0])` in `t.working`, centred in a box at least 12 px wide, and the ring as `svg("mods/workspace-chrome/spinner.svg").size(12).spin(900)`. Settings > Agents > Activity has it as "Working spinner".
+- `mods.pane.header_info` (the pane mod's `header_info` setting; settings.json files from before mod settings have it as the top-level `pane_header_info`, still read while the new key is unset): extra words in an agent pane's header, between its
+  name and its status, as a template. Unset or empty (the default): none.
+  Keys: `{ask}` what the agent needs from you while it waits ("approve
+  Bash: make", else "permission", "question"), `{state}` and `{elapsed}`
+  (`<1m`, `3m`, `1h2m`, changing on the minute), and `{branch}`, `{ahead}`
+  (`↑2`), `{behind}` (`↓1`) and `{dirty}` (`*`) from the folder's cached
+  git status, `{subagents}` the agent's live sub-agents (`3 sub-agents`, `3 sub-agents, 1 blocked`,
+  `2 sub-agents blocked`), `{subagent_count}` and `{subagents_blocked}` the same counts as bare numbers (`3`, `1`) for a label of your own (`{subagent_count} 🤖`, a Nerd Font glyph), a segment holding them drawn like `{subagents}` (blocked colour while `{subagents_blocked}` shows, first to go otherwise), and `{machine}` (`local` for this computer), `{remote}` (another machine's name, else empty) and `{space}` (its space's name); each is empty when unknown or zero, and other text is drawn
+  as written. Keys side by side (`{branch}{dirty}`) are drawn a space
+  apart ("main ↑2 *"). `fitHeaderInfo` measures each separator as
+  `sep.trim()` with 4 px either side, so draw it that way, as the shipped
+  `pane` header does (`segments[i].sep` keeps it as written, for a tooltip). `·` or `|` split it into segments: one whose keys are all
+  empty is left out, and where the header is short of room whole segments
+  go from the right, `{subagents}` first and a waiting `{ask}` or blocked
+  `{subagents}` last. Suggested:
+  `"{ask} · {branch}{ahead}{behind}{dirty} · {state} {elapsed} · {subagents}"`. Shells
+  show nothing. Mods read it resolved as `PaneInfo.header_info` and keep
+  what fits with `fitHeaderInfo`. Settings > Mods > Pane header has it as
+  "Header info".
+- `mods.agents.card_info` (the agents mod's `card_info` setting, the top-level `agents_card_info` before mod settings, still read while the new key is unset): what an agent's card in an agents list shows beside its name, as a template in `pane_header_info`'s grammar and keys. Unset, the default `"{remote} · {space}"`: another machine's bare name, then the space; set empty, nothing. Herdr resolves it for each agent when what it shows changes (and on the minute when it has `{elapsed}`), never per frame, as `agents()[i].card_info`: `{ text, segments }` as `header_info`, null when nothing shows, and with `{space}` in the template also `no_space`, the same without the space (null when nothing is left), for a card whose space goes without saying (under its space's header, or when its name is the space); a segment that holds other keys keeps them there. Draw each segment as a chip or words, in order; `card_info` is undefined on builds without it. The agents mod reads the template as `modSettings().card_info` (its schema default while unset; `settings().agents_card_info` is the same, `null` while unset); the shipped `agents` mod draws `card_info` (without the space, which its rows always name) in place of the machine, the default too, so another machine's agents read its bare name, `vps`, as they always have. Settings > Mods > Agents has it as "Card info", with a preview on an agent on another machine.
+- `agents_subagents`: how the agents list shows each agent's live sub-agents. `"tree"` (the default) a row each under it, with their count on its row and a chevron to fold them; `"folded"` the same with every agent folded until opened; `"off"` no sub-agent rows, count or chevron, and a sub-agent with a pane keeps its own row (a blocked sub-agent still moves its parent into Needs you, as the Dock badge counts it). A fold or unfold the person makes against the setting is kept across restarts in the mod's localStorage (one that matches the setting is dropped, so a change of setting reaches it), until the agent is unlisted and has not changed state for 30 days; `agents.fold_all` and `agents.unfold_all` (keys.json, the palette's Fold all agents and Unfold all agents) fold or open every agent listed, and reach the list only while it is on screen. `pane_header_info`'s `{subagents}` doesn't follow it: that key shows wherever the template has it. Mods read `settings().agents_subagents`, `"tree"` when unset. Settings > Agents > Activity has it as "Sub-agents".
+- `agents_subagent_click`: what a click on a sub-agent row in an agents list should open. `"claude"` (the default) the sub-agent in Claude Code's own view (a mod can get there by sending the agent's own keys, after checking it is the one shown), `"transcript"` a popup with the sub-agent's transcript. Herdr only passes it on: it is a preference agents mods may honour, and the shipped `agents` mod doesn't read it (a click on a sub-agent row still focuses the parent agent's pane, or peeks it when that agent isn't listed). Mods read `settings().agents_subagent_click`, `"claude"` when unset. Settings > Agents > Activity has it as "Sub-agent click", after "Sub-agents".
+- `focus_follows_mouse`: `true` focuses a terminal pane (a tab's, or a layout's
+  terminal block) once the pointer rests on it for `focus_follows_mouse_delay_ms`
+  (0 to 2000, default 150), as a click would: the delay counts from the
+  pointer's last move, so a pane it only crosses on the way somewhere else is
+  left alone; at 0 the first move onto a pane focuses it. Off by default;
+  `focus.toggle_follows_mouse` flips it, and Settings > Input > Mouse has
+  it, with the delay while it's on. Only a real pointer move counts:
+  content scrolling or panes moving under a still pointer never move the focus,
+  nor does a jitter under 1 px. After a key, or the focus moving some other way,
+  the pointer must first go more than 4 px from where it was, so a pane focused
+  from the keyboard keeps it while the hand rests on the mouse.
+  Nothing happens while a mouse button is held, while a dialog, popup, peek or
+  menu is open, or while Herdr isn't the active window. Toasts and window
+  overlays don't stop it, but a pane under a window overlay isn't focused
+  through it. Mod blocks, the sidebar and the tab bar never take the focus this way.
+- `default_arrange`: the `pane.arrange` mode tabs made on this screen start
+  in (`tiled`, `bsp`, `master`, `columns` or `rows`), so their splits and
+  closes arrange them from the first split (`bsp` splits the pane asked, the
+  way asked). Absent (the default), or any other
+  value: new tabs have none. Tabs already open keep theirs. The Settings
+  window's Panes page sets it ("New tabs arrange").
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
@@ -943,15 +1202,69 @@ What's about the user, never a look:
   Open / Remove worktree still use Git's checkout list. No mod clones needed.
   The app does not read the TUI's config.toml; set its `[worktrees] directory`
   to the same place if both should create checkouts together.
-- `terminal_line_height` (default 1, 0.8..2), `terminal_cell_width`
+- `terminal_line_height` (default 1.15, 0.8..2; `line_height` is read where it is unset), `terminal_cell_width`
   (default 1, 0.8..2) and `terminal_scroll_speed` (default 1, 0.1..5):
   terminal row height, column width and wheel/trackpad speed, used where the
   layout leaves them unset.
-- `font`, `font_size`, `font_weight`, `font_weight_bold`, `ui_font`: used where
-  the layout doesn't set its own. Herdr (main) leaves these unset. Bigger panels: `zoom`.
+- `font`, `font_size`, `font_weight`, `font_weight_bold`, `ui_font`: used where the layout doesn't set its
+  own. Herdr (main) leaves these unset. Bigger panels: `zoom`.
+- Mods that show code as the terminals do read `settings().terminal_font`: `{ family, size, weight, line_height, fallbacks }`, the terminals' resolved font (the layout's, else the person's, else Herdr's) in a mod's own units. `size` is for `text_size` or an `EditorState`'s `font_size`: it is the terminals' px divided by the panels' scale and text scale, so it draws at the terminals' size whatever `ui_zoom` and `ui_text_scale` are. `weight` is for `font_weight`: `font_weight` less the panels' `ui_font_weight` shift, so it draws at the terminals' weight; a weight whose shifted value would fall outside 100..900 is clamped there, so at the extremes the panel can draw lighter or heavier than the terminals. Both are worked out for the scales of the moment: read them at each render, not once. `line_height` is the terminals' multiple of the font's height (ascent plus descent), not of its size as an element's `line_height` takes it, so use it to size rows rather than passing it on. `fallbacks` is `font_fallbacks`, for information. Panel text takes the panels' `ui_font_thicken`, `ui_text_contrast` and `ui_text_rendering`; to draw text in the terminals' font and glyph rendering, style it `terminal_text()`: it and its children take the terminals' family, weight (with no `ui_font_weight` shift, so don't also pass `weight`), `font_fallbacks`, `font_ligatures`, `font_thicken`, `text_contrast` and `text_rendering`. It sets no size: give it `text_size(size)`. Font styles set on the same element or below still win, so `font_bold()` inside it is 700 (not `font_weight_bold`); inside gpui-base's text and markdown views an explicit default (`font_normal()`, weight 400) takes the terminals' weight instead. It is not the terminal grid: glyphs take their own advances, not cells (`terminal_cell_width` doesn't apply), box and block characters are font glyphs, and faint and dimmed text are the mod's to draw. The Changes panel's diff is styled this way. `settings().font_family` is the same family, kept for mods that read it. On builds without `terminal_font`, `settings().terminal_font` is `undefined`.
 - `font_ligatures`: programming ligatures are off by default; set `true` to
   enable them in terminal fonts such as JetBrains Mono and Fira Code. The cursor
   and background changes (including selections) break ligatures so individual cells stay clear.
+- `font_thicken`: how macOS font smoothing draws terminal text. `"auto"` (the
+  default) leaves it to the system, which thickens light text on a dark
+  background more than dark text on a light one. `true` thickens text the same
+  for every text color, as Ghostty's `font-thicken` does. `false` turns font
+  smoothing off: plain antialiased text, the same for every text color and
+  lighter than either, as Ghostty's `font-thicken = false`. Panels follow
+  `ui_font_thicken` instead.
+- `font_thicken_strength` (0..255): how much `font_thicken: true` thickens,
+  Ghostty's `font-thicken-strength`. Default 255. macOS applies it in a few
+  steps: 0 to about 100 all draw as its lightest smoothing, the one dark text
+  gets under `"auto"`; 255 draws as white text does. With `font_weight` 400
+  and a strength of 30, terminal text matches Ghostty's Regular at strength 30.
+  Changes apply immediately, including text already on screen. The Settings
+  window sets both on its Rendering page under Terminal text: a Thicken picker
+  (Auto, On, Off), and a strength stepper in steps of 16 while it's On.
+- `ui_font_thicken` (`"auto"`, `true` or `false`): the same for the panels'
+  text (every mod, tab, popup, toast and the Settings window), apart from the
+  terminals' `font_thicken`. Emoji are never thickened. `"auto"` (the default)
+  keeps the system's smoothing, where dark text on light draws thinnest.
+- `ui_font_thicken_strength` (0..255): how much `ui_font_thicken: true`
+  thickens, with the same steps as `font_thicken_strength`. Default 255. The
+  Settings window sets both on its Rendering page under Interface text: a "Thicken interface
+  text" picker (Auto, On, Off), and a strength stepper in steps of 16 while
+  it's On.
+- `text_contrast` (0..1): sharpens the edges of terminal text without widening its strokes. When the text is blended, each edge pixel's coverage moves toward an S-curve: faint pixels fade and nearly solid ones fill, so a stroke keeps about the same ink. Thickening adds ink instead. 0 (the default) draws text as rasterised; 1 uses the full curve. Try 0.5 first. Panels follow `ui_text_contrast`. Changes apply immediately. The Settings window sets it on its Rendering page under Terminal text, with a "Contrast" stepper in steps of 0.1.
+- `faint_opacity` (0..1): the opacity faint (dim, SGR (Select Graphic Rendition) 2) terminal text draws at, as Ghostty's `faint-opacity`. Default 0.5; 1 draws faint text like the rest. Changes apply immediately. The Settings window sets it on its Rendering page under Terminal text, with a "Faint text" stepper in steps of 0.1.
+- `font_fallbacks` (a list of family names): fonts terminal text takes a character from, in order, when its own font lacks it, before the system's choice. Default empty. `["ZedMono Nerd Font Mono"]` draws symbols such as ⏺ as Ghostty does with that font as its fallback; bold text takes the fallback's bold face. A fallback glyph keeps its cell, as in Ghostty: in a one-cell character, ink wider or taller than the cell shrinks to fit it, and ink past an edge moves inside; ink already inside its cell is drawn as the font draws it. Nerd Font icons (private use characters) the font lacks don't use this list: they always come from the bundled Symbols Nerd Font, fitted to their cells. Families that aren't installed are skipped. Changes apply immediately. The Settings window doesn't set it.
+- `ui_text_contrast` (0..1): the same for the panels' text (every mod, tab, popup, toast and the Settings window), apart from the terminals' `text_contrast`. Icons are left as drawn. Default 0. The Settings window sets it on its Rendering page under Interface text, with an "Interface contrast" stepper in steps of 0.1.
+- `unfocused_dim` (0..1): while the Herdr window isn't the active one, it fades this fraction of the way toward the background, so a glance shows which window has the keyboard. What fades is `unfocused_dim_scope`'s choice. The fade waits until the window has been inactive for 150 ms, so another app taking the focus for a moment (a notification, an app raising itself and giving the focus back) doesn't flash the window; then it switches at once, with no fade. Back in Herdr, everything is at full brightness at once. 0 (the default) never dims; try 0.3. The Settings window sets it on its Window page under Inactive window, with a "Dim when inactive" stepper in steps of 0.1.
+- `unfocused_dim_scope` (`"window"` or `"text"`): what `unfocused_dim` fades. `"window"` (the default) fades the whole window evenly toward the theme's background: panels, sidebar, tabs, pane headers, terminals with their backgrounds, and every overlay, toast, popup and tooltip on top. `"text"` fades only terminal text (every color, bold and faint included) toward the terminal's background, leaving backgrounds, selection, find highlights, the cursor and the panels as they are. The Settings window sets it on its Window page under Inactive window, as "Dim".
+- `sidebar_shade` (`"flat"`, `"active"` or `"always"`): when the sidebars and bars (theme color `chrome`) take a shade darker than their flat color. `"flat"` (the default) never shades; `"active"` shades them while Herdr is the active window and goes back to flat when it isn't; `"always"` shades in both. On a dark theme the shade sits level with `canvas` (the theme's own when it sets one); light themes keep their sidebar, so it has no effect there. A theme, look or settings.json `colors.chrome` keeps that color in every mode. Mods see the color in use through `theme().chrome`. The Settings window sets it on its Window page, as "Sidebar shade".
+- `panel_colors` (`"tinted"` or `"classic"`): how the panels derive the colors a theme doesn't set. `"tinted"` (the default) steps each from the terminal's background toward the theme's own foreground, as described under `themes/<name>.json`. `"classic"` is plain white, black and warm grey around the background with translucent borders and a darker sidebar: `canvas` and `chrome` 16% and 32% toward black on a dark theme, toward warm grey on a light one. `sidebar_shade` has no effect with `"classic"`, nor on a theme or look that keeps classic panels (see `themes/<name>.json`); `settings().panels_in_use` says which derivation is drawing. A theme's, look's or settings.json's own `colors` win in both. The Settings window sets it on its Window page, as "Panel colours".
+- `toast_position` (`"bottom-right"`, `"bottom-left"`, `"bottom-center"`, `"top-right"`, `"top-left"` or `"top-center"`): where toasts show, the core-update notice with them. `"bottom-right"` (the default) leaves it out of settings.json. A bottom stack grows up, the oldest nearest the edge, and on the right or centre starts above the update pill while that shows; a top stack grows down, the newest nearest the edge, starting below the window's top chrome (the system title strip and the layout's bars along the top, its `window_drag` nodes, as drawn). The Settings window sets it on its Window page, as "Notification position" (the window's top row and bottom row of places).
+- `toast_duration` (`"short"`, `"normal"`, `"long"` or `"until-dismissed"`): how long toasts opened from now on stay up (one already open keeps its time). `"normal"` (the default, left out of settings.json) is 5 s, 8 s for errors and warnings (agents that need you or hit an error); `"short"` is 0.6 of that, `"long"` twice it, and `"until-dismissed"` keeps them until clicked (at most 5 still show: a new toast always shows, closing the oldest routine one first, else the oldest error or warning). A toast whose poster set its own `timeout` keeps it (the 1.5 s "Copied"). The core-update notice stays until an update goes through either way. The Settings window sets it on its Window page, as "Notification time".
+- `toast_style` (`"standard"`, `"subtle"`, `"high-contrast"` or `"accent"`): how toasts stand off the window. `"standard"` (the default, left out of settings.json) is the derivation under Themes; `"subtle"` sits closer to the panels (the theme's `popover` where it lifts 1.12:1 off a dark background, a border at 1.35:1, a lighter shadow); `"high-contrast"` holds the border at 3:1 on the background and 2:1 on the toast, title and body at 7:1 and the level marks at 4.5:1, with a deeper shadow (it doesn't start from a theme's own `popover`, which may be too grey for 7:1; a `toast` color you set yourself wins, and then text holds 7:1 where that color allows); `"accent"` tints the surface toward the theme's `accent`. Every style keeps the title and body at 4.5:1 or more and the marks at 3:1 or more, and a theme's or settings.json's own `toast*` colors still win. `toastLooks()` has each style's `toast`, `toast_border`, `toast_shadow`, `toast_foreground`, `toast_muted` and level colors in the current theme, and each `toast_corners` radius. The Settings window sets it on its Window page, as "Notification style", drawing each as a small toast.
+- `toast_corners` (`"square"`, `"slight"` or `"rounded"`): a toast's corners, 0, 4 or 8 px at zoom 1. `"rounded"` (the default) is left out of settings.json. The core-update notice follows it. The Settings window sets it on its Window page, as "Notification corners".
+- `toast_mark` (`"stripe"`, `"dot"` or `"none"`): what shows a toast's level. `"stripe"` (the default, left out of settings.json) is a 3 px stripe in the level's color down the left side and a dot beside the title; `"dot"` the dot alone; `"none"` neither, so only the wording tells the level (an icon a notification brings still shows). Herdr puts it in each toast's props (`props().toast_mark`) when the toast opens, where the toast mod draws it from; a toast already open keeps its mark. The core-update notice follows it. Designs whose shape is their mark ignore it (see `toast_design`). The Settings window sets it on its Window page, as "Notification level mark".
+- `toast_design` (`"card"`, `"pill"`, `"terminal"`, `"outline"`, `"icon-card"` or `"banner"`): a toast's shape, in the colors of `toast_style` and the theme. `"card"` (the default, left out of settings.json) is the toast as above. `"pill"`: one 32 px line with round ends, the dot (for a stripe too) or icon and the title; the body shows as its tooltip. `"terminal"`: the terminal's font and square corners, the level in brackets (`[INFO]`, `[DONE]`, `[WARN]`, `[ERR]`) in the terminal's own blue, green, yellow and red, held to 4.5:1 as text; no other mark. `"outline"`: a see-through backing (`toast_ghost`, the toast's surface at the least opacity under which title, body and level colors hold 4.5:1 with 0.1 to spare over black and over white behind it, so over anything (no hover fill paints over it), with the body and level colors stepped at most halfway toward the title color to get there), a 1 px border and title in the level's color, no other mark. `"icon-card"`: 300 to 400 px, a 36 px level icon (its mark: no other), title and body, and Show (the action's `label`) and Dismiss buttons when the toast has an `action`, 76 px high, 112 with buttons; its level colors are held to 4.5:1, as the banner's are, since Show's label is the surface color on them. `"banner"`: a 40 px strip across the window, along the top or bottom edge as `toast_position`'s top or bottom half says, below the top chrome on top; `toast_offset`'s `y` moves it in, its `x` does nothing, square corners, and a bottom banner sits above the update pill. Banners show one at a time, the newest error or warning, else the newest, with "+N more" for the rest and Show and Dismiss buttons; one waiting behind it doesn't count down, and gets its whole time when it comes forward. `toast_corners` applies to card, outline and icon card; `toastLooks().takes` says which designs take corners and marks. Toasts already open take a new design. The Settings window sets it on its Window page, as "Notification design", drawing each as a small toast.
+- `toast_progress` (`true` or `false`): a 2 px bar in the level's color along a toast's bottom edge, as wide as the share of its time left. Off (the default) is left out of settings.json. A toast kept until clicked has none. While one shows, the window redraws a step at a time, about 48 steps over the shortest such toast's time and 2 to 10 a second, and not at all otherwise. The Settings window sets it on its Window page, as "Notification countdown".
+- `toast_offset` (`{"x": px, "y": px}`, either left out as 0): moves the toast stack in from the window's side (`x`, unused when centred) and from its top or bottom (`y`), at zoom 1, on top of the 16 px margin, to clear a status bar or a layout's own bar; negative values move out, to the window's edge at most. The whole stack moves together, and never under the update pill. Each is kept within -16 to 400; a value outside is brought within and reported as a settings problem. settings.json only.
+- `unfocused_dim_color` (`"#rrggbb"`): the color the whole window fades toward while `unfocused_dim_scope` is `"window"`, laid over it at `unfocused_dim`'s alpha. Unset (the default), it's the theme's background. A mid grey such as `"#4d4d4d"` at 0.25 darkens text and lightens backgrounds together, as Rex does. Anything other than a `"#rrggbb"` color is reported as a problem and the background is used. `"text"` scope ignores it. The Settings window doesn't set it.
+- `text_rendering` (`"grayscale"` or `"subpixel"`, macOS, trial): how terminal text's edges are smoothed. `"grayscale"` (the default) gives each pixel one coverage. `"subpixel"` gives each of a pixel's red, green and blue stripes its own, so edges sit a third of a pixel finer, with faint color fringes up close. It only shows on 1x (non-Retina), unrotated displays in an opaque window; elsewhere text stays grayscale, and a window moved between displays switches by itself. Subpixel glyphs are drawn by swash rather than CoreGraphics, so `font_thicken` and macOS's own light-text thickening become an emboldened outline of about the same weight, and `font_thicken: false` an outline grown to CoreGraphics' unsmoothed weight. Panels follow `ui_text_rendering`. Changes apply immediately. The Settings window sets it on its Rendering page under Terminal text, as "Text smoothing".
+- `ui_text_rendering` (`"grayscale"` or `"subpixel"`, trial): the same for the panels' text, apart from the terminals'. Default `"grayscale"`. The Settings window sets it on its Rendering page under Interface text, as "Interface text smoothing".
+- `subpixel_order` (`"rgb"` or `"bgr"`): the display's color stripes, left to right, for subpixel smoothing. Default `"rgb"`, which most displays are; if subpixel text shows colored fringes on the wrong side of each stroke, try `"bgr"`. The Settings window shows a "Subpixel order" picker while either text is subpixel.
+- `ui_font_weight` (100..900, default 400): the panels' regular text weight
+  (every mod, tab, popup, toast and the Settings window). Text that sets its
+  own weight (a mod's `font_weight(...)` or `font_bold()`, bold labels,
+  markdown bold) moves by as much, within 100..900, so bold stays bolder:
+  at 500, `font_weight(600)` draws at 700. Terminals keep `font_weight`.
+  A variable `ui_font` draws every step; static faces draw the nearest weight
+  they have (the bundled Geist has only Regular). Changes apply live. The
+  Settings window sets it on its Fonts page under Interface text:
+  an "Interface font weight" stepper in steps of 25.
 - `theme`: a theme name or `{light, dark}`; used where the layout sets none.
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
@@ -1010,6 +1323,12 @@ What's about the user, never a look:
   background; this is a threshold, not a guaranteed resulting ratio.
   Box/block, Powerline and sprite glyph colors are never adjusted.
   Changes apply immediately, including text already on screen.
+- `app_icon`: the app's icon. `"classic"` (default), `"midnight"`, `"mirage"`, `"glass"`, `"phosphor"` or `"graphite"`, all drawn from Herdr's own artwork; `"theme"`, the same artwork in the colours of the theme showing (its background, foreground and accent), which changes with the theme, light and dark included; or an absolute path (or one starting `~/`, your home folder) to an `.icns`, `.png` or `.svg` file; a relative path is refused, like any other unknown value. On macOS the Dock shows it from start-up and changes as soon as settings.json does; a file that can't be read is tried again whenever settings change. An install from a checkout (`just install`) also writes it into the app bundle (an `.icns` or `.png`; an `.svg` stays in the Dock only) or, on Linux, the launcher (an `.svg` or `.png`), so Finder, Spotlight and the app switcher match. `"theme"` is drawn while Herdr runs, so it is in the Dock only: an install puts classic on the bundle. Release packages keep the classic icon. Settings > Appearance > Window has it as "App icon".
+- `cell_rounding`: how the terminal grid snaps to whole device pixels: the cell width (the font's advance, then that times `terminal_cell_width`) and the row height (the font's ascent plus descent, times `line_height`). `"outward"` (default) rounds the font's advance down and the row up, so either can be up to a device pixel off the font's size (JetBrains Mono at 13 on a 1x display: 7.8 to 7 pixels). `"nearest"` rounds each to the nearest device pixel, as upstream and Ghostty do (JetBrains Mono at 12 on a Retina display: 14.4 to 14 device pixels). Either way the advance times `terminal_cell_width` rounds to the nearest device pixel (14 × 0.95 = 13.3 to 13), at least one, so the grid is never more than half a pixel off the font's design, as Ghostty sizes its cells. A row rounded below the font's height keeps text centred, so tall glyphs reach past it equally above and below (at most half a device pixel each at `line_height` 1); program backgrounds paint before text and don't cover it, the cursor can. Changes apply immediately.
+- `letter_spacing` and `cell_width` are no longer read: Herdr reports
+  either, in settings.json or a layout's look, as a settings problem until
+  it is removed. Cells are always on whole device pixels (`cell_rounding`);
+  `terminal_cell_width` widens or narrows them.
 - `clipboard_write`: `false` blocks terminal programs from writing the local
   clipboard (default `true`, including remote terminals attached in this window).
   OSC 52 accepts base64 UTF-8 text up to 1 MiB: `c` writes the system clipboard,
@@ -1024,10 +1343,25 @@ What's about the user, never a look:
   pastes clipboard text. Middle-click pastes the clipboard on Windows and does
   nothing on macOS. Programs that capture the mouse still receive middle-clicks.
   Hold Shift while dragging in programs that capture the mouse.
+  Settings > Input > Mouse has it as "Copy on select".
 - `pane_scrollbars`: `false` hides the scroll position thumb at a terminal
   pane's right edge (default `true`). It shows only when the pane has
   scrollback — never on the alternate screen (editors, pagers) — and
   drags to move through it.
+- `focus_border_width` (px at zoom 1, `1` to `3`): the width of the active pane's border where the layout frames panes with a `focus` line; unset, the layout's own width. Every pane in the frame sits in by the wider of this and the `border` width, so the focus moving never resizes a terminal. A value outside `1` to `3` is reported as a problem and drawn at the nearer end. Its color is the theme color `focus` (set `colors.focus`), which a layout's frame draws where its `focus` line names it. The Settings window sets both on its Panes page, as "Focus border" (From theme, or one of the theme's colors as it is now) and "Focus border width" (Layout, 1, 2 or 3 px).
+- `cursor_style` (`"block"`, the default, `"beam"`, `"underline"` or `"block_hollow"`): the terminals' cursor shape until a program sets its own. A program's DECSCUSR (`CSI Ps SP q`, as editors send for insert and normal mode) wins over it; `Ps` `0` (or left out) and a full reset (RIS) go back to it, as in Ghostty and kitty. A change applies at once in every terminal whose program hasn't set a shape, and is kept for a later reset in the others. `"block"` fills the cell and shows its character in the background color, `"beam"` is 2 px at the cell's left, `"underline"` 2 px at its foot, `"block_hollow"` the cell's outline. A pane without the focus draws its cursor as the cell's outline, whatever the shape. Herdr doesn't blink the cursor: blinking shapes (`Ps` `1`, `3`, `5`) draw steady. Cursor trails and pulses start from and end on the shape as drawn. The Settings window sets it as "Cursor style" on its Cursor page (Appearance > Cursor), whose preview draws the chosen shape.
+- `cursor_trail` (`"off"`, `"panes"` or `"all"`): `"panes"` draws a trail from one caret into the next whenever the keyboard focus moves between carets of the main window: between panes of the shown tab (keys, a click, `pane.go`, `agent.next`, float cycling, a split or close), from a pane into a text field (the command palette, find, a rename dialog, a mod's input in an overlay) and back as it closes, and from one field to another, in `cursor_trail_style`'s look, gone within `cursor_trail_duration_ms` (the `"tail"` once it has caught up, within three times that). Each end is the terminal's cursor as drawn (a block's cell, a beam's or an underline's strip), its cell while hidden (agents hide theirs at their input), else the pane's middle when the cursor is scrolled out of view; a pane that isn't a terminal gets none. A text field's end is its caret where it is drawn, blinking or not. Focus that leaves a field for something with no caret (a list, a button) draws nothing until it reaches a caret again. Trails draw above everything in the window, dialogs included, so one into the palette shows. Text fields in other windows (the Settings window, a mod's own window) draw none. Both ends are where the layout puts the cursor: while panes slide (`pane_motion`), a trail into a sliding pane ends where that pane lands, not on the pane as it moves, and a layout change while a trail runs (another split, a resize, a zoom) turns it toward the new place from where it is drawn. A trail that starts while another is still drawn starts from what that one drew, so a quick second move bends the trail rather than restarting it. `"all"` also draws one when the focused pane's cursor jumps, as kitty does: once it has been still for `cursor_trail_settle_ms` and has moved more than `cursor_trail_min_cells` from where it last settled, from there to here, so typing (one cell at a time) never draws and output moving the cursor draws nothing until it pauses; a hidden cursor draws none (so agents, which hide theirs at their input, get no in-pane trails), and other panes' cursors never do. In a focused text field, `"all"` draws as its caret jumps more than `cursor_trail_min_cells` (columns measured in the terminals' cell width, rows in the field's line height), with no settle wait, since a field's caret is drawn where it rests: a click elsewhere in the text, Home or End, a word jump, a select all that moves the caret, or the palette clearing its query draw; typing, a character at a time, doesn't. While a field (a pane's find bar) has the focus, its pane's own cursor jumps draw none. A program's output before it is ready for input is ruled by `cursor_trail_startup`. `"off"` (the default) draws nothing and costs nothing. On macOS, while Reduce motion is on (System Settings > Accessibility > Display), no trail or pulse draws, whatever these settings say; the app follows the switch as it changes. While a trail or pulse runs, the frames it asks for draw it alone: the layout, panes and mods aren't drawn again for them (a mod's render runs only when something it shows changes). The Settings window sets the cursor settings on its Cursor page (Appearance > Cursor): "Cursor trail" (Off, When focus moves, Every jump: `"off"`, `"panes"`, `"all"`), "Trail style" while it's on, "Arrival effect", "Effect time" while either is on, and "Settle time" and "Ignore moves up to", "While a program starts" for Every jump.
+- `cursor_trail_style` (`"comet"`, `"tail"`, `"sweep"`, `"warp"`, `"blaze"` or `"blaze_tapered"`): how the trail looks. `"comet"` (the default): a glowing streak whose head is about a cursor block across: the whole of it at once, its round nose on the new cursor with a soft glow round it, brightest at the head and fading to nothing toward its rounded tail end, which retracts into the cursor easing out as the streak fades. The head swells as it launches and settles, its glow peaks early and eases away, and the head pinches into the cursor as it lands. `"tail"`: kitty's trail, the cursor stretched from the old place to the new in the cursor's color at full strength, its corners chasing the cursor's (those ahead of the move fastest), the cursor itself cut out of it; it lasts until every corner has caught up, and fades only while the cursor is hidden. `"sweep"`: a solid block from the old cursor shrinking into the new one. `"warp"`: the cursor block on springs, after Neovide's stretching cursor: it stretches along the move and narrows across it, its front runs past the new cursor (about a fifteenth of the way, and never more than one and a half cell heights) and springs back, and it settles into the cursor. `"blaze"`: a solid beam the cursor's height from the old cursor to the new, amber with a red edge and a thin glow (or `cursor_trail_color` with a deeper edge, when set), faint at the old end and full at the cursor; it doesn't travel: the old end is pulled into the cursor within `cursor_trail_duration_ms`, slowly, then fast, then slowly. `"blaze_tapered"`: the same, narrowing to a thin line at the old end, with less glow. The cursor itself is never painted over. The looks follow sahaj-b/ghostty-cursor-shaders, and the blaze kitty's bundled blaze trail.
+- `cursor_arrival` (`"off"`, `"ripple"`, `"boom"`, `"ripple_rect"` or `"boom_rect"`): a pulse at the new cursor as the focus lands in another pane or text field, with or without the trail (`cursor_trail` off draws the pulse alone), and with `cursor_trail: "all"` also after a jump or a change of the cursor's shape in the focused pane, or a jump of the focused field's caret. `"ripple"` is an expanding ring, `"boom"` an expanding disc, `"ripple_rect"` and `"boom_rect"` the same as cursor-shaped boxes; each fades as it grows over `cursor_trail_duration_ms`. `"off"` (the default) draws none.
+- `cursor_arrival_size` (`0` to `2`, default `1`; `0` turns the pulse off): how far the arrival pulse spreads, times its usual reach (a ring grows two cell heights past half a cell, a box 1.2 cell heights past the cell); where it starts stays the same. A value outside the range is used at the nearer end.
+- `cursor_arrival_intensity` (`0` to `2`, default `1`; `0` turns the pulse off): how strongly the arrival pulse is drawn, times its usual opacity (never past fully opaque) and, for `"ripple"` and `"ripple_rect"`, the ring's stroke, so a stronger ring is bolder as well as more opaque. A value outside the range is used at the nearer end.
+- `cursor_trail_duration_ms` (`50` to `1000`, default `120`): how long the trail and the arrival pulse take; the comet's tail eases into the cursor over all of it. For `"tail"` it is the slowest corner's decay, kitty's `cursor_trail_decay` second value (the fastest is a quarter of it, as kitty's default `0.1 0.4`): in that time a corner closes all but 1/1024 of its way, so `400` is kitty's default and a long jump's tail lasts about that long, a short one less. A value outside the range is reported as a problem and used at the nearer end.
+- `cursor_trail_settle_ms` (`0` to `500`, default `10`) and `cursor_trail_min_cells` (`0` to `50` each, default `2`): with `cursor_trail: "all"`, how long the program must leave the cursor still before a move counts (measured from the program's own cursor moves, as kitty does, not from what is drawn), and kitty's start threshold: one number for both axes, or `[columns, rows]` as kitty's two values; a move of at most that many columns and at most that many rows from where it last settled is ignored (so a diagonal step is one), and one past either draws: the default draws for three cells or more, `[8, 1]` ignores moves along the line of up to eight cells but draws for two rows, and `0` draws every move. The Settings window shows the two as "Ignore moves across up to" and "Ignore moves down up to", and writes one number while they're equal. Scrolling back, a resize or a settings change only re-settles, so none of them is a jump. Values outside the ranges are reported as problems and used at the nearer end.
+- `cursor_trail_startup` (`"prompt"`, the default, `"quiet"` or `"every"`): with `cursor_trail: "all"`, what a program's output before it is ready for input draws: a new or respawned shell's output until its first prompt, and a command's (`exec zsh`, `ssh` and its banner) until the next prompt, read from the marks a shell writes around its prompt (OSC 133, see Copy last output); a full-screen program is ready at once, and one that marks no prompts after 3 s from its first output. `"prompt"`: nothing while it starts, then, as it reaches its prompt, one trail from where the cursor was as it started (the prompt the command left, or a new screen's first cursor, where the focus trail landed) to where it is ready, if that is more rows down than `cursor_trail_min_cells` allows; however often the output pauses, one trail, and a bare prompt drawn on the line the cursor was on draws none; ready without a prompt (full screen, or after 3 s) it draws as `"quiet"`. `"quiet"`: nothing; a new or respawned shell's move onto its first prompt within those 3 s draws none either, and a command's onto the next prompt draws as any other jump. `"every"`: no startup rule, every settle of the output draws as a jump. The Settings window shows it as "While a program starts" (At the prompt, Quiet, Every jump) while "Cursor trail" is Every jump.
+- `cursor_trail_particles` (`"off"`, the default, or `"pixiedust"`): particles along each trail's path, with any look: glittering dust shed from the old cursor to the new one over 80 ms (three a cursor size along the path, 4 to 48), flying off at random, slowing, falling and shrinking as they fade over about 0.5 to 0.8 s, in the trail's color, dimming as they near the cursor and never over it; the last eight moves' dust stays alive together. It stays where it was shed on the screen (it doesn't scroll with the text), and a tab change clears it. Its own lifetime, not `cursor_trail_duration_ms`. After kitty's pixiedust trail.
+- `cursor_trail_motion_blur` (`true`, or `false`, the default): with `"tail"`, a motion blur behind it, so a fast move reads as one smooth streak rather than hops from frame to frame: each frame also draws the ground the tail's back edge swept since the last, rising from none at the old back edge to full at the new one, never over the cursor; the head stays solid. Other looks ignore it.
+- `cursor_trail_color` (`"#rrggbb"`): the color of the trail and the arrival pulse (the comet's core paler); unset (the default), the theme's `cursor`. Anything else is reported as a problem and the cursor color is used. The Settings window doesn't set it.
+- `pane_motion` (`"none"`, the default, or `"basic"`): `"basic"` slides the shown tab's panes from where they were to where they go when `pane.arrange`, `pane.swap`, `pane.split` (and `terminal.open` beside a pane) or `pane.close` changes its layout, over `pane_motion_ms` (`50` to `1000`, default `160`), easing out. A new pane grows out of the edge it was split from; a closed one goes at once and the rest slide into its space. Terminals keep their size while they move (text pinned top left, the rest the pane's background), so each program is resized once, when its pane lands, and mods and `panes()` see only where panes land. Zooming, resizing (with the mouse or `pane.resize`), moving a pane to another tab and switching tabs never slide. A slide lands at once on another layout change, a press, a tab switch, a change of cell size or window scale, when a split inside the tab draws a border, padding or background of its own (or the tab's root a border or padding), and when more than `pane_motion_max_panes` (`1` to `64`, default `16`) panes would move. On macOS, Reduce motion (System Settings > Accessibility > Display) turns it off, followed as it changes. Values outside the ranges are reported as problems and used at the nearer end. The Settings window doesn't set them.
 - `telemetry`: `false` stops anonymous usage data and deletes what wasn't
   sent (on when absent; Settings → Privacy shows each report word for
   word, and `telemetry()` in mods). Once a day the app sends counts:
@@ -1081,6 +1415,36 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   Invalid JSON is reported in `programs.error` (a valid file has no error).
 - It follows what runs in the terminal now (lazygit, nvim), else what it
   started with.
+- `resume`: how to bring the program back after a reboot, when herdr-core gives its kept terminal a fresh shell. While it runs, Herdr records the command line that resumes it in `data/resume.json` here; `session.resume` (and the toast `resume_agents` asks with) types it back in. Claude Code ships with one:
+
+  ```json
+  "claude": { "resume": {
+      "session": { "file": "~/.claude/sessions/{pid}.json", "field": "sessionId", "when": { "kind": "interactive" } },
+      "drop": { "--resume": 1, "-r": 1, "--session-id": 1, "--continue": 0, "-c": 0, "--fork-session": 0, "--from-pr": 1 },
+      "append": ["--resume", "{session_id}"] } }
+  ```
+
+  `drop` takes flags out of the command line it ran with (the number is
+  how many values each takes at most), the rest (model, permissions)
+  stays, then `append` is added, `{session_id}` being its session. The
+  session comes from the agent's own report, the terminal label
+  `herdr.session.<program key>=<id>` (or `<id>@<pid>`, honored only for
+  that process; an empty value clears it), which a hook sets with
+  `hc label "$HC_TERMINAL_ID" herdr.session.claude=<id>`, else from
+  `session.file` (`{pid}`: the program's process id; `~/`: the home of
+  the machine it runs on), whose `field` is the
+  id and whose `when` fields must all match. An id is at most 256 letters,
+  digits or `_ . / : = + -` and never starts with `-`, and an `append`
+  word uses only those characters; others are refused (a rule with a bad
+  word is dropped and named in `programs.error`).
+  `{ "rerun": true }` runs the same command line again; `"resume": {}`
+  turns a shipped rule off. Claude Code writes its session file once, at
+  start, so after `/clear` or `/resume` only a hook's label is current.
+  Other agents need a rule with `append` (e.g.
+  `"codex": { "resume": { "append": ["resume", "{session_id}"] } }`) and a
+  hook that reports the id.
+- `session_name`: where the program's session keeps its own name, read for `session` and `label` on panes (see Panes): `{ "file", "field", "when"? }` as in `resume.session`, the file read only for terminals on this computer, once per process and again when its modification time moves. Claude Code ships with `"session_name": { "file": "~/.claude/sessions/{pid}.json", "field": "name" }`; a name needs a letter or digit.
+- A record goes when its program ends in a terminal that kept running (the person quit it), when its terminal goes while Herdr watches, or when another session replaces it; a reboot or core restart keeps it.
 
 ## Mods: `mods/<name>/`
 
@@ -1088,10 +1452,15 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 ~/.config/herdr-app/mods/<name>/
   main.js       the mod's view, if it has one
   link.js       the terminal link handler, if it has one
-  mod.json      where it first appears: { "place": "right" | "left" | "top" | "bottom" | "none", "size": 320 }
+  mod.json      where it first appears: { "place": "right" | "left" | "top" | "bottom" | "none", "size": 320 }, palette "actions", terminal "menu_items"
+  mod.schema.json   (optional) the settings it takes, drawn in Settings > Mods
   *.js, *.svg   more modules ("./ui.js"), its own icons
 ```
 
+- Settings a person can change: declare them in `mod.schema.json` beside `mod.json` (point `mod.json` at it with `"$schema": "./mod.schema.json"` for editors), as JSON Schema under `properties.settings.properties`, one entry per setting: `{ "title", "description", "type", "default", "enum", "minimum", "maximum", "examples" }`, plus `"x-labels"` (a label per `enum` value), `"x-step"` and `"x-unit"` for numbers, and `"format": "duration" | "size"` for text holding `"15s"` or `"2 MB"`. Settings > Mods gives the mod a page with a row per setting: a choice for `enum`, a switch for `boolean`, a stepper for `number` or `integer`, else a text field offering `examples[0]` as "Use suggested". The person's values are written to settings.json as `mods.<name>.<key>`, only those that differ from the default, never into the mod's folder, so an update keeps them. Read them with `modSettings()`: the schema's defaults with the person's values over them; a change redraws the copies whose render read them (no reload, and no other mod redraws), so read it at each render. For work outside render, `await nextModSettings()` resolves with the new values each time this mod's own change, whether through `setModSetting`, Settings or an edit to settings.json; a change to another mod's settings never reaches it. Don't write the defaults again in `main.js`: the schema is where they live.
+
+- `"actions"` in `mod.json` adds entries to the command palette, listed under the mod's name: `[{ "title": "Send to all terminals", "command": "mod.open", "args": { "props": { "target": "shells" } }, "keywords": "broadcast" }]`. `command` is an app command (see Commands) run with `args` (optional), or one of the mod's own `<mod>.<command>` (no `args`), delivered to its `nextCommand()` as a key would, while a copy is shown (Herdr can't check the command's name; `mod.clone` renames them); `keywords` (optional) are more words to find it by. `mod.open` without a `name` opens this mod, so an action can open the mod's own overlay with props that say what it's for. An entry the app can't run (no title, an unknown command, a misspelled or missing argument) is left out and named in `herdr-app status` and `herdr-app check`, as is a mod.json Herdr can't read; the mod's other entries and fields still count. Saving `mod.json` updates the palette, and a removed mod's actions go with it. `modActions()` lists every mod's actions as the palette shows them.
+- `"menu_items"` in `mod.json` adds entries to the terminal right-click menu (the shipped `menu`'s pane menu, also what `pane.menu` opens), after Herdr's own and before Close pane, one group per mod under a divider: `[{ "title": "Move to…", "command": "mod.open", "when": "pane", "icon": "move.svg" }]`. They act on the terminal right-clicked, not the focused one: an argument `pane` or `terminal` the command takes and the entry leaves out is filled with the clicked target's, and `mod.open` gets `props.target` (`{pane, terminal, selected, cwd, last_output}`, as a terminal menu's `props().target`, replacing a `target` of the entry's own props), so `mod.open` without a `name` opens this mod for that pane. `when` (optional) shows it only if the terminal had a selection (`"selected"`), its folder is known (`"cwd"`) or it is a tab's pane (`"pane"`, not a layout terminal block); an entry filling `pane` needs one too. `icon` (optional) is an `.svg` in the mod's folder; otherwise the command's. Entries are checked as `actions` are and named in `herdr-app status` and `herdr-app check`. `menuItems()` lists them with `mod`, `args`, `when`, `icon` (a path for `svg()`) and `fill` (the arguments to fill: `pane`, `terminal`, `props`), so a layout's own `terminal_menu` can show them; nothing is added to it otherwise.
 - `"focusable": true` in `mod.json` lets `pane.go` give a shown copy the keyboard.
   It gets `"focus"` from `nextCommand()`: focus your own handle then
   (`this.handle.focus()`) and handle keys with `on_key_down`. The copy gets `"focus"`
@@ -1262,7 +1631,7 @@ Rules:
 - **Animate natively, never with a timer.** Every redraw of a mod redraws
   the whole window, so `cx.timer.every(90, () => cx.notify())` for a
   spinner costs real battery. Use `.frames(["⠋", "⠙", …], 90)` (shows
-  each string in turn as the element's text), `svg(arc).spin(900)` (turns
+  each string in turn as the element's text, in a box as wide as the widest, grayscale), `svg(arc).spin(900)` (turns
   an icon once every 900 ms: a ring spinner, e.g.
   `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
@@ -1273,6 +1642,7 @@ Rules:
   and stop when it turns false. Read it in `render` and restart when true.
   `window()` is null when there is no window (`herdr-app check`), so use `?.`.
   See `herdr.d.ts` for what each platform reports.
+- **An agent at work shows the person's spinner.** Read `settings().working_spinner` (see `working_spinner` under The person) rather than picking your own, so every mod spins the same way.
 
 ### UI
 
@@ -1285,6 +1655,7 @@ Chained builders with GPUI's snake_case names: `div()`, `h_flex()`,
 `.hover((s) => s.bg(c))`, `.on_scroll_wheel(...)`, `.on_pinch(...)`. Mouse buttons are `left`,
 `right`, `middle`, `back` and `forward`; the last two are the mouse's side buttons. Keyboard: `this.h = cx.focus_handle()`
 in init, `.track_focus(this.h).on_key_down((e, cx) => …)`, `this.h.focus()`.
+Tab and Shift-Tab never reach `on_key_down` (they move focus): bind them in the mod's keys.json section (Keys).
 `ScrollHandle` from `gpui-base` scrolls a plain `overflow_*_scroll()` or
 `overflow_*_scrollbar()` area from code. Create `this.scroll = ScrollHandle.new()`
 in `init`, attach `.track_scroll(this.scroll)`, then call
@@ -1344,7 +1715,8 @@ Markdown source range, including offsets found with `markdown.indexOf(query)`.
 When `s.position` is present, place a popup with
 `openOverlay({ mod: "selection-actions", kind: "popup", at: s.position })`.
 `EditorState.new({
-language, value, readonly, font_family: settings().font_family, syntax: {
+language, value, readonly, font_family: settings().terminal_font.family,
+font_size: settings().terminal_font.size, syntax: {
 keyword: theme().ansi5, ... } })` + `Editor.new(state)` is a code view (readonly)
 or editor with syntax highlighting, line numbers and folding. For Markdown
 source, set `language: "markdown"` or `"md"`. The `syntax` keys are `heading`,
@@ -1357,6 +1729,10 @@ Tab indents by 2 spaces. Set `tab_size` (1 to 16) for the number of spaces per
 indent and the spacing of the indent guides. Set `hard_tabs: true` to insert
 literal tabs. The text renderer chooses the displayed width of tab characters.
 Once a file's style is known, call `state.set_tab_size(4, false)`.
+An editor keeps the `font_size` it was made with while the panels' scales
+change under it, so it matches the terminals only until `zoom`, `ui_zoom` or
+`ui_text_scale` changes: make it again from a fresh `settings().terminal_font`
+to follow them (or pass a size of your own).
 A viewer opens beside the shell as a pane: `pane.split {direction, mod, props: { file }}`.
 The full surface is in `gpui-kit.d.ts` next to this file.
 
@@ -1368,18 +1744,28 @@ All of it is in `herdr.d.ts`. In short:
   machine, branch), `machines()` (name, null for this computer; layout:
   `loading`, `ready`, or `unavailable` on this connection; loading ends on
   the first read even if it fails, and offline machines are unavailable),
-  `agents()` (status, app, space, tab, pinned, focused and `since`, which is
-  null when the initial time is unknown and stays the same when looking at a
-  "done" agent on any Herdr client turns it "idle"), `terminals()` (every core
-  terminal), `focused()`, `layout()`, `theme()` (every color by
+  `agents()` (status, app, space, tab, label, session, pinned, focused,
+  card_info and `since`, which is null when the initial time is unknown and
+  stays the same when looking at a "done" agent on any Herdr client turns it
+  "idle"), `terminals()` (every core terminal), `focused()`, `layout()`,
+  `theme()` (every color by
   name: background (the terminals', cards), canvas (behind cards), chrome
   (sidebars, bars), surface, popover, raised, hover, selected, border,
   input (a stronger border), foreground, muted, dim, accent,
-  accent_foreground, solid and solid_foreground (a primary button),
-  selection, working, blocked, done, idle, unknown, ansi0..15; light and
-  dark themes name the same ones), `settings()` (with `dark`: the
-  appearance now), `keys()`, `commands()` (every app
-  command, its arguments and what it does), `layouts()` (the layout names).
+  accent_foreground, solid and solid_foreground (a primary button), ring
+  (focus rings), focus (the active pane's border), selection, working,
+  blocked, done, idle, unknown, ansi0..15, and the
+  toast's own: toast, toast_border, toast_shadow, toast_foreground,
+  toast_muted, toast_info, toast_success, toast_warning, toast_error; light
+  and dark themes name the same ones), `settings()` (with `dark`: the
+  appearance now), `window()` (with `scale_factor`: device pixels per px
+  of the screen the window is on, 1 or 2, changing live as it moves to
+  another screen; round sizes to whole device pixels with it), `keys()`,
+  `commands()` (every app
+  command, its arguments and what it does), `modActions()` (every mod's palette
+  actions: mod, title, command, args, keywords), `menuItems()` (every mod's
+  terminal menu items: mod, title, command, args, when, icon, fill),
+  `layouts()` (the layout names).
   `focused().agent` is the agent an agent block shows.
   `focused().space`/`tab` describe the current window context. With a layout terminal
   block focused, `pane` and `shown` are null; `terminal` and `cwd` describe that block,
@@ -1391,15 +1777,41 @@ All of it is in `herdr.d.ts`. In short:
   text, widths and wraps for copy-mode motions and searches, or returns null without
   an attached view. Reading rows does not subscribe to terminal output.
   For composition navigation: `run("pane.focus", {terminal: nextAddress})`.
+  `recentPlaces()`: where the person has been, newest first (pane, terminal, tab,
+  space, machine, at), one place per pane, at most 20. A place counts once they
+  stay on it 300 ms, by any means (keys, clicks, commands, `agent.focus`, tab and
+  space switches) on any Herdr client of this machine; overlays and popups never
+  count, so a go-to popup sees where the person was before it opened. A place is a
+  pane: `agent.focus` on a sub-agent shown only in an agent block records none. Closed panes
+  stay in it until pushed out: check them against `panes()`. Kept across restarts
+  in the core document `herdr.focus` (see herdr-core below).
   Terminal copy/paste and implicit right-click routing follow the focused block.
+  Reads subscribe: a copy re-renders only when something it read
+  changes, so read what you show and no more. Each call returns a fresh
+  copy of the whole list: read it once per render into a variable, not
+  once per row. A hidden copy (another tab's pane header, an inactive
+  stack child) is not redrawn until shown.
+- Git: `gitStatus(folder, { on, files })`: the status of the repo `folder` is in (branch, head, upstream, ahead, behind, staged, unstaged, untracked, conflicted, root, name, linked; with `files: true`, each changed file's path and git's two status letters), `null` until the first answer, `false` outside a repo. Cached and shared by every mod: git runs once per change on disk (ignored folders don't count), never once per mod or per render, and the copy re-renders when that folder's answer changes. Read it in render instead of running `git status` on a timer. `nextGitStatus(folder, { on, files, after })` resolves with `{ status, revision }` once there is an answer newer than `after` (for work outside render); `refreshGitStatus(folder, { on })` asks again now. Another machine's folder (`on`) has no watcher: refresh it when a command ends there; it is also asked again when read a minute old. To keep a fallback for builds without them, `import * as herdr from "herdr"` and check `typeof herdr.gitStatus === "function"`.
 - Floating: `placement()` (null unless this copy floats).
 - Act: `run(command, args)`.
 - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
   returns an id; the mod gets `props().overlay` and closes itself with
   `closeOverlay(id)`; Esc closes the top dialog or popup. `frame: "none"`
   drops Herdr's border, corners and shadow so the mod draws its own.
-  `notify({ title, body, level, icon, timeout })` posts a notification, drawn
-  by the layout-chosen mod (default: `toast`).
+  `notify({ title, body, level, icon, timeout })` posts a notification, drawn by the layout-chosen mod
+  (default: `toast`) in an overlay as wide as its content (200 to 340 px) and at least 40 px high, 72 with a body (blank text is none),
+  growing to show the whole text, wrapped (`props().fitHeight`, from `props().toast_height` up), unless a `height`
+  is set or the design is a pill or banner (one line). Toasts past the window's far edge scroll.
+  It goes after `timeout` ms when given (the person's `toast_duration` doesn't change it), else after
+  5 s (8 s for errors and warnings) scaled by `toast_duration`, or not until clicked. A replacement
+  `toast` mod finds the level mark to draw in `props().toast_mark` (the
+  person's, as the design takes it: a pill's stripe is a dot, the outline,
+  terminal and icon card draw none)
+  and their design in `props().toast_design` (with `toast_font` for
+  `"terminal"` and `toast_more` on the banner shown); Herdr sizes, frames
+  and places each design, and draws `toast_progress`'s bar.
+  At most 5 toasts show: past that the oldest close, routine ones before
+  errors and warnings, never the one just posted.
 - Windows (`kind: "window"`): stay open until closed, over the layout and
   under dialogs; a press the mod doesn't stop drags it (stop it on your
   controls, like a title bar's buttons), it stays where dropped, and the one
@@ -1415,6 +1827,7 @@ All of it is in `herdr.d.ts`. In short:
   `timeout` is milliseconds, defaults to 30,000 and is capped at 600,000 (10 minutes),
   locally and remotely. It rejects on timeout, if the program cannot start or the machine cannot be reached.
   `hc(args)` (`hc read <t>` gives a terminal's text),
+  `terminalLines(terminal, { lines })` (the screen's last lines that carry anything, from the app's own grid, as `{ text, faint }`: `faint` lists the `[start, end)` `text.slice` stretches drawn faint, SGR 2, such as Claude Code's suggested next prompt; null when no tab here holds it),
   `home()`, `appHome()`, `playSound("done" | "blocked" | file)`.
   `knownAgents({ on })`: the agents people can start (programs.json's
   `run`), most picked first, each `installed` or not there (asked of the
@@ -1446,10 +1859,25 @@ All of it is in `herdr.d.ts`. In short:
   title changes, not on every render.
 - App icon badge: `setBadge(text)` puts `text` on the app's Dock icon (macOS; other platforms
   ignore it), e.g. `setBadge(blocked ? String(blocked) : null)`. The last call wins; `null` or `""`
-  clears it.
+  clears it. A mod's badge shows over the waiting-agents count (`dock_badge`); clearing it shows
+  the count again.
+- System notifications: `systemNotify({ tag, title, body })` posts a native notification
+  (Notification Center on macOS) as Herdr. A newer one from this mod with the same `tag`
+  replaces the older one; other mods' tags never clash with yours. `withdrawSystemNotification(tag)`
+  takes it down. `nextSystemNotificationClick()` resolves with `{ tag }` when the person clicks
+  one this mod posted, after Herdr comes forward; the mod decides what a click does
+  (e.g. `run("agent.focus", { terminal })`). A click on one from an earlier run (it can start
+  Herdr) waits until this mod loads. Herdr posts none on its own, and decides nothing about when:
+  check `window().active` if one should only show while the person is away. macOS asks permission
+  the first time; Send a test notification in Settings > Alerts (`app.test_notification`) asks
+  while the person is there. A build not run from an app bundle posts none.
+  Fork: `agent: { app, state }` (state `blocked`, `error` or `done`) gives it the person's
+  `notification_sounds`, `notification_marks` and `notification_icons` for that agent. The
+  shipped `notifications` mod posts the agent alerts this way; Herdr runs it in every layout
+  without drawing it (a background mod).
 - `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
-  sees it; setting re-renders all), `nextCommand()` (key commands for this
+  sees it; setting re-renders the copies that read that key), `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).
 
 Mods are trusted code: commands and network access (including `fetch`) are unrestricted.
@@ -1468,6 +1896,20 @@ including a small herdr-core skill you can install with the user's permission.
 - Other machines: `hc machine ls`; `hc run --on <machine> ...` starts a
   terminal there (`vps/t7`), `hc exec --on <machine> git status` runs one
   command there and prints exactly its output.
+- Focus history: the core document `herdr.focus`, read and written with
+  `doc.get`/`doc.set` through the API (application programming interface)
+  only, is `{"v": 1, "places": [{pane, terminal, tab, space, machine, at},
+  ...]}`, newest first, at most 20, one place per pane; `pane` (a
+  non-empty string) and `at` (an integer, ms since the Unix epoch) are
+  required. Herdr app windows write it on this machine's core when the
+  person settles on a pane. Any client may add a visit: read, merge (the
+  union by `pane`, the later `at` winning, sorted by `at` newest first
+  then `pane`, cut to 20), and `doc.set` with the version read; on
+  `conflict`, read and merge again. Write only when the merge adds a
+  visit, and keep fields and entries you don't read. A stored `v` above 1
+  is a newer shape: read it, never write it. A value that isn't an object
+  with an integer `v` is unreadable, and the app's next write replaces it.
+  `{"v": 1, "places": []}` clears it.
 
 ## Keep in mind
 

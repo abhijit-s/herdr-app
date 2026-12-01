@@ -1,14 +1,22 @@
 // The bar on top of a peeked agent (an overlay the agents list opens for a
 // sub-agent, or a terminal address link): who it is and how it's doing, ↗ to
 // go to its pane (or, without one, keep it as a tab in a space on its machine:
-// the shown one, else its nearest ancestor's, else the first), ✕ to close.
-// Props: { terminal, overlay }.
+// the shown one, else its nearest ancestor's, else the first), ✕ to close (a
+// popup's program ends with it, as it does for any way the overlay closes; a
+// kept one is the person's tab and stays). Props: { terminal, overlay }.
 
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, spaces, run, theme, props, closeOverlay } from "herdr";
+import { agents, terminals, panes, spaces, run, theme, props, closeOverlay, settings } from "herdr";
 
-const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+// The person's working_spinner: the ring, or frames in the terminal font,
+// centred in a fixed width so nothing beside it moves as they change.
+function working(t) {
+  const s = settings().working_spinner;
+  if (!s) return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
+  return div().min_w(12).flex_none().flex().justify_center().font_family(settings().font_family).text_color(t.working).frames(s.frames, s.interval_ms).child(s.frames[0]);
+}
+
 // The icon from the app's program table: a one-color glyph or a picture.
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -72,7 +80,7 @@ export default class Peek extends View {
     const parent = k?.parent ? terminals().find((p) => p.address === k.parent) : null;
     const home = panes().some((p) => p.terminal === terminal);
     const space = home ? null : this.keepSpace(terminal, k?.parent);
-    const glyph = st === "working" ? SPIN[0] : st === "idle" ? "○" : st ? "●" : "·";
+    const glyph = st === "idle" ? "○" : st ? "●" : "·";
     return h_flex()
       .size_full()
       .px(12)
@@ -82,7 +90,7 @@ export default class Peek extends View {
       .border_b(1)
       .border_color(t.border)
       .text_size(12)
-      .child(div().w(12).flex_none().text_color(t[st] ?? t.dim).when(st === "working", (el) => el.frames(SPIN, 90)).child(glyph))
+      .child(st === "working" ? working(t) : div().w(12).flex_none().text_color(t[st] ?? t.dim).child(glyph))
       .when(Boolean(pic), (el) => el.child(pic))
       .child(div().truncate().font_semibold().text_color(t.foreground).child(k?.name || k?.template || k?.program?.name || terminal || ""))
       .when(Boolean(st), (el) => el.child(div().flex_none().text_color(t[st] ?? t.dim).child(WORDS[st] ?? st)))
@@ -91,12 +99,18 @@ export default class Peek extends View {
       .when(home || Boolean(space), (el) =>
         el.child(
           this.button(t, "keep", home ? "↗ go to" : "↗ keep", () => {
-            if (space && !space.active) run("space.select", { id: space.id });
-            run(home ? "pane.focus" : "terminal.keep", { terminal });
+            // A keep closes the peek itself once it took; one that failed leaves it up.
+            if (!home) {
+              if (space && !space.active) run("space.select", { id: space.id });
+              return run("terminal.keep", { terminal });
+            }
+            run("pane.focus", { terminal });
             closeOverlay(overlay);
           }),
         ),
       )
-      .child(this.button(t, "close", "✕", () => closeOverlay(overlay)));
+      .child(
+        this.button(t, "close", "✕", () => closeOverlay(overlay)),
+      );
   }
 }

@@ -120,6 +120,8 @@ fn from_host(value: &HostValue) -> Value {
         HostValue::Object(map) => {
             Value::Object(map.iter().map(|(k, v)| (k.clone(), from_host(v))).collect())
         }
+        // The fork's shared snapshot parts (`HostValue::Json`, "Mod reads share one copy").
+        HostValue::Json(v) => (**v).clone(),
     }
 }
 
@@ -293,6 +295,23 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("feedbackPasteImage", Value::Null),
         ("feedbackAttachImages", json!([])),
         ("feedbackClearImages", Value::Null),
+        // The fork's own exports (FORK.md).
+        ("recentPlaces", json!([])),
+        ("layoutSpacing", Value::Null),
+        ("modActions", json!([])),
+        ("menuItems", json!([])),
+        ("toastLooks", json!({ "styles": {}, "designs": {}, "takes": {}, "radius": {}, "font_family": "Monospace" })),
+        ("modSchemas", json!([])),
+        ("modSettings", json!({})),
+        ("setModSetting", json!({ "compact": true })),
+        ("gitStatus", Value::Null),
+        ("refreshGitStatus", Value::Null),
+        ("headerInfoPreview", Value::Null),
+        ("cardInfoPreview", Value::Null),
+        ("fitHeaderInfo", json!([{ "sep": "", "text": "main", "ask": false }])),
+        ("headerTextWidth", json!(24)),
+        ("systemNotify", Value::Null),
+        ("withdrawSystemNotification", Value::Null),
     ];
 
     let mut module = HostModule::new("herdr").declarations(declarations);
@@ -372,6 +391,10 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("feedbackPickImages", json!([])),
         ("sendFeedback", Value::Null),
         ("nextCommand", json!("focus")),
+        ("terminalLines", Value::Null),
+        ("nextSystemNotificationClick", json!({ "tag": "ks" })),
+        ("nextModSettings", json!({})),
+        ("nextGitStatus", json!({ "status": false, "revision": 1 })),
     ];
     for (name, reply) in async_replies {
         let state = state.clone();
@@ -393,6 +416,9 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
             },
         );
     }
+
+    // The fork's cursor effect preview: a plain box here.
+    module = module.component("CursorPreview", |_, _, _| gpui::IntoElement::into_any_element(gpui::div()));
 
     module
 }

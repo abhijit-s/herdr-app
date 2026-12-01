@@ -481,6 +481,14 @@ impl TestAppContext {
         self.test_window(window_handle).simulate_resize(size);
     }
 
+    /// HERDR: serves the app's assets (the svgs it draws, say) from `source`.
+    pub fn set_asset_source(&self, source: impl crate::AssetSource) {
+        let source: Arc<dyn crate::AssetSource> = Arc::new(source);
+        let mut app = self.app.borrow_mut();
+        app.svg_renderer = crate::SvgRenderer::new(source.clone());
+        app.asset_source = source;
+    }
+
     /// Simulates a change in whether the platform is presenting the window.
     pub fn simulate_window_visibility_change(
         &self,

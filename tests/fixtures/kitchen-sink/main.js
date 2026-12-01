@@ -143,6 +143,28 @@ import {
   setShared,
   nextCommand,
   watchFolder,
+  // The fork's own exports (FORK.md).
+  terminalLines,
+  recentPlaces,
+  layoutSpacing,
+  modActions,
+  menuItems,
+  systemNotify,
+  withdrawSystemNotification,
+  nextSystemNotificationClick,
+  toastLooks,
+  gitStatus,
+  nextGitStatus,
+  refreshGitStatus,
+  fitHeaderInfo,
+  headerInfoPreview,
+  cardInfoPreview,
+  headerTextWidth,
+  modSettings,
+  nextModSettings,
+  setModSetting,
+  modSchemas,
+  CursorPreview,
 } from "herdr";
 
 class ChildCard extends View {
@@ -443,6 +465,22 @@ export default class KitchenSink extends View {
     void focused();
     void layout();
     void layoutOptions();
+    void layoutSpacing();
+    void recentPlaces();
+    void modActions();
+    void menuItems();
+    void toastLooks();
+    void modSchemas();
+    void modSettings("kitchen-sink");
+    void setModSetting("compact", true, "kitchen-sink");
+    void gitStatus("/fixture/project", { files: true });
+    refreshGitStatus("/fixture/project");
+    void headerInfoPreview("{branch}");
+    void cardInfoPreview(null);
+    void fitHeaderInfo([{ sep: "", text: "main", ask: false }], 200, 12);
+    void headerTextWidth("main", 12);
+    systemNotify({ tag: "ks", title: "Kitchen Sink" });
+    withdrawSystemNotification("ks");
     void layouts();
     void commands();
     void herdrWindow();
@@ -492,6 +530,10 @@ export default class KitchenSink extends View {
       await feedbackPickImages();
       await sendFeedback(preview.body, []);
       await nextCommand();
+      await terminalLines("t1", { lines: 5 });
+      await nextSystemNotificationClick();
+      await nextModSettings();
+      await nextGitStatus("/fixture/project", { after: 0 });
       await localStorage.flush();
       this.events.push("async-done");
       acx.notify(this.childEntity);
@@ -852,6 +894,7 @@ export default class KitchenSink extends View {
           .child(window.paint_path(fillPath, grad).size(24))
           .child(window.paint_path(strokePath, "#38bdf8").size(24))
           .child(this.childEntity)
+          .child(CursorPreview.new("ks-cursor", {}))
           .child(fps_monitor().anchor("top_right").frame_budget(16.6))
           .child(pairedScrollArea)
           .child(div().id("ks-ox").w(24).h(24).overflow_x_scroll().child("x"))

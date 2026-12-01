@@ -2,7 +2,7 @@ use super::*;
 use gpui::{IntoElement, Render, TestAppContext, VisualTestContext};
 use std::ops::Deref;
 use herdr_shell::{ShellRoot, ShellRuntime, policy::Policy};
-use std::{cell::Cell, rc::Rc, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Instant};
+use std::{cell::Cell, rc::Rc, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -29,6 +29,282 @@ impl Render for Mounted {
     fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
         self.0.clone()
     }
+}
+
+/// Stands in for `AppWindow`: the window's root, rendered on every draw.
+struct Counted(gpui::Entity<ShellRoot>, Rc<Cell<usize>>);
+impl Render for Counted {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        self.1.set(self.1.get() + 1);
+        self.0.clone()
+    }
+}
+
+const RING_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><path d="M6 1a5 5 0 0 1 5 5"/></svg>"#;
+
+/// Draws the window as a frame request would.
+fn draw(cx: &mut TestAppContext, handle: gpui::AnyWindowHandle) {
+    handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+}
+
+/// Loads `fixture` into the window and draws it until the mod has rendered.
+fn settle(cx: &mut TestAppContext, handle: gpui::AnyWindowHandle) {
+    for _ in 0..3 {
+        cx.run_until_parked();
+        draw(cx, handle);
+    }
+    cx.run_until_parked();
+}
+
+/// The rendered frame's animated monochrome sprites (spinners, glyph
+/// frames) and polychrome ones (emoji frames), as a present after moving the
+/// clock on by `advance` would show them.
+fn animated(cx: &mut TestAppContext, handle: gpui::AnyWindowHandle, advance: Duration) -> (Vec<gpui::MonochromeSprite>, Vec<gpui::PolychromeSprite>) {
+    cx.executor().advance_clock(advance);
+    handle.update(cx, |_, window, cx| {
+        window.advance_painted_animations(cx);
+        let mono = window.painted_monochrome_sprites().into_iter().filter(|s| s.animation != gpui::SpriteAnimationId::NONE).collect();
+        let poly = window.painted_polychrome_sprites().into_iter().filter(|s| s.animation != gpui::SpriteAnimationId::NONE).collect();
+        (mono, poly)
+    }).unwrap()
+}
+
+fn turns(sprites: &[gpui::MonochromeSprite]) -> Vec<gpui::TransformationMatrix> {
+    sprites.iter().map(|s| s.transformation).collect()
+}
+
+fn alphas(sprites: &[gpui::MonochromeSprite]) -> Vec<f32> {
+    sprites.iter().map(|s| s.color.a).collect()
+}
+
+/// How often the rendered frame's animations ask for a present, in whole
+/// milliseconds (the interval is a rate's reciprocal, so not exact).
+fn interval(cx: &mut TestAppContext, handle: gpui::AnyWindowHandle) -> Option<u64> {
+    handle.update(cx, |_, window, _| window.painted_animation_frame_interval()).unwrap().map(|d| (d.as_secs_f64() * 1000.).round() as u64)
+}
+
+// A spinner turns at each present with no window render, no script and no
+// rebuild of the mod, in a view whose opacity changes on hover too.
+#[gpui::test]
+fn spinners_turn_without_drawing_the_window(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    for hover in ["", ".hover(el => el.opacity(0.9))"] {
+        let fixture = Fixture::new(&format!(r#"
+import {{ View, div, svg }} from "gpui-kit";
+export default class extends View {{
+  render() {{
+    return div().size_full(){hover}
+      .children([1, 2, 3].map(() => svg("ring.svg").size(12).spin(900)));
+  }}
+}}"#));
+        std::fs::write(fixture.0.join("ring.svg"), RING_SVG).unwrap();
+        cx.set_asset_source(herdr_shell::AppAssets::new(fixture.0.clone()));
+        let runtime = ShellRuntime::new_isolated().unwrap();
+        let renders = Rc::new(Cell::new(0));
+        let counted = renders.clone();
+        let window = cx.add_window(|window, cx| Counted(runtime.try_load(&fixture.0, window, cx).unwrap(), counted));
+        let handle: gpui::AnyWindowHandle = window.into();
+        settle(cx, handle);
+        let (first, _) = animated(cx, handle, Duration::ZERO);
+        assert_eq!(first.len(), 3, "three spinners on screen ({hover:?})");
+        assert_eq!(interval(cx, handle), Some(100), "about 10 steps a second ({hover:?})");
+        let (drawn, before) = (renders.get(), runtime.read_metrics());
+        let mut last = turns(&first);
+        for _ in 0..5 {
+            let (now, _) = animated(cx, handle, Duration::from_millis(100));
+            assert_eq!(now.len(), 3);
+            assert_ne!(turns(&now), last, "each step turns the spinners ({hover:?})");
+            last = turns(&now);
+        }
+        let after = runtime.read_metrics();
+        assert_eq!(renders.get(), drawn, "a spinner step rendered the window ({hover:?})");
+        assert_eq!(after.script_renders(), before.script_renders());
+        assert_eq!(after.materializations(), before.materializations(), "a spinner step rebuilt the mod ({hover:?})");
+
+        // Something outside the mod changes: the window draws, replaying the
+        // cached mod, whose spinners keep turning.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), drawn + 1, "the window drew ({hover:?})");
+        for _ in 0..2 {
+            let (now, _) = animated(cx, handle, Duration::from_millis(100));
+            assert_eq!(now.len(), 3, "replayed spinners are on screen ({hover:?})");
+            assert_ne!(turns(&now), last, "and still turn ({hover:?})");
+            last = turns(&now);
+        }
+        assert_eq!(runtime.read_metrics().materializations(), before.materializations(), "the replay rebuilt the mod ({hover:?})");
+
+        window.update(cx, |_, window, cx| window.replace_root(cx, |_, _| Empty)).unwrap();
+        draw(cx, handle);
+        assert!(animated(cx, handle, Duration::ZERO).0.is_empty(), "a frame without spinners turns nothing");
+        assert_eq!(interval(cx, handle), None, "and nothing keeps the window presenting ({hover:?})");
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+    }
+}
+
+// A `frames` spinner steps as a ring does: each present shows the frame the
+// shared clock is on, with no window render, no script and no rebuild of the
+// mod. CoreText shapes it, so its glyphs are real sprites.
+#[cfg(target_os = "macos")]
+#[test]
+fn frames_step_without_drawing_the_window() {
+    let cx = &mut TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, std::sync::Arc::new(gpui_apple::AppleTextSystem::new()));
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    let fixture = Fixture::new(r#"
+import { View, div } from "gpui-kit";
+export default class extends View {
+  render() {
+    return div().size_full().child(div().child("Pi"))
+      .child(div().frames(["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"], 80).child("⠋"));
+  }
+}"#);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let renders = Rc::new(Cell::new(0));
+    let counted = renders.clone();
+    let window = cx.add_window(|window, cx| Counted(runtime.try_load(&fixture.0, window, cx).unwrap(), counted));
+    let handle: gpui::AnyWindowHandle = window.into();
+    settle(cx, handle);
+    let (first, _) = animated(cx, handle, Duration::ZERO);
+    assert_eq!(first.len(), 10, "ten frames on screen, and nothing else animates");
+    assert_eq!(alphas(&first).iter().filter(|a| **a == 1.).count(), 1, "one frame of ten shown: {:?}", alphas(&first));
+    assert_eq!(interval(cx, handle), Some(80), "a present per 80 ms frame, not per display frame");
+    let (drawn, before) = (renders.get(), runtime.read_metrics());
+    let mut last = alphas(&first);
+    for _ in 0..12 {
+        let (now, _) = animated(cx, handle, Duration::from_millis(80));
+        let shown = alphas(&now);
+        assert_eq!(shown.iter().filter(|a| **a == 1.).count(), 1, "one frame at a time: {shown:?}");
+        assert_ne!(shown, last, "the frame advances");
+        last = shown;
+    }
+    let after = runtime.read_metrics();
+    assert_eq!(renders.get(), drawn, "frame steps rendered the window");
+    assert_eq!(after.script_renders(), before.script_renders());
+    assert_eq!(after.materializations(), before.materializations(), "a frame step rebuilt the mod");
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+// The fastest cycle on screen sets the pace: a slow one drawn first doesn't
+// hold back a fast one drawn after it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_faster_spinner_drawn_later_steps_at_its_own_pace() {
+    let cx = &mut TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, std::sync::Arc::new(gpui_apple::AppleTextSystem::new()));
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    let slow = r#"div().frames(["◐", "◓"], 5000).child("◐")"#;
+    let only_slow = Fixture::new(&format!(r#"import {{ View, div }} from "gpui-kit"; export default class extends View {{ render() {{ return div().size_full().child({slow}); }} }}"#));
+    let both = Fixture::new(&format!(r#"import {{ View, div }} from "gpui-kit"; export default class extends View {{ render() {{ return div().size_full().child({slow}).child(div().frames(["⠋", "⠙", "⠹", "⠸"], 80).child("⠋")); }} }}"#));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&only_slow.0, window, cx).unwrap()));
+    let handle: gpui::AnyWindowHandle = window.into();
+    settle(cx, handle);
+    assert_eq!(interval(cx, handle), Some(5000), "the slow cycle alone");
+    window.update(cx, |_, window, cx| window.replace_root(cx, |window, cx| Mounted(runtime.try_load(&both.0, window, cx).unwrap()))).unwrap();
+    settle(cx, handle);
+    assert_eq!(interval(cx, handle), Some(80), "an 80 ms spinner beside a 5 s one");
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+// Colour emoji take turns as glyphs do, and frames nobody can see (faded out,
+// or drawn in a clear colour) and a list of one frame are left out of the
+// animations, so they don't keep the window presenting.
+#[cfg(target_os = "macos")]
+#[test]
+fn emoji_frames_cycle_and_invisible_frames_are_left_out() {
+    let cx = &mut TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, std::sync::Arc::new(gpui_apple::AppleTextSystem::new()));
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    let fixture = Fixture::new(r##"
+import { View, div } from "gpui-kit";
+export default class extends View {
+  render() {
+    return div().size_full()
+      .child(div().frames(["🌑", "🌓", "🌕"], 200).child("🌑"))
+      .child(div().opacity(0).child(div().frames(["⠋", "⠙"], 80).child("⠋")))
+      .child(div().opacity(0).child(div().frames(["🌑", "🌕"], 150).child("🌑")))
+      .child(div().text_color("#00000000").frames(["◐", "◓"], 90).child("◐"))
+      .child(div().frames(["●"], 80).child("●"));
+  }
+}"##);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let handle: gpui::AnyWindowHandle = window.into();
+    settle(cx, handle);
+    let (mono, poly) = animated(cx, handle, Duration::ZERO);
+    assert!(mono.is_empty(), "no glyph frame animates: nothing invisible, and one frame alone draws plainly");
+    assert_eq!(poly.len(), 3, "the three emoji frames");
+    assert_eq!(poly.iter().filter(|s| s.opacity == 1.).count(), 1, "one emoji frame shown");
+    assert_eq!(interval(cx, handle), Some(200), "only the emoji cycle keeps the window presenting");
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+// A spinner nobody can see (faded out, or drawn in a clear colour) is left
+// out of the frame's animations, so it doesn't keep the window presenting
+// ~10 times a second.
+#[gpui::test]
+fn invisible_spinners_do_not_keep_the_window_presenting(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    let fixture = Fixture::new(r##"
+import { View, div, svg } from "gpui-kit";
+export default class extends View {
+  render() {
+    return div().size_full()
+      .child(svg("ring.svg").size(12).spin(900))
+      .child(div().opacity(0).child(svg("ring.svg").size(12).spin(900)))
+      .child(svg("ring.svg").size(12).text_color("#00000000").spin(900));
+  }
+}"##);
+    std::fs::write(fixture.0.join("ring.svg"), RING_SVG).unwrap();
+    cx.set_asset_source(herdr_shell::AppAssets::new(fixture.0.clone()));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let handle: gpui::AnyWindowHandle = window.into();
+    settle(cx, handle);
+    assert_eq!(animated(cx, handle, Duration::ZERO).0.len(), 1, "only the visible spinner turns");
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+}
+
+// `spin` takes any number a script hands the bridge: a non-finite period is
+// ignored and a huge one clamped, so none of them panics the UI thread while it
+// draws. `.spin()` rejects these in JavaScript, but a script can call the global
+// `__apply` itself, which is the path the clamp guards.
+#[gpui::test]
+fn spin_with_an_absurd_period_draws_without_panicking(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    herdr_shell::policy::set_default(Policy::new());
+    let fixture = Fixture::new(r##"
+import { View, div, svg } from "gpui-kit";
+const spun = (ms) => {
+  const ring = svg("ring.svg").size(12);
+  let accepted = true;
+  try { ring.spin(ms); } catch { accepted = false; }
+  if (accepted) throw new Error("spin(" + ms + ") was accepted");
+  __apply(ring.__id, "spin", [ms]);
+  return ring;
+};
+export default class extends View {
+  render() {
+    return div().size_full().children([Infinity, NaN, 1e300].map(spun));
+  }
+}"##);
+    std::fs::write(fixture.0.join("ring.svg"), RING_SVG).unwrap();
+    cx.set_asset_source(herdr_shell::AppAssets::new(fixture.0.clone()));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let handle: gpui::AnyWindowHandle = window.into();
+    settle(cx, handle);
+    assert_eq!(animated(cx, handle, Duration::from_millis(100)).0.len(), 1, "only the clamped period spins");
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -1039,4 +1315,123 @@ export default class extends View {
     assert!(start.elapsed() < Duration::from_millis(200));
     cx.run_until_parked();
     window.update(cx, |_, window, _| window.remove_window()).unwrap();
+}
+
+#[gpui::test]
+fn virtual_list_rows_carry_their_own_handlers(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, point, px};
+    cx.update(herdr_shell::init);
+    // A card per row, as the agents sidebar draws them: the card notes a
+    // focus, its pin stops propagation, and hover swaps what the card shows.
+    let fixture = Fixture::new(r#"
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, v_virtual_list } from "gpui-base";
+import { note } from "fixture";
+export default class extends View {
+  init() { this.hovered = null; }
+  render() {
+    return v_flex().w(300).h(200).child(v_virtual_list("cards", 100, 40, (i) => `a${i}`, (range) => {
+      const rows = [];
+      for (let i = range.start; i < range.end; i++) {
+        const key = `a${i}`;
+        rows.push(h_flex().id(`card-${key}`).h(40)
+          .on_hover((on, cx) => { if (on) { this.hovered = key; note(`hover ${key}`); cx.notify(); } })
+          .on_click(() => note(`focus ${key}`))
+          .child(div().id(`pin-${key}`).w(20).h(20).on_click((_e, cx) => { cx.stop_propagation(); note(`pin ${key}`); }))
+          .child(this.hovered === key ? "pin" : key));
+      }
+      return rows;
+    }).on_item_click((key) => note(`item ${key}`)));
+  }
+}"#);
+    let notes = Rc::new(RefCell::new(Vec::new()));
+    let calls = notes.clone();
+    herdr_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push(a.string(0)?.to_owned());
+            Ok(HostValue::Null)
+        })
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let frame = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        visual.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    frame(&mut visual);
+    frame(&mut visual);
+
+    // The second card spans 40..80; its pin is the 20px square at its top left.
+    visual.simulate_mouse_move(point(px(150.), px(60.)), None, Modifiers::default());
+    frame(&mut visual);
+    visual.simulate_click(point(px(150.), px(60.)), Modifiers::default());
+    frame(&mut visual);
+    visual.simulate_click(point(px(10.), px(50.)), Modifiers::default());
+    frame(&mut visual);
+    // The test pointer starts at the window's origin, over the first card.
+    assert_eq!(*notes.borrow(), vec!["hover a0", "hover a1", "focus a1", "item a1", "pin a1"]);
+}
+
+/// The Settings window's cursor effect preview through the real shell path: a
+/// mod draws `CursorPreview`, a click in it plays the effect over frames asked
+/// one at a time, none are asked once it ends, and the mod's script renders
+/// once throughout (its frames build the page's elements, not the script).
+#[gpui::test]
+fn the_cursor_preview_plays_in_a_mod_without_running_its_script_per_frame(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let source = r#"
+import { View, div } from "gpui-kit";
+import { CursorPreview, note } from "herdr";
+export default class extends View {
+  render() {
+    note();
+    return div().size_full().child(CursorPreview.new("p", {}));
+  }
+}"#;
+    let fixture = Fixture::new(source);
+    let renders = Rc::new(Cell::new(0u32));
+    let counted = renders.clone();
+    herdr_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("herdr")
+            .component("CursorPreview", |args, window, cx| crate::window::cursor_preview::element(args.id(), window, cx))
+            .function("note", move |_| { counted.set(counted.get() + 1); Ok(HostValue::Null) })
+    ).unwrap());
+    cx.update(|_| crate::settings::set(crate::settings::Settings {
+        cursor_trail: crate::settings::CursorTrail::Panes,
+        cursor_trail_style: crate::settings::TrailStyle::Warp,
+        cursor_arrival: crate::settings::Arrival::Ripple,
+        cursor_trail_duration_ms: 60,
+        ..crate::settings::Settings::default()
+    }));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let frame = |visual: &mut VisualTestContext| {
+        let asked = visual.update(|window, cx| {
+            let asked = window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+            asked
+        });
+        visual.run_until_parked();
+        asked
+    };
+    for _ in 0..2 { frame(&mut visual); }
+    assert_eq!(frame(&mut visual), 0, "at rest, no frames");
+    let scripted = renders.get();
+    assert!(scripted >= 1, "the mod rendered");
+    visual.simulate_click(gpui::point(gpui::px(300.), gpui::px(40.)), Default::default());
+    visual.run_until_parked();
+    let (start, mut ran) = (Instant::now(), 0);
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        if frame(&mut visual) == 0 { break; }
+        ran += 1;
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "it ends");
+    }
+    assert!(ran >= 3, "the effect ran over several frames: {ran}");
+    assert_eq!(frame(&mut visual), 0, "and none once it ended");
+    assert_eq!(renders.get(), scripted, "the script didn't run for the preview's frames");
+    visual.update(|window, _| window.remove_window());
+    visual.run_until_parked();
 }

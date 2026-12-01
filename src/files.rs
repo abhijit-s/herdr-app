@@ -30,7 +30,7 @@ impl Revisions {
             self.next += 1;
             self.all = self.next;
         }
-        for root in changed.iter().filter_map(|path| mod_of(path).map(|name| PathBuf::from("mods").join(name))).collect::<HashSet<_>>() {
+        for root in changed.iter().filter_map(|path| code_root(path)).collect::<HashSet<_>>() {
             self.next += 1;
             self.roots.insert(root, self.next);
         }
@@ -49,7 +49,7 @@ impl FileEvents {
         let revisions = self.revisions.clone();
         move |root| {
             let relative = root.strip_prefix(&base).ok()?;
-            if relative.components().count() != 2 || !relative.starts_with("mods") {
+            if relative.components().count() != 2 || code_root(relative).is_none() {
                 return None;
             }
             let mut revisions = revisions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -59,17 +59,30 @@ impl FileEvents {
     }
 }
 
-fn changes(base: &Path, event: notify::Result<notify::Event>) -> (Changed, bool) {
-    let Ok(event) = event else { return (Vec::new(), true) };
+/// What an event means: the files to reload, the code files whose folder gets
+/// a new revision (the reloads plus the app's own `frame/` mods, which load
+/// fresh rather than reload), and whether every revision is stale.
+fn changes(base: &Path, event: notify::Result<notify::Event>) -> (Changed, Changed, bool) {
+    let Ok(event) = event else { return (Vec::new(), Vec::new(), true) };
     if !event.need_rescan() && matches!(event.kind, notify::EventKind::Access(_)) {
-        return (Vec::new(), false);
+        return (Vec::new(), Vec::new(), false);
     }
     let rescan = event.need_rescan() || event.paths.iter().any(|path| {
-        base.starts_with(path) || path.strip_prefix(base).is_ok_and(|relative| relative.starts_with("mods") && mod_of(relative).is_none())
+        base.starts_with(path) || path.strip_prefix(base).is_ok_and(|relative| {
+            (relative.starts_with("mods") || relative.starts_with("frame")) && code_root(relative).is_none()
+        })
     });
-    let changed = event.paths.iter().filter_map(|path| path.strip_prefix(base).ok())
-        .filter(|path| watched(path)).map(Path::to_path_buf).collect();
-    (changed, rescan)
+    let relative: Vec<&Path> = event.paths.iter().filter_map(|path| path.strip_prefix(base).ok()).collect();
+    let changed: Changed = relative.iter().filter(|path| watched(path)).map(|path| path.to_path_buf()).collect();
+    let code = relative.iter().filter(|path| frame_file_counts(path)).map(|path| path.to_path_buf()).chain(changed.iter().cloned()).collect();
+    (changed, code, rescan)
+}
+
+/// A file in one of the app's own `frame/` mods that is its code (not the
+/// typings the runtime writes into it, nor an editor's hidden or backup file).
+fn frame_file_counts(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    parts.next().is_some_and(|c| c.as_os_str() == "frame") && mod_file_counts(parts)
 }
 
 /// Starts watching `home`; None if the OS watcher can't start (the app then
@@ -85,8 +98,8 @@ pub fn watch(home: &Path, #[cfg(test)] executor: gpui::BackgroundExecutor) -> Op
     let event_revisions = revisions.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let mut revisions = event_revisions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (changed, rescan) = changes(&base, event);
-        revisions.changed(&changed, rescan);
+        let (changed, code, rescan) = changes(&base, event);
+        revisions.changed(&code, rescan);
         drop(revisions);
         if !changed.is_empty() {
             #[cfg(not(test))]
@@ -155,6 +168,9 @@ static FOLDERS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Fol
 const BATCH: std::time::Duration = std::time::Duration::from_millis(150);
 /// At most this many folders watched for mods at once.
 const MAX_FOLDERS: usize = 64;
+/// FSEvents can drop events silently under load, so a folder a mod waits on
+/// is reported wholly changed this often.
+const FOLDER_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_PENDING: usize = 1024;
 #[cfg(target_os = "linux")]
 const MAX_DIRECTORIES: usize = 4096;
@@ -182,7 +198,8 @@ pub async fn next_change(path: String) -> Result<Vec<String>, String> {
                 return Err(format!("already watching {MAX_FOLDERS} folders"));
             }
             let generation = Arc::new(());
-            all.insert(root.clone(), Folder { _watcher: start_folder(&root, generation.clone())?, generation, waiters: Vec::new(), pending: HashSet::new() });
+            let (stop, _feed) = start_folder(&root, generation.clone(), FOLDER_SWEEP)?;
+            all.insert(root.clone(), Folder { _watcher: stop, generation, waiters: Vec::new(), pending: HashSet::new() });
         }
         let f = all.get_mut(&root).unwrap();
         if !f.pending.is_empty() {
@@ -288,7 +305,7 @@ mod linux {
     }
 }
 
-fn watch_directories(root: &Path) -> Result<HashSet<PathBuf>, String> {
+pub(crate) fn watch_directories(root: &Path) -> Result<HashSet<PathBuf>, String> {
     #[cfg(target_os = "linux")]
     {
         linux::watch_directories(root)
@@ -305,12 +322,15 @@ fn folder_watch_mode() -> RecursiveMode {
 }
 
 fn add_pending(pending: &mut HashSet<String>, root: &Path, paths: impl IntoIterator<Item = PathBuf>) {
+    let root_path = root;
     let root = root.to_string_lossy().into_owned();
     for path in paths {
         if pending.contains(&root) {
             break;
         }
-        if pending.len() >= MAX_PENDING {
+        // The root itself (an event on the folder, a sweep or rescan reaching
+        // a kept list) is a root invalidation too.
+        if path == root_path || pending.len() >= MAX_PENDING {
             // A root invalidation means refresh everything, not a partial path list.
             pending.clear();
             pending.insert(root.clone());
@@ -322,8 +342,7 @@ fn add_pending(pending: &mut HashSet<String>, root: &Path, paths: impl IntoItera
 
 fn collect_event(event: notify::Event, root: &Path, directories: &HashSet<PathBuf>, pending: &mut HashSet<String>, removed: &mut HashSet<PathBuf>) -> bool {
     if event.need_rescan() {
-        pending.clear();
-        pending.insert(root.to_string_lossy().into_owned());
+        all_changed(pending, root);
         // With dropped events any directory may have been replaced.
         removed.extend(directories.iter().cloned());
         return true;
@@ -340,9 +359,14 @@ fn collect_event(event: notify::Event, root: &Path, directories: &HashSet<PathBu
     refresh
 }
 
-fn start_folder(root: &Path, generation: Arc<()>) -> Result<std::sync::mpsc::Sender<()>, String> {
+/// What the native watcher hands the folder's worker; tests feed it too.
+type Feed = std::sync::mpsc::SyncSender<notify::Result<notify::Event>>;
+
+/// The folder's worker, and the feed its watcher sends into.
+fn start_folder(root: &Path, generation: Arc<()>, sweep: std::time::Duration) -> Result<(std::sync::mpsc::Sender<()>, Feed), String> {
     let mut directories = watch_directories(root).inspect_err(|e| tracing::warn!("{e}"))?;
     let (tx, events) = std::sync::mpsc::sync_channel(1024);
+    let feed = tx.clone();
     let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = overflow.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -360,6 +384,7 @@ fn start_folder(root: &Path, generation: Arc<()>) -> Result<std::sync::mpsc::Sen
     let root = root.to_path_buf();
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
+        let mut next_sweep = std::time::Instant::now() + sweep;
         'watching: loop {
             if matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                 break;
@@ -376,8 +401,7 @@ fn start_folder(root: &Path, generation: Arc<()>) -> Result<std::sync::mpsc::Sen
                     Ok(Err(_)) => {
                         removed.extend(directories.iter().cloned());
                         refresh = true;
-                        pending.clear();
-                        pending.insert(root.to_string_lossy().into_owned());
+                        all_changed(&mut pending, &root);
                     }
                     Err(_) => break,
                 }
@@ -385,8 +409,16 @@ fn start_folder(root: &Path, generation: Arc<()>) -> Result<std::sync::mpsc::Sen
             if overflow.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 removed.extend(directories.iter().cloned());
                 refresh = true;
-                pending.clear();
-                pending.insert(root.to_string_lossy().into_owned());
+                all_changed(&mut pending, &root);
+            }
+            // A fixed cadence, not pushed back by real events: under load real
+            // and dropped events arrive together.
+            let now = std::time::Instant::now();
+            if now >= next_sweep {
+                next_sweep = now + sweep;
+                if is_waited(&root, &generation) {
+                    all_changed(&mut pending, &root);
+                }
             }
             if cfg!(target_os = "linux") && refresh {
                 // Rescan off the notify callback thread: adding watches blocks on it.
@@ -428,7 +460,21 @@ fn start_folder(root: &Path, generation: Arc<()>) -> Result<std::sync::mpsc::Sen
             }
         }
     });
-    Ok(stop)
+    Ok((stop, feed))
+}
+
+fn all_changed(pending: &mut HashSet<String>, root: &Path) {
+    pending.clear();
+    pending.insert(root.to_string_lossy().into_owned());
+}
+
+/// A mod is waiting on this folder now. Mostly avoids a spurious wake: a
+/// waiter that drops before delivery gives one harmless early one.
+fn is_waited(root: &Path, generation: &Arc<()>) -> bool {
+    folders().get_mut(root).is_some_and(|f| {
+        f.waiters.retain(|w| !w.is_closed());
+        Arc::ptr_eq(&f.generation, generation) && !f.waiters.is_empty()
+    })
 }
 
 fn remove_folder(root: &Path, generation: &Arc<()>) {
@@ -454,6 +500,15 @@ fn deliver_pending(root: &Path, generation: &Arc<()>, pending: HashSet<String>) 
         }
     }
     true
+}
+
+/// The folder whose code a file belongs to: `mods/<name>`, or `frame/<name>`
+/// for the app's own mods.
+fn code_root(rel: &Path) -> Option<PathBuf> {
+    let mut parts = rel.components();
+    let top = parts.next()?.as_os_str();
+    (top == "mods" || top == "frame").then_some(())?;
+    Some(Path::new(top).join(parts.next()?.as_os_str().to_str()?))
 }
 
 /// Source file metadata, excluding generated editor helpers and directory mtimes.
@@ -538,8 +593,8 @@ mod tests {
             let mut revisions = Revisions::default();
             revisions.roots.insert("mods/one".into(), 0);
             revisions.roots.insert("mods/two".into(), 0);
-            let (changed, rescan) = changes(base, event);
-            revisions.changed(&changed, rescan);
+            let (changed, code, rescan) = changes(base, event);
+            revisions.changed(&code, rescan);
             assert!(revisions.all > 0);
             assert!(!changed.contains(&PathBuf::from("mods/one")));
             assert!(!changed.contains(&PathBuf::from("mods/two")));
@@ -555,12 +610,40 @@ mod tests {
         let event = notify::Event::new(notify::EventKind::Any)
             .set_flag(notify::event::Flag::Rescan)
             .add_path(base.join("mods/one/main.js"));
-        let (changed, rescan) = changes(base, Ok(event));
-        revisions.changed(&changed, rescan);
+        let (changed, code, rescan) = changes(base, Ok(event));
+        revisions.changed(&code, rescan);
         assert_eq!(changed, vec![PathBuf::from("mods/one/main.js")]);
         assert!(revisions.all > 0);
         assert!(revisions.roots[Path::new("mods/one")] > revisions.all);
         assert_eq!(revisions.roots[Path::new("mods/two")], 0);
+    }
+
+    #[test]
+    fn frame_mods_get_revisions_without_reloading() {
+        let base = Path::new("/home/probe");
+        let (_, changes_rx) = async_channel::unbounded();
+        let events = FileEvents { changes: changes_rx, root: base.to_path_buf(), revisions: Default::default() };
+        let revision = events.revision_provider();
+        let palette = base.join("frame/palette");
+        let settings = base.join("frame/settings");
+        assert_eq!(revision(&palette), Some(0), "a frame mod has a revision, so loading it walks no tree");
+        assert_eq!(revision(&base.join("frame")), None);
+        assert_eq!(revision(&base.join("frame/palette/lib")), None);
+        let edit = |path: &str| {
+            let (changed, code, rescan) = changes(base, Ok(notify::Event::new(notify::EventKind::Any).add_path(base.join(path))));
+            events.revisions.lock().unwrap().changed(&code, rescan);
+            (changed, rescan)
+        };
+        assert_eq!(edit("frame/palette/main.js"), (Vec::new(), false), "frame edits mint a revision but reload nothing");
+        assert_eq!(revision(&palette), Some(1));
+        assert_eq!(revision(&settings), Some(0));
+        edit("frame/palette/.main.js.swp");
+        edit("frame/palette/gpui-kit.d.ts");
+        edit("frame/palette/jsconfig.json");
+        assert_eq!(revision(&palette), Some(1), "editor and typings files are not code");
+        let (_, rescan) = edit("frame");
+        assert!(rescan, "the folder itself replaced: every revision is stale");
+        assert!(revision(&settings).unwrap() > 1);
     }
 
     #[test]
@@ -661,6 +744,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
         add_pending(&mut pending, root, (0..MAX_PENDING * 10).map(|i| root.join(i.to_string())));
         assert_eq!(pending, HashSet::from(["/project".to_owned()]));
+        // The root arriving beside kept paths, from an event or a sweep, replaces them.
+        let mut pending = HashSet::from(["/project/kept".to_owned()]);
+        add_pending(&mut pending, root, [root.join("before"), root.to_path_buf(), root.join("after")]);
+        assert_eq!(pending, HashSet::from(["/project".to_owned()]));
     }
 
     fn test_repo(name: &str) -> PathBuf {
@@ -676,13 +763,28 @@ mod tests {
         changes.iter().any(|changed| path.starts_with(changed))
     }
 
-    fn install_watch(root: &Path) {
-        // These event tests need an idle watch that buffers between calls.
+    /// An idle watch that buffers between calls, swept every `sweep`; its feed
+    /// takes events as the native watcher sends them.
+    fn install_watch(root: &Path, sweep: std::time::Duration) -> Feed {
         let generation = Arc::new(());
-        folders().insert(root.to_owned(), Folder {
-            _watcher: start_folder(root, generation.clone()).unwrap(),
-            generation, waiters: Vec::new(), pending: HashSet::new(),
-        });
+        let (stop, feed) = start_folder(root, generation.clone(), sweep).unwrap();
+        folders().insert(root.to_owned(), Folder { _watcher: stop, generation, waiters: Vec::new(), pending: HashSet::new() });
+        feed
+    }
+
+    /// What a native watcher reports for a write to `path`. Tests of the
+    /// worker's own rules feed this instead of waiting on the OS: under load
+    /// macOS FSEvents (shared system-wide through fseventsd) delivers seconds
+    /// late or not at all, which only the sweep makes up for.
+    fn written(feed: &Feed, path: &Path) {
+        feed.send(Ok(notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File)).add_path(path.to_owned()))).unwrap();
+    }
+
+    /// The sweep for tests that watch real OS delivery: the app's own
+    /// guarantee where the backend can drop events (macOS), shortened to fit a
+    /// test's wait; never on Linux, whose inotify watches the tests check.
+    fn backstop() -> std::time::Duration {
+        if cfg!(target_os = "linux") { FOLDER_SWEEP } else { std::time::Duration::from_secs(2) }
     }
 
     fn wait_for_change(root: &Path, path: &Path) {
@@ -725,7 +827,7 @@ mod tests {
         std::fs::create_dir_all(root.join("target/deep")).unwrap();
         std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
         // Poll once to install the watch, then abandon the waiter like a closed mod.
-        install_watch(&root);
+        install_watch(&root, FOLDER_SWEEP);
         std::fs::create_dir_all(root.join("fresh/nested")).unwrap();
         // Delivery follows watch registration, not an assumed backend delay.
         wait_for_change(&root, &root.join("fresh/nested"));
@@ -762,6 +864,7 @@ mod tests {
         use std::task::{Context, Waker};
         let root = test_repo("cancel");
         let path = root.to_string_lossy().into_owned();
+        let feed = install_watch(&root, FOLDER_SWEEP);
         let mut first = Box::pin(next_change(path.clone()));
         let mut second = Box::pin(next_change(path.clone()));
         let mut context = Context::from_waker(Waker::noop());
@@ -770,7 +873,13 @@ mod tests {
         drop(first);
         assert_eq!(folders().get(&root).unwrap().waiters.len(), 1);
         std::fs::write(root.join("changed"), "yes").unwrap();
-        assert!(invalidates(&block_on(second).unwrap(), &root.join("changed")));
+        written(&feed, &root.join("changed"));
+        // FSEvents can hand the stream `git init`'s writes first: the
+        // surviving caller must be answered, but its batch may be those.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        if !invalidates(&block_on_until(second, deadline).unwrap(), &root.join("changed")) {
+            wait_for_change(&root, &root.join("changed"));
+        }
         folders().remove(&root);
         std::fs::remove_dir_all(root).unwrap();
         let root = test_repo("cancel-quiet");
@@ -849,9 +958,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_folder_with_a_live_waiter_is_swept() {
+        let root = test_repo("sweep");
+        let generation = Arc::new(());
+        let (stop, _stopped) = std::sync::mpsc::channel();
+        folders().insert(root.clone(), Folder { _watcher: stop, generation: generation.clone(), waiters: Vec::new(), pending: HashSet::new() });
+        assert!(!is_waited(&root, &generation), "nobody waiting");
+        let (tx, rx) = async_channel::bounded(1);
+        folders().get_mut(&root).unwrap().waiters.push(tx);
+        assert!(is_waited(&root, &generation));
+        assert!(!is_waited(&root, &Arc::new(())), "a retired worker's folder is not its own");
+        drop(rx);
+        assert!(!is_waited(&root, &generation), "a closed waiter is not waiting");
+
+        remove_folder(&root, &generation);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn abandoned_waiters_do_not_leave_an_unbounded_queue() {
         let root = test_repo("overflow");
-        install_watch(&root);
+        install_watch(&root, FOLDER_SWEEP);
         // Inject worker batches: native backends may coalesce real writes, so a
         // filesystem flood cannot deterministically exercise queue overflow.
         let generation = folders().get(&root).unwrap().generation.clone();
@@ -945,7 +1072,10 @@ mod tests {
     fn check_replaced_directory(rename: bool) {
         let root = test_repo(if rename { "renamed" } else { "replaced" });
         std::fs::create_dir_all(root.join("sub/deep")).unwrap();
-        install_watch(&root);
+        // Real OS delivery: on Linux the rewatch rules (inotify loses a
+        // replaced folder's watches); on macOS the change reaches the waiter
+        // within the app's guarantee, the event or else the sweep.
+        install_watch(&root, backstop());
         // The old paths survive in the selected set, but now name new inodes.
         if rename {
             std::fs::rename(root.join("sub"), root.join("moved")).unwrap();
@@ -993,17 +1123,29 @@ mod tests {
     #[test]
     fn a_watched_folder_reports_changes_and_misses_none_between_waits() {
         let dir = test_repo("between-waits");
+        let feed = install_watch(&dir, FOLDER_SWEEP);
         let mut first = Box::pin(next_change(dir.to_string_lossy().into_owned()));
         assert!(first.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_pending());
         std::fs::write(dir.join("a.md"), "one").unwrap();
+        written(&feed, &dir.join("a.md"));
         let changes = block_on(first).unwrap();
         if !invalidates(&changes, &dir.join("a.md")) {
             wait_for_change(&dir, &dir.join("a.md"));
         }
-        // No waiter exists during this write. Wait for its actual delivery,
-        // not a fixed sleep or an unrelated leftover batch from the first save.
+        // No waiter exists during this write: the worker keeps it, and the
+        // next call answers with it at once.
         std::fs::write(dir.join("b.md"), "two").unwrap();
-        wait_for_change(&dir, &dir.join("b.md"));
+        written(&feed, &dir.join("b.md"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !invalidates(&folders().get(&dir).unwrap().pending.iter().cloned().collect::<Vec<_>>(), &dir.join("b.md")) {
+            assert!(std::time::Instant::now() < deadline, "the worker kept no change between waits");
+            std::thread::sleep(BATCH);
+        }
+        let mut next = Box::pin(next_change(dir.to_string_lossy().into_owned()));
+        match next.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(changes) => assert!(invalidates(&changes.unwrap(), &dir.join("b.md"))),
+            std::task::Poll::Pending => panic!("a change kept between waits must answer the next call at once"),
+        }
         folders().remove(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }

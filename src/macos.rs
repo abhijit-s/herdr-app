@@ -10,6 +10,42 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Settings, _| crate::mods::request(crate::mods::Request::Run { name: "app.settings".into(), args: serde_json::Value::Null }));
     refresh_menus(cx);
+    #[cfg(target_os = "macos")]
+    follow_reduce_motion(cx);
+}
+
+/// Re-reads Accessibility > Display > Reduce motion into `App::reduce_motion`
+/// (`gpui_base` reads it once at start) each time macOS says the display
+/// options changed, for the life of the app. The cursor trails go by it.
+/// macOS only: the module also builds into tests elsewhere, for its menus.
+#[cfg(target_os = "macos")]
+fn follow_reduce_motion(cx: &mut App) {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+    use objc2_foundation::{NSNotification, NSOperationQueue};
+    let (tx, rx) = async_channel::unbounded::<()>();
+    let changed = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        let _ = tx.try_send(());
+    });
+    // SAFETY: the name is AppKit's constant, there is no object to filter on,
+    // and the block runs on the main queue; it only sends on a channel.
+    let observer = unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &changed,
+            )
+    };
+    // Observed until the app quits.
+    std::mem::forget(observer);
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            cx.update(gpui_base::apply_system_reduce_motion);
+        }
+    })
+    .detach();
 }
 
 pub fn action(name: &str) -> Option<Box<dyn Action>> {

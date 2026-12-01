@@ -6,7 +6,7 @@
 //! written as literals.
 
 use crate::error::{Result as ShellResult, ShellError};
-use gpui::{Hsla, Pixels, px, rgba};
+use gpui::{Hsla, Pixels, Rems, px, rems, rgba};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // HERDR: one app-wide zoom applied to every pixel length a script writes, so
@@ -31,6 +31,29 @@ pub(crate) fn scaled_px(value: f32) -> Pixels {
 // the zoom leaves no float dust (1200 at zoom 1.2 reads 1000, not 999.99994).
 pub(crate) fn script_px(value: Pixels, scale: f32) -> f64 {
     (f64::from(f32::from(value)) / f64::from(scale) * 100.).round() / 100.
+}
+
+// HERDR: a second scale for text sizes only (`text_size`, an editor's
+// `font_size`), on top of the pixel scale, so text can grow without spacing.
+static TEXT_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+/// Sets the scale applied to script text sizes on top of the pixel scale.
+pub fn set_text_scale(scale: f32) {
+    TEXT_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub(crate) fn text_scale() -> f32 {
+    f32::from_bits(TEXT_SCALE.load(Ordering::Relaxed))
+}
+
+pub(crate) fn scaled_text_px(value: f32) -> Pixels {
+    scaled_px(value * text_scale())
+}
+
+/// A rem text size with the text scale applied. The window rem carries the
+/// pixel scale only, so every rem font size the shell sets goes through here.
+pub(crate) fn scaled_text_rems(value: f32) -> Rems {
+    rems(value * text_scale())
 }
 
 /// A script argument after bridging, stored in the spec arena.

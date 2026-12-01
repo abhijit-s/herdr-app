@@ -304,7 +304,7 @@ impl TryFrom<RuleSpec> for Rule {
     }
 }
 
-pub type Handlers = Vec<(String, std::rc::Rc<[Rule]>)>;
+pub type Handlers = Vec<(String, std::sync::Arc<[Rule]>)>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Click {
@@ -465,7 +465,7 @@ fn open_system(arg: &std::ffi::OsStr) {
 mod tests {
     use super::*;
 
-    fn rules(value: Value) -> std::rc::Rc<[Rule]> {
+    fn rules(value: Value) -> std::sync::Arc<[Rule]> {
         serde_json::from_value::<Vec<Rule>>(value).unwrap().into()
     }
 

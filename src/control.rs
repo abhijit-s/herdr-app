@@ -1,6 +1,6 @@
-//! `herdr-app do <command> [--arg value ... | json]`, `herdr-app ls`, `herdr-app commands`
-//! and `herdr-app status`: drive a running window from a shell (agents, tests)
-//! over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
+//! `herdr-app do <command> [--arg value ... | json]`, `herdr-app ls`, `herdr-app commands`,
+//! `herdr-app status` and `herdr-app popup`: drive a running window from a shell
+//! (agents, tests) over `$HERDR_APP_HOME/herdr-app.sock`, one JSON line each way.
 
 use crate::mods::{self, Request};
 use serde_json::{Value, json};
@@ -36,6 +36,20 @@ pub fn listen(tx: async_channel::Sender<Request>) {
     });
 }
 
+/// How long a request may take the window to answer. `terminal.popup` starts
+/// its terminal on the UI thread, and that call alone may take the core's 10 s.
+fn answer_within(cmd: &Value) -> Duration {
+    if cmd.get("shot").is_some() {
+        Duration::from_secs(30)
+    } else if cmd.get("do").and_then(Value::as_str) == Some("terminal.popup") {
+        POPUP_ANSWER_WITHIN
+    } else {
+        Duration::from_secs(5)
+    }
+}
+
+const POPUP_ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
 fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).is_err() {
@@ -43,14 +57,80 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
     }
     let reply = match serde_json::from_str::<Value>(&line) {
         Ok(cmd) => {
-            let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
+            // `{"wait": terminal}` answers when that terminal ends, however long it runs.
+            let deadline = cmd.get("wait").is_none().then(|| std::time::Instant::now() + answer_within(&cmd));
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
-            reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
+            match await_reply(&stream, &reply_rx, deadline) {
+                Awaited::Answer(reply) => reply,
+                // Dropping `reply_rx` tells the window nobody took the answer.
+                Awaited::HungUp => return,
+                Awaited::TooLate => json!({ "error": "the window did not answer" }),
+            }
         }
         Err(e) => json!({ "error": format!("bad request: {e}") }),
     };
-    let _ = (&stream).write_all(format!("{reply}\n").as_bytes());
+    send_reply(&stream, &reply);
+}
+
+/// A non-blocking socket takes one send buffer's worth (8 KiB on macOS) and
+/// refuses the rest, which cut a large `ls` reply short mid-JSON.
+fn send_reply(stream: &UnixStream, reply: &Value) {
+    let _ = stream.set_nonblocking(false);
+    if let Err(e) = (&*stream).write_all(format!("{reply}\n").as_bytes()) {
+        tracing::warn!("control reply not sent whole: {e}");
+    }
+}
+
+enum Awaited {
+    Answer(Value),
+    HungUp,
+    TooLate,
+}
+
+/// The window's answer, unless the client hangs up (Ctrl-C) or the deadline passes first.
+fn await_reply(stream: &UnixStream, reply: &std::sync::mpsc::Receiver<Value>, deadline: Option<std::time::Instant>) -> Awaited {
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        let slice = deadline.map_or(HANG_UP_CHECK, |d| d.saturating_duration_since(std::time::Instant::now()).min(HANG_UP_CHECK));
+        match reply.recv_timeout(slice) {
+            Ok(answer) => return Awaited::Answer(answer),
+            Err(RecvTimeoutError::Disconnected) => return Awaited::TooLate,
+            Err(RecvTimeoutError::Timeout) if hung_up(stream) => return Awaited::HungUp,
+            Err(RecvTimeoutError::Timeout) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => return Awaited::TooLate,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+const HANG_UP_CHECK: Duration = Duration::from_millis(500);
+
+/// The client closed its socket. One that only shut its writing half
+/// (`printf … | nc -U`) is still reading: POLLHUP comes only once nothing
+/// can be written to it (macOS reports it only with POLLOUT asked for).
+#[cfg(unix)]
+fn hung_up(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+    // SAFETY: one valid pollfd, and a zero timeout: it never blocks.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+/// A client sends one line, then only reads: anything readable now is its end of the stream.
+#[cfg(windows)]
+fn hung_up(stream: &UnixStream) -> bool {
+    use std::io::{ErrorKind, Read};
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut reader = stream;
+    let gone = match reader.read(&mut [0u8; 1]) {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+    };
+    let _ = stream.set_nonblocking(false);
+    gone
 }
 
 /// One Herdr per home: a second launch brings the running window to the
@@ -96,7 +176,7 @@ pub fn client(args: &[String]) -> i32 {
         },
         _ => return fail("usage: herdr-app ls | herdr-app commands | herdr-app status | herdr-app shot [file.png] | herdr-app do <command> [--arg value ... | json]"),
     };
-    let mut stream = match UnixStream::connect(socket()) {
+    let stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
         Err(_) if args.first().is_some_and(|v| v == "feedback") => {
             let body = crate::feedback::draft(&args[1], "", 0, "agent", "other");
@@ -106,12 +186,10 @@ pub fn client(args: &[String]) -> i32 {
         }
         Err(e) => return fail(&format!("no Herdr window at {}: {e}", socket().display())),
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
-    let mut line = String::new();
-    if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() || BufReader::new(&stream).read_line(&mut line).is_err() {
-        return fail("the window hung up");
-    }
-    let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    let reply = match exchange(stream, &cmd, Some(Duration::from_secs(35))) {
+        Ok(reply) => reply,
+        Err(e) => return fail(&e),
+    };
     if args.first().is_some_and(|v| v == "shot") {
         if let Some(error) = reply.get("error") {
             return fail(error.as_str().unwrap_or("screenshot failed"));
@@ -124,6 +202,132 @@ pub fn client(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
     }
     if reply.get("error").is_some() { 1 } else { 0 }
+}
+
+const POPUP_USAGE: &str = "\
+Usage: herdr-app popup [--cwd DIR] [--hold] [--wait] [--size WxH] [--] <command> [args...]
+
+Runs a command on this computer in a popup over the shown tab (terminal.popup).
+The popup closes when the command ends; closing it (✕, Esc) ends the command.
+
+  --cwd DIR    start in DIR (default: here)
+  --hold       keep the popup up after the command ends, until a key
+  --wait       wait for the command to end and exit with its exit code
+  --size WxH   the popup's size: each side a fraction of the window up to 1
+               (0.6x0.5), or px from 50 (900x600); 1.5 is neither
+  --           ends the options, for a command with its own flags
+
+Exits 2 for bad usage, 1 when the window is not open or the popup failed.
+";
+
+/// Sides up to 1 are fractions of the window, larger ones px: between 1 and
+/// this, a side is more likely a mistyped fraction (1.5) than a tiny popup.
+const MIN_POPUP_PX: f64 = 50.0;
+
+#[derive(Debug, PartialEq)]
+struct Popup {
+    argv: Vec<String>,
+    cwd: Option<String>,
+    hold: bool,
+    wait: bool,
+    size: Option<(f64, f64)>,
+}
+
+/// `herdr-app popup`'s arguments; `Ok(None)` asks for the usage.
+fn parse_popup(args: &[String]) -> Result<Option<Popup>, String> {
+    let mut p = Popup { argv: Vec::new(), cwd: None, hold: false, wait: false, size: None };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--hold" => p.hold = true,
+            "--wait" => p.wait = true,
+            "--cwd" => p.cwd = Some(it.next().ok_or("--cwd needs a folder")?.clone()),
+            "--size" => {
+                let value = it.next().ok_or("--size needs WxH")?;
+                let side = |n: &str| n.parse::<f64>().ok().filter(|n| *n > 0.0 && (*n <= 1.0 || *n >= MIN_POPUP_PX));
+                let size = value.split_once('x').and_then(|(w, h)| Some((side(w)?, side(h)?)));
+                p.size = Some(size.ok_or_else(|| format!("--size is WxH, each a fraction up to 1 or px from {MIN_POPUP_PX}, not {value:?}"))?);
+            }
+            "--" => {
+                p.argv = it.cloned().collect();
+                break;
+            }
+            option if option.starts_with('-') => return Err(format!("unknown option {option}")),
+            _ => {
+                p.argv = std::iter::once(arg).chain(it).cloned().collect();
+                break;
+            }
+        }
+    }
+    if p.argv.is_empty() {
+        return Err("no command to run".into());
+    }
+    Ok(Some(p))
+}
+
+/// `herdr-app popup`: the process exit code (the command's, with `--wait`).
+pub fn popup(args: &[String]) -> i32 {
+    let p = match parse_popup(args) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            print!("{POPUP_USAGE}");
+            return 0;
+        }
+        Err(e) => {
+            eprint!("herdr-app popup: {e}\n\n{POPUP_USAGE}");
+            return 2;
+        }
+    };
+    let cwd = p.cwd.or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+    let mut args = json!({ "argv": p.argv, "cwd": cwd, "hold": p.hold, "wait": p.wait });
+    if let Some((width, height)) = p.size {
+        (args["width"], args["height"]) = (json!(width), json!(height));
+    }
+    // Just past the server's limit, so its "did not answer" arrives first.
+    let shown = match ask(&json!({ "do": "terminal.popup", "args": args }), Some(POPUP_ANSWER_WITHIN + Duration::from_secs(2))) {
+        Ok(reply) if reply.get("error").is_none() => reply,
+        Ok(reply) => return popup_failed(reply["error"].as_str().unwrap_or("the popup failed")),
+        Err(e) => return popup_failed(&e),
+    };
+    if !p.wait {
+        return 0;
+    }
+    let Some(terminal) = shown["terminal"].as_str() else { return popup_failed("the window named no terminal") };
+    match ask(&json!({ "wait": terminal }), None) {
+        Ok(reply) if reply.get("error").is_none() => exit_status(&reply),
+        Ok(reply) => popup_failed(reply["error"].as_str().unwrap_or("waiting failed")),
+        Err(e) => popup_failed(&e),
+    }
+}
+
+/// A shell's `$?`: the exit code, else 128 + the signal that killed it, else 1.
+fn exit_status(ended: &Value) -> i32 {
+    let code = ended["exit_code"].as_i64().or_else(|| ended["signal"].as_i64().map(|s| 128 + s));
+    code.and_then(|c| i32::try_from(c).ok()).unwrap_or(1)
+}
+
+fn popup_failed(message: &str) -> i32 {
+    eprintln!("herdr-app popup: {message}");
+    1
+}
+
+/// One request to the window and its reply; `None` waits as long as it takes.
+fn ask(cmd: &Value, timeout: Option<Duration>) -> Result<Value, String> {
+    let stream = UnixStream::connect(socket()).map_err(|e| format!("no Herdr window at {}: {e}", socket().display()))?;
+    exchange(stream, cmd, timeout)
+}
+
+/// Sends one request line and reads the reply line. A window that closes the
+/// socket without a line, or answers with something that isn't JSON, is an error,
+/// never a `null` reply.
+fn exchange(mut stream: UnixStream, cmd: &Value, timeout: Option<Duration>) -> Result<Value, String> {
+    let _ = stream.set_read_timeout(timeout);
+    let mut line = String::new();
+    if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() || BufReader::new(&stream).read_line(&mut line).map_or(true, |n| n == 0) {
+        return Err("the window hung up".into());
+    }
+    serde_json::from_str(&line).map_err(|e| format!("bad reply from the window: {e}"))
 }
 
 /// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
@@ -184,6 +388,120 @@ fn fail(message: &str) -> i32 {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_reads_its_options_then_the_command() {
+        let parse = |args: &[&str]| parse_popup(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let popup = |argv: &[&str]| Popup { argv: argv.iter().map(|a| a.to_string()).collect(), cwd: None, hold: false, wait: false, size: None };
+        assert_eq!(parse(&["htop"]), Ok(Some(popup(&["htop"]))));
+        // The command's own flags are its own, after the command or after --.
+        assert_eq!(parse(&["git", "log", "--oneline"]), Ok(Some(popup(&["git", "log", "--oneline"]))));
+        assert_eq!(parse(&["--", "-x", "--wait"]), Ok(Some(popup(&["-x", "--wait"]))));
+        assert_eq!(
+            parse(&["--cwd", "/tmp", "--hold", "--wait", "--size", "900x0.5", "make", "test"]),
+            Ok(Some(Popup { cwd: Some("/tmp".into()), hold: true, wait: true, size: Some((900.0, 0.5)), ..popup(&["make", "test"]) }))
+        );
+        let size = |value: &str| parse(&["--size", value, "x"]).map(|p| p.unwrap().size);
+        assert_eq!(size("1x50"), Ok(Some((1.0, 50.0))), "the whole width, 50 px tall");
+        assert_eq!(parse(&["-h"]), Ok(None));
+        assert_eq!(parse(&["--wait", "--help", "x"]), Ok(None));
+        for bad in [&[][..], &["--wait"], &["--"], &["--nope", "x"], &["--cwd"], &["--size", "80", "x"], &["--size", "0x1", "x"], &["--size", "ax2", "x"], &["--size", "1.5x0.5", "x"], &["--size", "0.5x49", "x"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_waited_popup_exits_as_a_shell_would() {
+        assert_eq!(exit_status(&json!({ "terminal": "t1", "exit_code": 7, "signal": null })), 7);
+        assert_eq!(exit_status(&json!({ "terminal": "t1", "exit_code": null, "signal": 15 })), 143, "SIGTERM");
+        assert_eq!(exit_status(&json!({ "terminal": "t1", "exit_code": null, "signal": null })), 1, "removed before it ended");
+    }
+
+    /// Ctrl-C on `herdr-app popup --wait` hangs up: the server stops waiting
+    /// and drops the reply channel, which tells the window nobody will take it.
+    #[test]
+    fn a_client_that_hangs_up_stops_the_wait() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let served = std::thread::spawn(move || serve(server, tx));
+        (&client).write_all(b"{\"wait\":\"t9\"}\n").unwrap();
+        let Ok(Request::Control { reply, .. }) = rx.recv_blocking() else { panic!("no control request") };
+        drop(client);
+        let started = std::time::Instant::now();
+        served.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3), "noticed within a check or two");
+        assert!(reply.send(json!({})).is_err(), "nobody takes the answer");
+    }
+
+    /// `printf … | nc -U` shuts its writing half after the line and keeps
+    /// reading: that is no hang-up, and the answer still reaches it.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_only_stops_writing_still_gets_its_answer() {
+        let (client, server) = UnixStream::pair().unwrap();
+        (&client).write_all(b"{}\n").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!hung_up(&server), "half-closed");
+        let (tx, rx) = async_channel::unbounded();
+        let served = std::thread::spawn(move || serve(server, tx));
+        let Ok(Request::Control { reply, .. }) = rx.recv_blocking() else { panic!("no control request") };
+        // Slower than a hang-up check or two.
+        std::thread::sleep(HANG_UP_CHECK * 3);
+        reply.send(json!({ "ok": true })).expect("still waited for");
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({ "ok": true }));
+        served.join().unwrap();
+        let (open, other) = UnixStream::pair().unwrap();
+        assert!(!hung_up(&open));
+        drop(other);
+        assert!(hung_up(&open), "closed");
+    }
+
+    /// `herdr-app ls` once printed `null` for a window that closed the socket
+    /// without answering: an empty or non-JSON reply is an error instead.
+    #[test]
+    fn a_reply_that_is_not_json_is_an_error_not_null() {
+        let answer = |reply: &'static [u8]| {
+            let (client, server) = UnixStream::pair().unwrap();
+            let window = std::thread::spawn(move || {
+                BufReader::new(&server).read_line(&mut String::new()).unwrap();
+                (&server).write_all(reply).unwrap();
+            });
+            let got = exchange(client, &json!({ "ls": true }), Some(Duration::from_secs(5)));
+            window.join().unwrap();
+            got
+        };
+        assert_eq!(answer(b""), Err("the window hung up".into()));
+        assert!(answer(b"spaces\n").unwrap_err().starts_with("bad reply from the window"));
+        assert_eq!(answer(b"{\"spaces\":[]}\n"), Ok(json!({ "spaces": [] })));
+    }
+
+    /// An `ls` reply larger than the socket's send buffer once stopped at
+    /// exactly 8 KiB: the server writes it whole even to a non-blocking socket.
+    #[test]
+    fn a_reply_larger_than_the_send_buffer_arrives_whole() {
+        let (client, server) = UnixStream::pair().unwrap();
+        (&client).write_all(b"{\"ls\":true}\n").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let served = std::thread::spawn(move || serve(server, tx));
+        let Ok(Request::Control { reply, .. }) = rx.recv_blocking() else { panic!("no control request") };
+        let big = json!({ "spaces": "x".repeat(4 << 20) });
+        reply.send(big.clone()).unwrap();
+        // Let the server fill the buffer before anything drains it.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), big);
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn the_server_waits_longer_for_a_popup_than_the_core_may_take() {
+        assert!(answer_within(&json!({ "do": "terminal.popup", "args": {} })) > Duration::from_secs(10), "Core::call's limit");
+        assert_eq!(answer_within(&json!({ "do": "tab.new" })), Duration::from_secs(5));
+    }
 
     #[test]
     fn flag_values_that_parse_as_json_are_json() {

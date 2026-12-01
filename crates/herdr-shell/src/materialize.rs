@@ -41,9 +41,10 @@
 //! * **It is scoped.** Item rendering runs under [`ScopePhase::Layout`], which
 //!   forbids `cx.notify()` (a re-render requested from inside layout is a loop),
 //!   forbids creating retained state, and runs on the render-time budget.
-//! * **It registers nothing.** Callbacks cannot be registered from an item
-//!   renderer — see [`components::virtual_list`] for why, and for what a script
-//!   uses instead.
+//! * **Its handlers die with its rows.** HERDR: a handler registered from an
+//!   item renderer belongs to that batch of rows rather than to the snapshot,
+//!   and is retired when the frame that painted them is replaced — see
+//!   [`components::virtual_list`].
 //! * **It owns no arena.** Each batch describes itself into a temporary
 //!   [`SpecArena`] that is materialized through [`materialize_subtree`] and
 //!   dropped before the call returns, so nothing a row described outlives the
@@ -250,8 +251,6 @@ impl<'a> ChildSpecs<'a> {
             );
         }
         let inherited = refinement.text.color.unwrap_or(self.inherited);
-        // HERDR: for hosted spinners (see `Spin`).
-        let _fade = Fade::enter(&refinement, &states);
         let children: Children = node
             .children()
             .iter()
@@ -308,11 +307,12 @@ impl StateStyles {
 
 #[derive(Default)]
 struct Behavior {
-    /// HERDR: `frames(list, ms)` and `loop(property, policy)` (see [`apply_loops`]).
+    /// HERDR: `frames(list, ms)` (see [`FramesText`]) and `loop(property,
+    /// policy)` (see [`apply_loops`]).
     frames: Option<(f64, Vec<String>)>,
     loops: SmallVec<[Loop; 1]>,
-    /// HERDR: `spin(ms)`: an svg turning once every `ms`.
-    spin: Option<f64>,
+    /// HERDR: `spin(ms)`: an svg turning once every `ms` (see [`spin_period`]).
+    spin: Option<Duration>,
     disabled: bool,
     selectable: Option<bool>,
     text_scrollable: Option<bool>,
@@ -795,20 +795,7 @@ fn materialize_node(
     let (mut refinement, behavior, states, motions, slot_specs) = resolve_ops(arena, node);
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
-    let frame_text = apply_loops(&behavior, &mut refinement, window, cx);
-    // HERDR: for hosted spinners (see `Spin`).
-    let _fade = Fade::enter(&refinement, &states);
-    if matches!(
-        component,
-        Component::Popover(_)
-            | Component::HoverCard(_)
-            | Component::Popup(_)
-            | Component::Select(_)
-            | Component::Combobox(_)
-            | Component::DatePicker(..)
-    ) {
-        KEEP_INLINE.with(|o| o.set(true));
-    }
+    apply_loops(&behavior, &mut refinement, window, cx);
     let inherited = refinement.text.color.unwrap_or(inherited);
 
     // `SmallVec` rather than `Vec`: this runs per node, per frame, and the
@@ -819,8 +806,8 @@ fn materialize_node(
     // A component that takes typed children is handed the descriptions instead:
     // flattening them here would throw away the very thing it needs. See
     // [`ChildSpecs`].
-    let children: Children = if let Some((current, list)) = frame_text {
-        smallvec::smallvec![SharedString::from(list[current].clone()).into_any_element()]
+    let children: Children = if let Some((ms, list)) = &behavior.frames {
+        smallvec::smallvec![FramesText::new(list, *ms).into_any_element()]
     } else if takes_typed_children(&component)
         || matches!(component, Component::Registered(_))
     {
@@ -1777,21 +1764,15 @@ fn materialize_media_component(
             // still wins and an icon in a dark button comes out light.
             warn_unhonoured_a11y(&behavior, "svg", &[]);
             let path = crate::AppAssets::cache_key(&path);
-            // HERDR: `spin`.
-            if let Some(ms) = behavior.spin
-                && HOSTED.with(|h| h.get())
-                && !checking()
-            {
-                return spin_slot(window.current_view(), path, inherited, ms, &refinement);
-            }
             let mut image = gpui::svg().path(path);
             image.style().refine(&refinement);
             image.style().text.color = Some(inherited);
-            if let Some(ms) = behavior.spin {
-                let turn = (loop_clock_ms() % ms) / ms;
-                image = image.with_transformation(gpui::Transformation::rotate(gpui::radians((turn * std::f64::consts::TAU) as f32)));
-                // ~10 fps: a small spinner looks the same, and each step redraws its whole view.
-                wake_view_after(Duration::from_millis(100), window, cx);
+            // HERDR: `spin`. GPUI turns the drawn sprite at each present, so a
+            // step draws nothing again: not the view, nor the window above it.
+            // About 10 steps a second, and a small spinner looks the same.
+            if let Some(period) = behavior.spin {
+                let turn = gpui::TimedTransformation::rotation(period, gpui::Transformation::default());
+                image = image.with_timed_transformation(turn.with_max_fps(10.));
             }
             image.into_any_element()
         }
@@ -2648,6 +2629,12 @@ fn flex_element(
     let focus = tracked_focus(runtime, &behavior, "div");
     let identity = element_id(id, behavior.key.clone());
     let stateful = element.id(identity.clone());
+    // HERDR: a keyed element's bounds, for tests (`debug_bounds("<id>")`); a
+    // no-op outside debug test-support builds.
+    let stateful = match &behavior.key {
+        Some(key) => stateful.debug_selector(|| key.to_string()),
+        None => stateful,
+    };
     let stateful = with_gpui_focus(stateful, &behavior, focus.as_ref());
     let stateful = with_input_handlers(stateful, &behavior, runtime);
     let stateful = components::dock::with_commands(stateful, &behavior, runtime, cx);
@@ -3105,7 +3092,7 @@ pub(in crate::materialize) fn resolve_ops(
             }
             SpecOp::Method("spin", args) => {
                 if let [Bridged::Number(ms)] = args.as_slice() {
-                    behavior.spin = Some(ms.max(100.0));
+                    behavior.spin = spin_period(*ms);
                 }
             }
             SpecOp::Method("frames", args) => {
@@ -3256,9 +3243,9 @@ pub(in crate::materialize) fn resolve_ops(
 }
 
 // HERDR: looping animation, run here and never in the script. A view with a
-// loop asks to be drawn again when its next value is due (the next frame of
-// `frames`, ~30 fps for `loop`), so a spinner costs one native redraw of its
-// view per step and nothing while the view isn't drawn.
+// loop asks to be drawn again when its next value is due (~30 fps), so it
+// costs one native redraw of its view per step and nothing while the view
+// isn't drawn. `frames` draws nothing per step (see [`FramesText`]).
 struct Loop {
     property: MotionProperty,
     from: f32,
@@ -3267,7 +3254,7 @@ struct Loop {
     easing: String,
 }
 
-/// One clock for every view, so spinners in different mods turn together.
+/// One clock for every view, so loops in different mods keep in step.
 fn loop_clock_ms() -> f64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
@@ -3276,144 +3263,6 @@ fn loop_clock_ms() -> f64 {
 thread_local! {
     static LOOP_WAKES: RefCell<std::collections::HashMap<gpui::EntityId, std::time::Instant>> =
         RefCell::new(std::collections::HashMap::new());
-}
-
-// HERDR: a spinner in a view a ShellRoot shows is drawn by that ShellRoot.
-// The view lays out an empty slot that says where it is; ShellRoot paints it
-// turned, on top of its cached content, and wakes only itself. A step then
-// redraws ShellRoot's thin layers instead of rebuilding the whole view: GPUI
-// rebuilds everything under a cached view that changed, so a spinner that
-// woke its view cost the view's whole materialize, layout and paint 10 times
-// a second.
-// Painted above the whole view, a spinner would show through anything in the
-// view drawn over it, and keeps only the opacity it was built with: a view with
-// a popover, a select or the like, opacity that changes on hover, press or
-// focus (or an error banner, see ScriptView) keeps its spinners inline.
-#[derive(Clone)]
-struct Spin {
-    bounds: Bounds<Pixels>,
-    mask: gpui::ContentMask<Pixels>,
-    path: SharedString,
-    color: gpui::Hsla,
-    ms: f64,
-}
-
-thread_local! {
-    static SPINS: RefCell<std::collections::HashMap<gpui::EntityId, Vec<Spin>>> =
-        RefCell::new(std::collections::HashMap::new());
-    /// Views ShellRoots show as their content.
-    static SHOWN: RefCell<std::collections::HashSet<gpui::EntityId>> =
-        RefCell::new(std::collections::HashSet::new());
-    /// Views whose last build had something that may cover a spinner.
-    static INLINE: RefCell<std::collections::HashSet<gpui::EntityId>> =
-        RefCell::new(std::collections::HashSet::new());
-    static HOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static KEEP_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The opacity the node being built is painted with (its ancestors' and its own).
-    static FADE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
-}
-
-/// A ShellRoot shows `view` as its content (and draws its spinners).
-pub(crate) fn show_spins_of(view: gpui::EntityId) {
-    SHOWN.with(|s| s.borrow_mut().insert(view));
-}
-
-pub(crate) fn forget_spins(view: gpui::EntityId) {
-    SPINS.with(|s| s.borrow_mut().remove(&view));
-    SHOWN.with(|s| s.borrow_mut().remove(&view));
-    INLINE.with(|s| s.borrow_mut().remove(&view));
-}
-
-/// Materializes `view`; `may_host`: its spinners may be left to its ShellRoot's
-/// [`spin_layer`]. True when it must be built again at once: something that
-/// may cover a spinner appeared, so they go back inline.
-pub(crate) fn build_view<T>(view: gpui::EntityId, may_host: bool, build: impl FnOnce() -> T) -> (T, bool) {
-    let hosted = may_host
-        && SHOWN.with(|s| s.borrow().contains(&view))
-        && !INLINE.with(|s| s.borrow().contains(&view));
-    SPINS.with(|s| s.borrow_mut().remove(&view));
-    HOSTED.with(|h| h.set(hosted));
-    KEEP_INLINE.with(|o| o.set(false));
-    let built = build();
-    HOSTED.with(|h| h.set(false));
-    let inline = KEEP_INLINE.with(|o| o.get());
-    INLINE.with(|s| if inline { s.borrow_mut().insert(view) } else { s.borrow_mut().remove(&view) });
-    (built, hosted && inline)
-}
-
-/// Builds the view being rendered again on the next frame.
-pub(crate) fn wake_view_now(window: &Window, cx: &mut App) {
-    wake_view_after(Duration::ZERO, window, cx);
-}
-
-/// While a node is built: the opacity it's painted with, for a spinner in it.
-struct Fade(f32);
-
-impl Fade {
-    fn enter(refinement: &StyleRefinement, states: &StateStyles) -> Self {
-        let changes = |s: &Option<StyleRefinement>| s.as_ref().is_some_and(|s| s.opacity.is_some() || s.visibility.is_some());
-        if changes(&states.hover) || changes(&states.active) || changes(&states.focus) {
-            KEEP_INLINE.with(|o| o.set(true));
-        }
-        let hidden = refinement.visibility == Some(gpui::Visibility::Hidden);
-        let own = if hidden { 0.0 } else { refinement.opacity.unwrap_or(1.0) };
-        Fade(FADE.with(|f| f.replace(f.get() * own)))
-    }
-}
-
-impl Drop for Fade {
-    fn drop(&mut self) {
-        FADE.with(|f| f.set(self.0));
-    }
-}
-
-fn spin_slot(
-    view: gpui::EntityId,
-    path: SharedString,
-    color: gpui::Hsla,
-    ms: f64,
-    refinement: &StyleRefinement,
-) -> AnyElement {
-    let color = color.opacity(FADE.with(|f| f.get()));
-    let mut slot = gpui::canvas(
-        move |bounds, window, _| {
-            let spin = Spin { bounds, mask: window.content_mask(), path, color, ms };
-            SPINS.with(|s| s.borrow_mut().entry(view).or_default().push(spin));
-        },
-        |_, _, _, _| {},
-    );
-    slot.style().refine(refinement);
-    slot.into_any_element()
-}
-
-/// `view`'s spinners, turned to now; while there are any, the view this is
-/// drawn in (a ShellRoot) is woken for the next step.
-pub(crate) fn spin_layer(view: gpui::EntityId) -> AnyElement {
-    gpui::canvas(
-        |_, _, _| {},
-        move |_, _, window, cx| {
-            let spins = SPINS.with(|s| s.borrow().get(&view).cloned()).unwrap_or_default();
-            if spins.is_empty() || INLINE.with(|s| s.borrow().contains(&view)) {
-                return;
-            }
-            let scale = window.scale_factor();
-            for s in spins {
-                let turn = (loop_clock_ms() % s.ms) / s.ms;
-                let center = s.bounds.center();
-                let matrix = gpui::TransformationMatrix::unit()
-                    .translate(center.scale(scale))
-                    .rotate(gpui::radians((turn * std::f64::consts::TAU) as f32))
-                    .translate(center.scale(-scale));
-                window.with_content_mask(Some(s.mask), |window| {
-                    let _ = window.paint_svg(s.bounds, s.path, None, matrix, s.color, cx);
-                });
-            }
-            wake_view_after(Duration::from_millis(100), window, cx);
-        },
-    )
-    .absolute()
-    .size_full()
-    .into_any_element()
 }
 
 /// Draws the view being rendered again after `delay`, once, however many of
@@ -3451,19 +3300,13 @@ fn wake_view_after(delay: Duration, window: &Window, cx: &mut App) {
     .detach();
 }
 
-/// Applies `loop`s to the refinement; with `frames`, returns the frames and
-/// which one shows now.
-fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, window: &Window, cx: &mut App) -> Option<(usize, &'a [String])> {
-    if behavior.frames.is_none() && behavior.loops.is_empty() {
-        return None;
+/// Applies `loop`s to the refinement.
+fn apply_loops(behavior: &Behavior, refinement: &mut StyleRefinement, window: &Window, cx: &mut App) {
+    if behavior.loops.is_empty() {
+        return;
     }
     let now = loop_clock_ms();
     let mut next = f64::INFINITY;
-    let text = behavior.frames.as_ref().map(|(ms, list)| {
-        let step = (now / ms).floor();
-        next = next.min((step + 1.0) * ms - now);
-        ((step as usize) % list.len(), list.as_slice())
-    });
     for l in &behavior.loops {
         let phase = (now % l.period) / l.period;
         let x = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 } as f32;
@@ -3484,7 +3327,106 @@ fn apply_loops<'a>(behavior: &'a Behavior, refinement: &mut StyleRefinement, win
         next = next.min(1000.0 / 30.0);
     }
     wake_view_after(Duration::from_secs_f64(next.max(1.0) / 1000.0), window, cx);
-    text
+}
+
+/// HERDR: `frames(list, ms)`'s text: every frame shaped once, stacked and
+/// centred in the widest one's box, each painted as one frame of a GPUI
+/// sprite animation ([`frame`]), so a present shows the one the shared clock
+/// is on and a step draws nothing, as `spin` does. At most 255 frames, `ms` 16
+/// to 65535. Only glyphs take turns: an underline or background paints under
+/// every frame.
+struct FramesText {
+    frames: Vec<SharedString>,
+    period_ms: u16,
+}
+
+impl FramesText {
+    fn new(list: &[String], ms: f64) -> Self {
+        let frames = list.iter().take(usize::from(u8::MAX)).map(|f| SharedString::from(f.clone())).collect();
+        FramesText { frames, period_ms: ms.min(f64::from(u16::MAX)) as u16 }
+    }
+}
+
+/// Frame `index` of `count`, each shown for `period_ms`: fully opaque during
+/// its slot of the cycle and invisible otherwise, presented once a slot.
+fn frame(index: u32, count: u32, period_ms: u16) -> gpui::TimedTransformation {
+    let slot = Duration::from_millis(u64::from(period_ms.max(1)));
+    gpui::TimedTransformation::new(slot * count)
+        .from(gpui::Transformation::alpha(0.))
+        .to(gpui::Transformation::alpha(1.))
+        .with_alpha_easing(gpui::Easing::Frame { index, count })
+        .with_max_fps(1000. / f32::from(period_ms.max(1)))
+}
+
+impl gpui::Element for FramesText {
+    type RequestLayoutState = (Vec<gpui::ShapedLine>, Pixels);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let text = window.text_style();
+        let font_size = text.font_size.to_pixels(window.rem_size());
+        let line_height = text.line_height_in_pixels(window.rem_size());
+        let lines: Vec<_> = self
+            .frames
+            .iter()
+            .map(|f| window.text_system().shape_line(f.clone(), font_size, &[text.to_run(f.len())], None))
+            .collect();
+        let width = lines.iter().map(|l| l.width).fold(Pixels::ZERO, Pixels::max);
+        let mut style = gpui::Style::default();
+        style.size = gpui::size(width.into(), line_height.into());
+        (window.request_layout(style, [], cx), (lines, line_height))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        (lines, line_height): &mut Self::RequestLayoutState,
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let count = lines.len() as u8;
+        for (index, line) in lines.iter().enumerate() {
+            let origin = bounds.origin + gpui::point((bounds.size.width - line.width) / 2.0, Pixels::ZERO);
+            let mut paint = |window: &mut Window| line.paint(origin, *line_height, gpui::TextAlign::Left, None, window, cx);
+            // One frame never changes: drawn plainly, it doesn't keep the window presenting.
+            let painted = if count > 1 {
+                window.with_sprite_animation(frame(index as u32, u32::from(count), self.period_ms), paint)
+            } else {
+                paint(window)
+            };
+            if let Err(error) = painted {
+                tracing::warn!("frames: {error:#}");
+            }
+        }
+    }
 }
 
 fn set_motion(motions: &mut SmallVec<[Motion; 2]>, motion: Motion) {
@@ -3697,6 +3639,18 @@ fn milliseconds(args: &[Bridged]) -> Option<Duration> {
     args.first()
         .and_then(|value| value.as_f32().ok())
         .and_then(|ms| checked_milliseconds(f64::from(ms)))
+}
+
+/// The turn period for `spin(ms)`, or `None` to ignore the call.
+///
+/// A script may pass any number. A non-finite one is ignored, and the rest are
+/// clamped to 100 ms – 1 hour, so `Duration::from_secs_f64` can never panic on
+/// the UI thread, outside the script's `catch_unwind`.
+fn spin_period(ms: f64) -> Option<Duration> {
+    const FASTEST_MS: f64 = 100.0;
+    const SLOWEST_MS: f64 = 3_600_000.0;
+    ms.is_finite()
+        .then(|| Duration::from_secs_f64(ms.clamp(FASTEST_MS, SLOWEST_MS) / 1000.0))
 }
 
 fn checked_milliseconds(ms: f64) -> Option<Duration> {
@@ -4149,6 +4103,16 @@ mod motion_identity_tests {
             should_dispatch_hover(true, Some(bounds), point(px(50.), px(60.))),
             "hover entries remain dispatchable"
         );
+    }
+
+    #[test]
+    fn spin_ignores_non_finite_periods_and_clamps_the_rest() {
+        assert_eq!(spin_period(f64::INFINITY), None);
+        assert_eq!(spin_period(f64::NEG_INFINITY), None);
+        assert_eq!(spin_period(f64::NAN), None);
+        assert_eq!(spin_period(1e300), Some(Duration::from_secs(3600)));
+        assert_eq!(spin_period(-5.0), Some(Duration::from_millis(100)));
+        assert_eq!(spin_period(750.0), Some(Duration::from_millis(750)));
     }
 
     #[test]

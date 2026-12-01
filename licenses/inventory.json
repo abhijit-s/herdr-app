@@ -7,6 +7,7 @@
     "crates/herdr-shell/LICENSE-APACHE",
     "crates/herdr-shell/rquickjs-compat/Cargo.toml",
     "defaults/icons/LICENSES.md",
+    "defaults/mods/icon-picker/names/LICENSES.md",
     "vendor/gpui-kit/Cargo.toml",
     "vendor/gpui-kit/LICENSE-APACHE",
     "vendor/gpui-kit/crates/base/Cargo.toml",
@@ -198,10 +199,33 @@
       ]
     },
     {
+      "name": "Agent harness manifests (defaults/harnesses), from tuios; their rules derive from herdr's agent manifests",
+      "source": "https://github.com/Gaurav-Gosain/tuios/tree/b58d85aa1254becefd598cc2640af126a2e49e98/internal/harness/manifests (MIT); herdr's src/detect/manifests (Apache-2.0)",
+      "files": [
+        "defaults/harnesses/LICENSE-tuios.txt",
+        "defaults/harnesses/LICENSE-herdr.txt"
+      ]
+    },
+    {
       "name": "Herdr logo artwork",
       "source": "Ram path adapted from https://github.com/herdrdev/herdr/blob/HEAD/assets/logo.svg (Apache-2.0). Herdr 98 artwork is drawn by defaults/mods/win98/art/generate.ts, under the app's Apache-2.0 license.",
       "files": [
         "LICENSE"
+      ]
+    },
+    {
+      "name": "Nerd Fonts glyph names (the icon-picker mod's names/glyphs.json)",
+      "source": "https://github.com/ryanoasis/nerd-fonts/blob/v3.5.1/glyphnames.json",
+      "files": [
+        "defaults/mods/icon-picker/names/LICENSE-NerdFonts.txt"
+      ]
+    },
+    {
+      "name": "Emojibase data, with Unicode CLDR names and keywords (the icon-picker mod's names/emoji.json)",
+      "source": "https://github.com/milesj/emojibase (emojibase-data 16.0.3 en/compact.json) and https://cldr.unicode.org",
+      "files": [
+        "defaults/mods/icon-picker/names/LICENSE-emojibase.txt",
+        "licenses/Unicode.txt"
       ]
     }
   ]

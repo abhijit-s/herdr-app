@@ -61,6 +61,10 @@ pub struct EventLines {
 pub struct Pushed {
     /// A layout document changed, or events were missed: read them again.
     pub docs: bool,
+    /// This machine's focus history (`focus_history::NAME`) changed, or events were missed.
+    pub focus: bool,
+    /// The version the last of those changes left it at; None when unknown (`missed`).
+    pub focus_version: Option<u64>,
     pub terminals: bool,
 }
 
@@ -86,6 +90,16 @@ impl EventLines {
     pub fn live(&self) -> Value {
         let live: Vec<&Value> = self.terminals.iter().filter(|t| t["state"] == "live").collect();
         json!({ "terminals": live })
+    }
+
+    /// Finished terminals still on record, and how they ended: `exit_code`, or
+    /// (null code) the `signal` number that killed the program.
+    pub fn ended(&self) -> HashMap<String, Value> {
+        self.terminals
+            .iter()
+            .filter(|t| t["state"] == "finished")
+            .filter_map(|t| Some((t["address"].as_str()?.to_owned(), json!({ "exit_code": t["exit_code"], "signal": t["signal"] }))))
+            .collect()
     }
 
     /// Parent references from cores may still use host names. All app
@@ -140,11 +154,18 @@ impl EventLines {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
                     self.resynced = true;
                     pushed.docs = true;
+                    pushed.focus = true;
+                    pushed.focus_version = None;
                     pushed.terminals = true;
                 }
                 Some("event") if p["seq"].as_u64().is_none_or(|s| s > self.seq) => {
                     self.seq = p["seq"].as_u64().unwrap_or(self.seq);
-                    if p["type"] == "doc" {
+                    if p["type"] == "doc" && p["data"]["name"] == crate::focus_history::NAME {
+                        if p["machine"].is_null() {
+                            pushed.focus = true;
+                            pushed.focus_version = p["data"]["version"].as_u64();
+                        }
+                    } else if p["type"] == "doc" {
                         pushed.docs = true;
                     } else {
                         pushed.terminals |= self.apply(p);
@@ -211,7 +232,18 @@ impl EventLines {
                 for key in ["status", "records", "reported"] { t[key] = data[key].clone(); }
             }
             "turn" => set(&["turn"]),
-            "title" => set(&["title"]),
+            "title" => {
+                // An agent's spinner frame changes nothing the app shows (`shown_title`):
+                // kept, so the next real change compares right, but no relisting.
+                let news = match (t["title"].as_str(), data["title"].as_str()) {
+                    (Some(old), Some(new)) => {
+                        crate::terminal::shown_title(old) != crate::terminal::shown_title(new)
+                    }
+                    _ => t["title"] != data["title"],
+                };
+                t["title"] = data["title"].clone();
+                return news;
+            }
             "labels" => set(&["labels"]),
             "keep" => set(&["keep"]),
             "size" => set(&["cols", "rows"]),
@@ -497,17 +529,28 @@ impl Core {
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
     pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, size: Option<(u16, u16)>, display: Value) -> Result<String> {
-        let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
-        let mut params = json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true, "display": display});
+        let mut params = json!({"argv": argv, "cwd": cwd, "labels": labels, "on": on, "keep": true, "display": display});
         // Released cores ignore unknown parameters, including when forwarding to another machine.
         if let Some((cols, rows)) = size {
             params["size"] = json!({"cols": cols, "rows": rows});
         }
+        self.start(params)
+    }
+
+    /// `terminal.run` with the terminal identity every Herdr terminal gets
+    /// (TERM and friends); returns its address.
+    pub fn start(&self, params: Value) -> Result<String> {
+        self.start_record(params).map(|r| r["address"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// `start`, with the new terminal's whole record (`address`, `created_ms`, …).
+    pub fn start_record(&self, mut params: Value) -> Result<Value> {
+        params["env"] = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "herdr"});
         let r = self.call("terminal.run", params)?;
-        r.get("address")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("terminal.run returned no address: {r}"))
+        match r.get("address") {
+            Some(Value::String(_)) => Ok(r),
+            _ => Err(anyhow!("terminal.run returned no address: {r}")),
+        }
     }
 
     /// One subscription includes local and forwarded remote events.
@@ -613,6 +656,35 @@ pub fn offline() -> Arc<Core> {
     })
 }
 
+/// A core that answers each call with `answer(method, params)` and keeps
+/// every call it was sent, for tests that need a core that does something.
+#[cfg(test)]
+pub fn answering(answer: impl Fn(&str, &Value) -> Result<Value, Value> + Send + 'static) -> (Arc<Core>, Arc<Mutex<Vec<(String, Value)>>>) {
+    let (writer, frames) = mpsc::channel::<Vec<u8>>();
+    let (lost_tx, lost) = async_channel::bounded(1);
+    std::mem::forget(lost_tx);
+    let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let routes = Arc::new(Mutex::new(Routes::default()));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (replies, sent) = (routes.clone(), calls.clone());
+    std::thread::spawn(move || {
+        for frame in frames {
+            if frame[4] != DATA || frame[..4] != [0; 4] {
+                continue;
+            }
+            let request: Value = serde_json::from_slice(&frame[HEADER..]).unwrap_or_default();
+            let method = request["method"].as_str().unwrap_or_default();
+            sent.lock().unwrap().push((method.to_owned(), request["params"].clone()));
+            let reply = answer(method, &request["params"]);
+            if let Some(tx) = request["id"].as_u64().and_then(|id| replies.lock().unwrap().replies.remove(&id)) {
+                let _ = tx.send(reply);
+            }
+        }
+    });
+    let core = Arc::new(Core { hello: Value::Null, writer, routes, next_id: AtomicU64::new(1), child: Mutex::new(child), lost });
+    (core, calls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,6 +697,74 @@ mod tests {
         }}).to_string();
         assert_eq!(connect_error(&stderr).unwrap().to_string(), "the core pipe cannot be accessed\n\nstop it with hc server stop in an elevated terminal");
         assert!(connect_error("not JSON").is_none());
+    }
+
+    /// Claude Code spins its title about once a second while it works: each
+    /// frame alone must not relist every terminal, but the text it shows must.
+    #[test]
+    fn a_spinner_frame_in_a_title_is_no_terminal_news() {
+        let event = |seq: u64, t: &str, title: Value| {
+            format!(
+                "{}\n",
+                json!({"method": "event", "params": {"seq": seq, "type": "title", "terminal": t, "data": {"title": title}}})
+            )
+        };
+        let rec = json!({"address": "t1", "state": "live", "title": "\u{2733} Fix the tests", "labels": {}, "status": null});
+        let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [rec]}));
+        let title = |l: &EventLines| l.live()["terminals"][0]["title"].clone();
+        for (seq, frame) in [
+            (2, "\u{25d0} Fix the tests"),
+            (3, "\u{25d1} Fix the tests"),
+            (4, "\u{2802} Fix the tests"),
+            (5, "\u{2733} Fix the tests"),
+        ] {
+            assert!(
+                !lines
+                    .push(event(seq, "t1", json!(frame)).as_bytes())
+                    .terminals,
+                "{frame}: only the spinner moved"
+            );
+            assert_eq!(title(&lines), frame, "the record still keeps the raw title");
+        }
+        assert!(
+            lines
+                .push(event(6, "t1", json!("\u{25d0} Fix the build")).as_bytes())
+                .terminals,
+            "the words changed"
+        );
+        assert_eq!(title(&lines), "\u{25d0} Fix the build");
+        assert!(
+            !lines
+                .push(event(7, "t1", json!("Fix the build")).as_bytes())
+                .terminals,
+            "the spinner went: the shown title is the same"
+        );
+        assert_eq!(title(&lines), "Fix the build");
+        assert!(
+            !lines
+                .push(event(8, "t1", json!("Fix the build")).as_bytes())
+                .terminals,
+            "the same title again"
+        );
+        assert!(
+            lines.push(event(9, "t1", json!(null)).as_bytes()).terminals,
+            "a title that went"
+        );
+        assert!(
+            !lines
+                .push(event(10, "t1", json!(null)).as_bytes())
+                .terminals
+        );
+        assert!(
+            lines.push(event(11, "t1", json!("")).as_bytes()).terminals,
+            "null to empty is a change in the record"
+        );
+        assert!(
+            lines
+                .push(event(12, "t1", json!("~/src")).as_bytes())
+                .terminals,
+            "a shell's folder title"
+        );
     }
 
     #[test]
@@ -647,13 +787,25 @@ mod tests {
         assert_eq!(lines.live()["terminals"][1]["foreground"]["cwd"], "/src");
         lines.push(event(10, "finished", "t1", json!({"reason": "exited", "exit_code": 0, "signal": null, "finished_ms": 1})).as_bytes());
         assert_eq!(addresses(&lines), ["t2"], "finished: no longer live");
-        lines.push(event(11, "removed", "t2", json!({})).as_bytes());
-        assert!(addresses(&lines).is_empty());
+        assert_eq!(lines.ended(), HashMap::from([("t1".to_owned(), json!({"exit_code": 0, "signal": null}))]));
+        lines.push(event(11, "finished", "t2", json!({"reason": "exited", "exit_code": null, "signal": 15, "finished_ms": 2})).as_bytes());
+        assert_eq!(lines.ended()["t2"], json!({"exit_code": null, "signal": 15}), "killed by SIGTERM");
+        lines.push(event(12, "removed", "t2", json!({})).as_bytes());
+        assert!(addresses(&lines).is_empty() && lines.ended().len() == 1, "removed: gone from both");
         let missed = format!("{}\n", json!({"method": "missed", "params": {"seq": 20, "terminals": [rec("t9")]}}));
         let got = lines.push(missed.as_bytes());
-        assert!(got.terminals && got.docs, "missed: everything again");
+        assert!(got.terminals && got.docs && got.focus, "missed: everything again");
         assert_eq!(addresses(&lines), ["t9"]);
         assert!(lines.push(format!("{}\n", json!({"method": "event", "params": {"seq": 21, "type": "doc"}})).as_bytes()).docs);
+        // The focus history is read on its own: a write to it doesn't reread the layouts.
+        let doc = |seq: u64, name: &str, machine: Option<&str>| format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "doc", "machine": machine, "data": {"name": name, "version": 2}}}));
+        let got = lines.push(doc(22, "herdr.focus", None).as_bytes());
+        assert!(got.focus && !got.docs);
+        assert_eq!(got.focus_version, Some(2), "the version, to tell an app's own write");
+        let got = lines.push(doc(23, "herdr.focus", Some("rohan")).as_bytes());
+        assert!(!got.focus && !got.docs, "another machine's history isn't this one's");
+        let got = lines.push(doc(24, "herdr-app", None).as_bytes());
+        assert!(got.docs && !got.focus);
     }
 
     #[test]

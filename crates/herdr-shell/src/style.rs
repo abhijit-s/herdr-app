@@ -237,6 +237,10 @@ struct StyleTable {
     /// Indexed by the `u16` stored in `SpecOp::NullaryStyle`.
     nullary: Vec<FunctionReflection<StyleRefinement>>,
     by_name: HashMap<&'static str, u16>,
+    /// HERDR: whether `nullary[i]` sets a font size (`text_xs`, `text_sm`, …).
+    /// Those sizes are rems, and the window rem carries the pixel scale only, so
+    /// [`apply_nullary`] adds the text scale to them as `text_length` does.
+    sets_text_size: Vec<bool>,
 }
 
 fn table() -> &'static StyleTable {
@@ -263,7 +267,12 @@ fn table() -> &'static StyleTable {
                 .or_insert((nullary.len() + offset) as u16);
         }
 
-        StyleTable { nullary, by_name }
+        let sets_text_size = nullary
+            .iter()
+            .map(|method| method.invoke(StyleRefinement::default()).text.font_size.is_some())
+            .collect();
+
+        StyleTable { nullary, by_name, sets_text_size }
     })
 }
 
@@ -382,12 +391,27 @@ const EXTRA_NULLARY_DOCS: &[(&str, &str)] = &[
 pub fn apply_nullary(index: u16, refinement: StyleRefinement) -> StyleRefinement {
     let table = table();
     if let Some(method) = table.nullary.get(index as usize) {
-        return method.invoke(refinement);
+        let refinement = method.invoke(refinement);
+        return if table.sets_text_size[index as usize] {
+            with_text_scale(refinement)
+        } else {
+            refinement
+        };
     }
     match EXTRA_NULLARY.get(index as usize - table.nullary.len()) {
         Some((_, apply)) => apply(refinement),
         None => refinement,
     }
+}
+
+/// Scales the rem font size a reflected `text_*` method just wrote. A pixel
+/// size is left alone: no reflected method writes one, and it would need the
+/// pixel scale too.
+fn with_text_scale(mut refinement: StyleRefinement) -> StyleRefinement {
+    if let Some(AbsoluteLength::Rems(size)) = refinement.text.font_size {
+        refinement.text.font_size = Some(crate::value::scaled_text_rems(size.0).into());
+    }
+    refinement
 }
 
 /// Returns the interned name if `name` is a style method that takes arguments.
@@ -488,7 +512,7 @@ pub fn apply_param(
         "bg" => refinement.bg(color!()),
         "text_color" => refinement.text_color(color!()),
         "text_bg" => refinement.text_bg(color!()),
-        "text_size" => refinement.text_size(absolute!()),
+        "text_size" => refinement.text_size(text_length(&arg(args, 0, name)?, name)?),
         "font_family" => refinement.font_family(arg(args, 0, name)?.as_str()?.to_owned()),
         "font_weight" => refinement.font_weight(font_weight(number!(), name)?),
         // Line height is the one length whose bare number is a multiplier, not
@@ -628,9 +652,14 @@ fn length(value: &Bridged, method: &str) -> ShellResult<Length> {
 }
 
 /// A bare number is a multiplier; anything else follows the length grammar.
+/// HERDR: px and rem line heights take the text scale, as text sizes do, so
+/// scaled text still fits its line; multipliers and percents follow the text.
 fn line_height(value: &Bridged, method: &str) -> ShellResult<DefiniteLength> {
     match value {
         Bridged::Number(multiplier) => Ok(relative(*multiplier as f32)),
+        Bridged::Str(text) if text.trim().ends_with("px") || text.trim().ends_with("rem") => {
+            Ok(text_length(value, method)?.into())
+        }
         other => definite_length(other, method),
     }
 }
@@ -662,6 +691,24 @@ fn absolute_length(value: &Bridged, method: &str) -> ShellResult<AbsoluteLength>
             "`{method}` expects an absolute length such as 8 or \"0.5rem\"; \
              percentages and \"auto\" are not allowed here"
         ))),
+    }
+}
+
+/// HERDR: a text size (a bare number, `"12px"` or `"1rem"`) also takes the
+/// text scale. The window's rem leaves it out, so rem spacing keeps its size.
+fn text_length(value: &Bridged, method: &str) -> ShellResult<AbsoluteLength> {
+    if let Bridged::Str(text) = value {
+        let text = text.trim();
+        if let Some(number) = text.strip_suffix("rem") {
+            return Ok(crate::value::scaled_text_rems(parse_number(number, text, method)?).into());
+        }
+        if let Some(number) = text.strip_suffix("px") {
+            return Ok(crate::value::scaled_text_px(parse_number(number, text, method)?).into());
+        }
+    }
+    match value {
+        Bridged::Number(number) => Ok(crate::value::scaled_text_px(*number as f32).into()),
+        _ => absolute_length(value, method),
     }
 }
 
@@ -699,6 +746,20 @@ mod tests {
             "expected hundreds of reflected style methods, got {}",
             table().nullary.len()
         );
+    }
+
+    #[test]
+    fn reflected_text_sizes_follow_the_text_scale_and_nothing_else_does() {
+        let text_sm = nullary_index("text_sm").expect("text_sm is a reflected style");
+        let items_center = nullary_index("items_center").expect("items_center is a reflected style");
+        assert!(table().sets_text_size[text_sm as usize]);
+        assert!(!table().sets_text_size[items_center as usize]);
+
+        let scaled = crate::value::scaled_text_rems(0.875);
+        let styled = apply_nullary(text_sm, StyleRefinement::default());
+        assert_eq!(styled.text.font_size, Some(scaled.into()));
+        let styled = apply_nullary(items_center, styled);
+        assert_eq!(styled.text.font_size, Some(scaled.into()), "a later style must not scale the size again");
     }
 
     #[test]

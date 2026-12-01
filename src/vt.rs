@@ -58,6 +58,7 @@ impl Rgb {
     }
 }
 
+/// WCAG contrast ratio of two colors.
 pub(crate) fn contrast(a: Rgb, b: Rgb) -> f32 {
     let (x, y) = (a.luminance(), b.luminance());
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
@@ -124,6 +125,14 @@ impl Cell {
     }
 }
 
+/// A screen line and where it is drawn faint (SGR 2): `[start, end)` pairs in
+/// UTF-16 units of `text`, what JavaScript's `slice` takes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StyledLine {
+    pub text: String,
+    pub faint: Vec<[usize; 2]>,
+}
+
 /// How a cell is underlined (SGR 4, 4:1 to 4:5, 21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Underline {
@@ -134,7 +143,7 @@ pub enum Underline {
     Dashed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
     Block,
     Bar,
@@ -151,10 +160,9 @@ pub struct Cursor {
 }
 
 pub struct Frame {
-    /// A row that didn't change since the last frame is the same `Rc`.
+    /// A row that didn't change since the last frame is the same `Rc`, even
+    /// when it moved (output scrolled).
     pub rows: Vec<Rc<Vec<Cell>>>,
-    /// Every row changed (output scrolled, a resize, new colors): none is kept.
-    pub all: bool,
     pub cursor: Option<Cursor>,
     /// The cursor's cell even when the program hides it (agents draw their
     /// own): where input methods put their candidate window.
@@ -194,6 +202,12 @@ struct Shared {
     captured_alt: bool,
     size: GhosttySizeReportSize,
     held_since: Option<Instant>,
+    /// `state` is new (`Vt::release_frame_caches`) and holds no frame yet;
+    /// with `held_since`, a hold began while released and kept no frame.
+    released: bool,
+    /// Drawn empty while released (`Vt::blank_frame`): on screen, so the
+    /// hold's end keeps its finished frame for the holds after it.
+    shown_blank: bool,
     title_changed: bool,
     /// Replies the terminal writes back to the program (e.g. kitty graphics acks).
     replies: Vec<u8>,
@@ -550,6 +564,10 @@ pub struct Vt {
     pub cols: u16,
     pub rows: u16,
     theme: Theme,
+    /// `cursor_style`, as last handed to libghostty (`set_default_cursor`).
+    default_cursor: crate::settings::CursorStyle,
+    /// The screen (alternate: true) not yet told `default_cursor`.
+    cursor_stale_on: Option<bool>,
     /// The built-in 256-color palette, which the theme's 16 colors override.
     base_palette: [GhosttyColorRgb; 256],
     /// Ghostty's own click/double-click/triple-click/drag selection logic.
@@ -567,6 +585,11 @@ pub struct Vt {
     /// The width and colors they were read with: a change reads every row.
     seen_with: (u16, u64),
     placements_cache: RefCell<Option<Vec<Placement>>>,
+    /// Stamped by every write and resize from one process-wide counter, so a
+    /// terminal reconnected to a new `Vt` never repeats a stamp: the screen
+    /// can only have changed when this moved (harness.rs reads an agent's
+    /// screen only then).
+    pub writes: u64,
     /// Whether the program wants win32 key events (Ghostty doesn't track it).
     pub win32: crate::win32_keys::Win32Input,
 }
@@ -672,6 +695,32 @@ fn is_wide(r: &GhosttyGridRef) -> bool {
     read && wide == GHOSTTY_CELL_WIDE_WIDE
 }
 
+/// What the shell marked a row as (OSC 133): a prompt's first line, a later
+/// line of it, or neither.
+fn row_prompt(r: &GhosttyGridRef) -> GhosttyRowSemanticPrompt {
+    let mut row: GhosttyRow = Default::default();
+    let mut prompt: GhosttyRowSemanticPrompt = GHOSTTY_ROW_SEMANTIC_NONE;
+    let read = unsafe {
+        ghostty_grid_ref_row(r, &mut row) == GHOSTTY_SUCCESS
+            && ghostty_row_get(row, GHOSTTY_ROW_DATA_SEMANTIC_PROMPT, &mut prompt as *mut _ as *mut c_void) == GHOSTTY_SUCCESS
+    };
+    if read { prompt } else { GHOSTTY_ROW_SEMANTIC_NONE }
+}
+
+/// What the shell marked a cell with text as (OSC 133): prompt, input or
+/// output. `None` for a blank cell, which reads as output when unmarked.
+fn cell_content(r: &GhosttyGridRef) -> Option<GhosttyCellSemanticContent> {
+    let mut cell: GhosttyCell = Default::default();
+    let mut text = false;
+    let mut content: GhosttyCellSemanticContent = GHOSTTY_CELL_SEMANTIC_OUTPUT;
+    let read = unsafe {
+        ghostty_grid_ref_cell(r, &mut cell) == GHOSTTY_SUCCESS
+            && ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_TEXT, &mut text as *mut _ as *mut c_void) == GHOSTTY_SUCCESS
+            && ghostty_cell_get(cell, GHOSTTY_CELL_DATA_SEMANTIC_CONTENT, &mut content as *mut _ as *mut c_void) == GHOSTTY_SUCCESS
+    };
+    (read && text).then_some(content)
+}
+
 #[derive(Clone, Copy)]
 pub enum Select {
     Press,
@@ -692,11 +741,22 @@ fn active_screen_is_alt(term: GhosttyTerminal) -> bool {
 unsafe extern "C" fn on_render_hold(term: GhosttyTerminal, userdata: *mut c_void, held: bool) {
     let shared = unsafe { &mut *(userdata as *mut Shared) };
     if held {
-        // Capture the finished frame the program wants on screen before it redraws.
-        shared.capture(term);
+        // Capture the finished frame the program wants on screen before it
+        // redraws. Not while released: nothing of this terminal is on screen
+        // to keep, so `frame` draws nothing until the hold ends instead.
+        if !shared.released {
+            shared.capture(term);
+        }
         shared.held_since = Some(Instant::now());
     } else {
         shared.held_since = None;
+        if shared.released && shared.shown_blank {
+            // Shown while the hold ran: capture the finished frame now, so a
+            // program that holds again at once keeps it on screen.
+            shared.capture(term);
+            shared.released = false;
+            shared.shown_blank = false;
+        }
     }
 }
 
@@ -721,9 +781,16 @@ const BRACKETED_PASTE: GhosttyMode = 2004;
 const MAX_HOLD: Duration = Duration::from_millis(1000);
 const SCROLLBACK_MAX_LINES: usize = 10_000;
 // Bound memory per terminal; wide or heavily styled rows may hit this first.
-const SCROLLBACK_MAX_BYTES: usize = 10_000_000;
+// herdr-core's default `history_mb` (5 MiB): the core holds the history, so a
+// copy here bigger than the core's only costs memory.
+const SCROLLBACK_MAX_BYTES: usize = 5 * 1024 * 1024;
 /// Units per pixel for selection gestures (see `select`).
 const SUBPIXEL: f32 = 64.0;
+
+fn next_write() -> u64 {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
 
 impl Vt {
     pub fn new(cols: u16, rows: u16) -> Vt {
@@ -748,7 +815,7 @@ impl Vt {
             ok(ghostty_mouse_event_new(std::ptr::null(), &mut mouse_event), "mouse_event_new");
 
             install_png_decoder();
-            let mut shared = Box::new(Shared { state, captured_alt: false, size: GhosttySizeReportSize { rows: rows.max(1), columns: cols.max(1), cell_width: 0, cell_height: 0 }, held_since: None, title_changed: false, replies: Vec::new(), clipboard_write: true, clipboard: [None, None] });
+            let mut shared = Box::new(Shared { state, captured_alt: false, size: GhosttySizeReportSize { rows: rows.max(1), columns: cols.max(1), cell_width: 0, cell_height: 0 }, held_since: None, released: false, shown_blank: false, title_changed: false, replies: Vec::new(), clipboard_write: true, clipboard: [None, None] });
             let ud = &mut *shared as *mut Shared as *const c_void;
             ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, ud);
             let hold: GhosttyTerminalRenderHoldFn = Some(on_render_hold);
@@ -803,6 +870,8 @@ impl Vt {
                 cols,
                 rows,
                 theme: theme(),
+                default_cursor: crate::settings::CursorStyle::Block,
+                cursor_stale_on: None,
                 base_palette: colors.palette,
                 gesture,
                 press,
@@ -813,11 +882,42 @@ impl Vt {
                 seen: HashMap::new(),
                 seen_with: (0, 0),
                 placements_cache: RefCell::new(None),
+                writes: 0,
                 win32: Default::default(),
             };
             vt.apply_theme();
+            vt.set_default_cursor(crate::settings::get().cursor_style);
             vt
         }
+    }
+
+    /// The cursor shape shown until a program picks its own (DECSCUSR) and
+    /// again once it resets it (`CSI 0 SP q`, RIS): libghostty keeps it, and
+    /// applies it now only while the program hasn't picked one. Block is
+    /// libghostty's own default, so a terminal left at it is never told.
+    /// Telling it also resets mode 12 (blink) to libghostty's default while the
+    /// program hasn't picked a shape; Herdr never blinks, so nothing shows.
+    pub fn set_default_cursor(&mut self, style: crate::settings::CursorStyle) {
+        if style == self.default_cursor {
+            return;
+        }
+        self.default_cursor = style;
+        self.tell_default_cursor();
+        // libghostty applies it to the active screen only, and leaving the
+        // alternate screen doesn't bring its cursor shape back: the other
+        // screen is told once the program switches to it (`write`).
+        self.cursor_stale_on = Some(!self.alt_screen());
+    }
+
+    fn tell_default_cursor(&mut self) {
+        use crate::settings::CursorStyle;
+        let s: GhosttyTerminalCursorStyle = match self.default_cursor {
+            CursorStyle::Block => GHOSTTY_TERMINAL_CURSOR_STYLE_BLOCK,
+            CursorStyle::Beam => GHOSTTY_TERMINAL_CURSOR_STYLE_BAR,
+            CursorStyle::Underline => GHOSTTY_TERMINAL_CURSOR_STYLE_UNDERLINE,
+            CursorStyle::BlockHollow => GHOSTTY_TERMINAL_CURSOR_STYLE_BLOCK_HOLLOW,
+        };
+        unsafe { ok(ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE, &s as *const _ as *const c_void), "default_cursor_style") };
     }
 
     /// Switches colors live (settings.json changed).
@@ -854,6 +954,10 @@ impl Vt {
 
     /// Visible kitty graphics placements, bottom layer first.
     pub fn placements(&self) -> Vec<Placement> {
+        if self.shared.held_since.is_some() && self.shared.released {
+            // Where they are mid-update, over an empty screen (`blank_frame`).
+            return Vec::new();
+        }
         if let Some(placements) = self.placements_cache.borrow().as_ref() {
             return placements.clone();
         }
@@ -1266,6 +1370,87 @@ impl Vt {
         }
     }
 
+    /// The output of the last command that finished, as the shell marked it
+    /// (OSC 133), soft-wrapped lines joined and trailing blanks dropped.
+    pub fn last_output(&self) -> Option<String> {
+        let selection = self.last_output_selection()?;
+        let text = unsafe {
+            let opts = GhosttyTerminalSelectionFormatOptions {
+                size: std::mem::size_of::<GhosttyTerminalSelectionFormatOptions>(),
+                emit: GHOSTTY_FORMATTER_FORMAT_PLAIN,
+                unwrap: true,
+                trim: true,
+                selection: &selection,
+            };
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len = 0usize;
+            if ghostty_terminal_selection_format_alloc(self.term, std::ptr::null(), opts, &mut ptr, &mut len) != GHOSTTY_SUCCESS || ptr.is_null() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len)).into_owned();
+            ghostty_free(std::ptr::null(), ptr, len);
+            text
+        };
+        let text = text.trim_end();
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// Whether `last_output` has something to copy. Reads no text.
+    pub fn has_last_output(&self) -> bool {
+        self.last_output_selection().is_some()
+    }
+
+    /// Where the last finished command's output is. A command's output sits
+    /// between the prompt it was typed at and the next prompt, so the newest
+    /// prompt (where a command may still run) ends the search. Going up, a
+    /// prompt where only Enter was pressed is skipped; the first command
+    /// found decides: its output, or `None` when it printed nothing. Also
+    /// `None` on the alternate screen, without prompt marks, and for output
+    /// with no marked prompt above it (scrolled out of the history, or
+    /// written before this view attached: the core's first paint carries no
+    /// marks), which would otherwise run to the top of the history.
+    fn last_output_selection(&self) -> Option<GhosttySelection> {
+        if self.alt_screen() {
+            return None;
+        }
+        let total = u32::try_from(self.scrollbar().total).unwrap_or(u32::MAX);
+        let prompt_above = |below: u32| (0..below).rev().find(|&y| self.row_is_prompt(y));
+        let mut end = prompt_above(total)?;
+        loop {
+            let start = prompt_above(end)?;
+            for y in (start..end).rev() {
+                let Some(mut r) = self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y) else { continue };
+                for x in (0..self.cols).rev() {
+                    r.x = x;
+                    match cell_content(&r) {
+                        Some(GHOSTTY_CELL_SEMANTIC_OUTPUT) => {
+                            let mut selection = GhosttySelection { size: std::mem::size_of::<GhosttySelection>(), ..Default::default() };
+                            let found = unsafe { ghostty_terminal_select_output(self.term, r, &mut selection) } == GHOSTTY_SUCCESS;
+                            return found.then_some(selection);
+                        }
+                        Some(GHOSTTY_CELL_SEMANTIC_INPUT) => return None,
+                        _ => {}
+                    }
+                }
+            }
+            end = start;
+        }
+    }
+
+    /// Whether screen row `y` starts a prompt (OSC 133 A), not a prompt's
+    /// continuation line.
+    fn row_is_prompt(&self, y: u32) -> bool {
+        self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, 0, y).is_some_and(|r| row_prompt(&r) == GHOSTTY_ROW_SEMANTIC_PROMPT)
+    }
+
+    /// Whether the cursor is on a line the shell marked as its prompt (OSC 133
+    /// A, or a later line of that prompt or of what is typed at it): the shell
+    /// waits for input there.
+    pub fn cursor_on_prompt(&self) -> bool {
+        let (x, y) = self.cursor_xy();
+        self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, x, u32::from(y)).is_some_and(|r| row_prompt(&r) != GHOSTTY_ROW_SEMANTIC_NONE)
+    }
+
     fn grid_ref(&self, tag: GhosttyPointTag, x: u16, y: u32) -> Option<GhosttyGridRef> {
         let mut r = GhosttyGridRef { size: std::mem::size_of::<GhosttyGridRef>(), ..Default::default() };
         let mut p = GhosttyPoint { tag, ..Default::default() };
@@ -1441,6 +1626,84 @@ impl Vt {
         Some(Row { text, spots, wraps: self.wraps(y) })
     }
 
+    /// The last `n` lines of the screen that carry anything, top to bottom,
+    /// trailing blanks trimmed: what an agent's screen rules read (harness.rs).
+    /// Reads the grid itself, not the render state a hidden terminal released.
+    pub fn tail_text(&self, n: usize) -> Vec<String> {
+        self.tail(n, false).into_iter().map(|l| l.text).collect()
+    }
+
+    /// `tail_text` with each line's faint (SGR 2) stretches: what a mod reads
+    /// to tell a suggestion drawn faint from text typed (`terminalLines`).
+    pub fn tail_lines(&self, n: usize) -> Vec<StyledLine> {
+        self.tail(n, true)
+    }
+
+    fn tail(&self, n: usize, styles: bool) -> Vec<StyledLine> {
+        let mut out = Vec::new();
+        for y in (0..u32::from(self.rows)).rev() {
+            if out.len() >= n {
+                break;
+            }
+            let Some(mut r) = self.grid_ref(GHOSTTY_POINT_TAG_ACTIVE, 0, y) else { continue };
+            let mut line = String::new();
+            let mut units = 0usize;
+            let mut faint: Vec<[usize; 2]> = Vec::new();
+            for x in 0..self.cols {
+                r.x = x;
+                let mut cps = [0u32; 16];
+                let mut len = 0usize;
+                let mut style = GhosttyStyle { size: std::mem::size_of::<GhosttyStyle>(), ..Default::default() };
+                let spacer = unsafe {
+                    let mut cell: GhosttyCell = Default::default();
+                    ghostty_grid_ref_cell(&r, &mut cell);
+                    let mut wide: GhosttyCellWide = GHOSTTY_CELL_WIDE_NARROW;
+                    ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &mut wide as *mut _ as *mut c_void);
+                    let spacer = wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+                    if !spacer {
+                        ghostty_grid_ref_graphemes(&r, cps.as_mut_ptr(), cps.len(), &mut len);
+                        if styles && ghostty_grid_ref_style(&r, &mut style) != GHOSTTY_SUCCESS {
+                            style.faint = false;
+                        }
+                    }
+                    spacer
+                };
+                if spacer {
+                    continue;
+                }
+                let start = units;
+                let before = line.len();
+                for c in cps[..len.min(cps.len())].iter().filter_map(|c| char::from_u32(*c)) {
+                    line.push(c);
+                    units += c.len_utf16();
+                }
+                if line.len() == before {
+                    line.push(' ');
+                    units += 1;
+                }
+                if style.faint {
+                    match faint.last_mut() {
+                        Some(run) if run[1] == start => run[1] = units,
+                        _ => faint.push([start, units]),
+                    }
+                }
+            }
+            let kept = line.trim_end_matches([' ', '\t']).len();
+            // Spaces and tabs are one byte and one UTF-16 unit each.
+            let end = units - (line.len() - kept);
+            line.truncate(kept);
+            faint.retain_mut(|run| {
+                run[1] = run[1].min(end);
+                run[0] < run[1]
+            });
+            if !line.is_empty() {
+                out.push(StyledLine { text: line, faint });
+            }
+        }
+        out.reverse();
+        out
+    }
+
     /// The link `find` sees in `text` at spot `at`.
     fn link_in(&self, text: &str, spots: &[Spot], top: u32, at: usize, find: &mut impl FnMut(&str, usize, LinkScan) -> Option<std::ops::Range<usize>>, scan: LinkScan) -> Option<LinkHit> {
         let (target, chosen): (String, Vec<&Spot>) = match spots[at].uri.clone() {
@@ -1472,14 +1735,30 @@ impl Vt {
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
+        self.writes = next_write();
         self.placements_cache.get_mut().take();
         self.win32.watch(bytes);
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+        if self.cursor_stale_on.is_some_and(|alt| self.alt_screen() == alt) {
+            self.cursor_stale_on = None;
+            self.tell_default_cursor();
+        }
         self.feed_search();
     }
 
     pub fn allow_clipboard_write(&mut self, allow: bool) {
         self.shared.clipboard_write = allow;
+    }
+
+    /// Lets programs send kitty images by file path (`t=f`). Only for a
+    /// terminal on this machine: another machine's path names its own disk,
+    /// and the reply would tell a program there whether a file exists here,
+    /// its size (probed with `S=`/`O=`) and whether the app can read it.
+    /// Temporary files (`t=t`) and shared memory (`t=s`) stay refused: reading
+    /// one deletes it, so a second window showing the same terminal would
+    /// find nothing, while programs fall back to sending the image inline.
+    pub fn allow_image_files(&mut self, allow: bool) {
+        unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, &allow as *const _ as *const c_void) };
     }
 
     pub fn take_clipboard(&mut self) -> [Option<String>; 2] {
@@ -1490,6 +1769,7 @@ impl Vt {
         if cols == 0 || rows == 0 {
             return;
         }
+        self.writes = next_write();
         self.placements_cache.get_mut().take();
         self.cols = cols;
         self.rows = rows;
@@ -1515,6 +1795,17 @@ impl Vt {
         let mut flags = 0u8;
         unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &mut flags as *mut _ as *mut c_void) };
         flags
+    }
+
+    /// The cursor's cell in the active area, read from the terminal (two field
+    /// reads, no render state).
+    pub fn cursor_xy(&self) -> (u16, u16) {
+        let (mut x, mut y) = (0u16, 0u16);
+        unsafe {
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_X, &mut x as *mut _ as *mut c_void);
+            ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &mut y as *mut _ as *mut c_void);
+        }
+        (x, y)
     }
 
     fn get_bool(&self, data: GhosttyTerminalData) -> bool {
@@ -1795,20 +2086,30 @@ impl Vt {
         self.shared.held_since.map(|since| since + MAX_HOLD)
     }
 
+    /// Ends a synchronized update held past `MAX_HOLD`: the program stalled in it.
+    fn expire_hold(&mut self) {
+        if let Some(since) = self.shared.held_since
+            && since.elapsed() >= MAX_HOLD
+        {
+            let cfg = GhosttyTerminalModeConfig { mode: SYNC_OUTPUT, value: false };
+            unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &cfg as *const _ as *const c_void) };
+            self.shared.held_since = None;
+        }
+    }
+
     /// Updates the render state (respecting synchronized output) and reads one frame.
     pub fn frame(&mut self) -> Frame {
         unsafe {
-            if let Some(since) = self.shared.held_since
-                && since.elapsed() >= MAX_HOLD
-            {
-                let cfg = GhosttyTerminalModeConfig { mode: SYNC_OUTPUT, value: false };
-                ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &cfg as *const _ as *const c_void);
-                self.shared.held_since = None;
+            self.expire_hold();
+            if self.shared.held_since.is_some() && self.shared.released {
+                self.shared.shown_blank = true;
+                return self.blank_frame();
             }
             let state = self.shared.state;
             if self.shared.held_since.is_none() {
                 self.shared.capture(self.term);
             }
+            self.shared.released = false;
 
             let mut colors = GhosttyRenderStateColors { size: std::mem::size_of::<GhosttyRenderStateColors>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_COLORS, &mut colors as *mut _ as *mut c_void);
@@ -1832,15 +2133,15 @@ impl Vt {
                 let selection = selected.then_some((sel.start_x, sel.end_x));
                 let mut id = GhosttyRenderStateRowId::default();
                 let known = ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &mut id as *mut _ as *mut c_void) == GHOSTTY_SUCCESS;
-                // Everything changed: no row is kept (but each is remembered).
+                // Everything changed: every row is read again.
                 let mut row_dirty = true;
                 if !all {
                     ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut _ as *mut c_void);
                 }
-                let same = (known && !row_dirty).then(|| self.seen.get(&id.bits)).flatten().filter(|(_, s)| *s == selection);
-                let row = match same {
-                    Some((row, _)) => row.clone(),
-                    None => {
+                let last = known.then(|| self.seen.get(&id.bits).cloned()).flatten();
+                let row = match last {
+                    Some((row, s)) if !row_dirty && s == selection => row,
+                    _ => {
                         ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut self.cells as *mut _ as *mut c_void);
                         let mut row = Vec::with_capacity(self.cols as usize);
                         let mut x: u16 = 0;
@@ -1848,7 +2149,12 @@ impl Vt {
                             row.push(self.read_cell(fg_default, &colors.palette, selected && x >= sel.start_x && x <= sel.end_x));
                             x += 1;
                         }
-                        Rc::new(row)
+                        // libghostty marks every row dirty when the screen
+                        // scrolls: a row that only moved stays the same `Rc`.
+                        match last {
+                            Some((last, _)) if *last == row => last,
+                            _ => Rc::new(row),
+                        }
                     }
                 };
                 if known {
@@ -1876,8 +2182,49 @@ impl Vt {
             self.rendered_alt = self.shared.captured_alt;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
-            Frame { rows, all, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
+            Frame { rows, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
         }
+    }
+
+    /// An empty screen in the terminal's background, for a terminal shown
+    /// while a hold begun hidden runs: the screen before the hold wasn't kept
+    /// (`on_render_hold`), and the one after isn't finished.
+    fn blank_frame(&self) -> Frame {
+        let mut bg = GhosttyColorRgb::default();
+        unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND, &mut bg as *mut _ as *mut c_void) };
+        let row = Rc::new(vec![Cell::default(); self.cols as usize]);
+        Frame { rows: vec![row; self.rows as usize], cursor: None, cursor_cell: None, bg: bg.into(), alt_screen: false, search_spans: Vec::new() }
+    }
+
+    /// Frees what drawing keeps from frame to frame: libghostty's copy of the
+    /// screen (its render state) and the rows read from it, a few MB for a full
+    /// screen. The screen itself, scrollback, selection and images stay; the
+    /// next `frame` reads everything again. Not while the program holds a
+    /// synchronized update: the held frame is what gets shown next, until
+    /// `MAX_HOLD` ends it.
+    pub fn release_frame_caches(&mut self) -> bool {
+        self.expire_hold();
+        if self.shared.held_since.is_some() && !self.shared.released {
+            return false;
+        }
+        self.shared.shown_blank = false;
+        if !self.shared.released {
+            unsafe {
+                let mut state = std::ptr::null_mut();
+                ok(ghostty_render_state_new(std::ptr::null(), &mut state), "render_state_new");
+                ghostty_render_state_free(self.shared.state);
+                self.shared.state = state;
+            }
+            self.shared.released = true;
+            self.seen = HashMap::new();
+            self.seen_with = (0, 0);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn frame_caches_released(&self) -> bool {
+        self.shared.released && self.seen.is_empty()
     }
 
     unsafe fn read_cell(&mut self, fg_default: Rgb, palette: &[GhosttyColorRgb; 256], selected: bool) -> Cell {
@@ -2133,8 +2480,107 @@ fn cell_grapheme(reference: &GhosttyGridRef) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::settings::CursorStyle;
+
+    fn shape(vt: &mut Vt) -> CursorShape {
+        vt.frame().cursor.expect("a visible cursor").shape
+    }
+
+    /// `cursor_style` is the shape drawn until a program picks one.
+    #[test]
+    fn each_cursor_style_is_drawn_at_the_default() {
+        for (style, want) in [(CursorStyle::Block, CursorShape::Block), (CursorStyle::Beam, CursorShape::Bar), (CursorStyle::Underline, CursorShape::Underline), (CursorStyle::BlockHollow, CursorShape::Hollow)] {
+            let mut vt = Vt::new(20, 3);
+            vt.set_default_cursor(style);
+            assert_eq!(shape(&mut vt), want, "{style:?}");
+            vt.write(b"$ ls\r\n");
+            assert_eq!(shape(&mut vt), want, "{style:?} after output");
+            vt.write(b"\x1b[?1049h");
+            assert_eq!(shape(&mut vt), want, "{style:?} on the alternate screen");
+        }
+    }
+
+    /// A program's DECSCUSR wins over the setting, and a later change of the
+    /// setting leaves the program's choice alone.
+    #[test]
+    fn a_programs_cursor_shape_wins_over_the_setting() {
+        let mut vt = Vt::new(20, 3);
+        vt.set_default_cursor(CursorStyle::Beam);
+        for (seq, want) in [(&b"\x1b[2 q"[..], CursorShape::Block), (b"\x1b[1 q", CursorShape::Block), (b"\x1b[4 q", CursorShape::Underline), (b"\x1b[6 q", CursorShape::Bar)] {
+            vt.write(seq);
+            assert_eq!(shape(&mut vt), want, "{seq:?}");
+        }
+        vt.write(b"\x1b[2 q");
+        vt.set_default_cursor(CursorStyle::Underline);
+        assert_eq!(shape(&mut vt), CursorShape::Block, "the program's block stays");
+    }
+
+    /// `CSI 0 SP q` and RIS go back to the setting, as in Ghostty and kitty,
+    /// including a setting changed while the program's shape was shown.
+    #[test]
+    fn a_reset_goes_back_to_the_setting() {
+        let mut vt = Vt::new(20, 3);
+        vt.set_default_cursor(CursorStyle::Underline);
+        vt.write(b"\x1b[2 q");
+        assert_eq!(shape(&mut vt), CursorShape::Block);
+        vt.write(b"\x1b[0 q");
+        assert_eq!(shape(&mut vt), CursorShape::Underline, "Ps 0");
+        vt.write(b"\x1b[6 q");
+        vt.set_default_cursor(CursorStyle::Beam);
+        vt.write(b"\x1b[ q");
+        assert_eq!(shape(&mut vt), CursorShape::Bar, "Ps left out is 0, to the newer setting");
+        vt.write(b"\x1b[4 q\x1bc");
+        assert_eq!(shape(&mut vt), CursorShape::Bar, "RIS");
+    }
+
+    /// A change made while a program is on the alternate screen reaches the
+    /// primary screen once the program leaves it, either way it leaves.
+    #[test]
+    fn a_change_on_the_alternate_screen_reaches_the_primary() {
+        for (enter, leave) in [(&b"\x1b[?1049h"[..], &b"\x1b[?1049l"[..]), (b"\x1b[?1047h", b"\x1b[?1047l"), (b"\x1b[?47h", b"\x1b[?47l")] {
+            let mut vt = Vt::new(20, 3);
+            vt.write(enter);
+            vt.set_default_cursor(CursorStyle::Beam);
+            assert_eq!(shape(&mut vt), CursorShape::Bar, "{enter:?}");
+            vt.write(leave);
+            assert_eq!(shape(&mut vt), CursorShape::Bar, "{leave:?}");
+            vt.set_default_cursor(CursorStyle::Underline);
+            vt.write(enter);
+            assert_eq!(shape(&mut vt), CursorShape::Underline, "{enter:?} again");
+        }
+    }
+
+    /// A change of the setting shows at once in a terminal whose program
+    /// hasn't picked a shape, and is news for a frame.
+    #[test]
+    fn a_changed_setting_shows_at_once() {
+        let mut vt = Vt::new(20, 3);
+        assert_eq!(shape(&mut vt), CursorShape::Block);
+        vt.set_default_cursor(CursorStyle::Beam);
+        assert!(vt.shows_change());
+        assert_eq!(shape(&mut vt), CursorShape::Bar);
+        vt.set_default_cursor(CursorStyle::Block);
+        assert_eq!(shape(&mut vt), CursorShape::Block);
+    }
+
+    /// At the default (`block`), shapes are libghostty's own, as before the
+    /// setting: libghostty is never told of one.
+    #[test]
+    fn the_block_default_draws_as_without_the_setting() {
+        let mut vt = Vt::new(20, 3);
+        // Away and back: block again is told to libghostty, not only remembered.
+        vt.set_default_cursor(CursorStyle::Beam);
+        vt.set_default_cursor(CursorStyle::Block);
+        let mut shapes = vec![shape(&mut vt)];
+        for seq in [&b"\x1b[6 q"[..], b"\x1b[0 q", b"\x1b[4 q", b"\x1bc", b"\x1b[5 q", b"\x1b[ q"] {
+            vt.write(seq);
+            shapes.push(shape(&mut vt));
+        }
+        use CursorShape::*;
+        assert_eq!(shapes, [Block, Bar, Block, Underline, Block, Bar, Block]);
+    }
 
     #[test]
     fn terminal_rows_read_history_graphemes_and_wrap_without_spacer_cells() {
@@ -2368,6 +2814,103 @@ mod tests {
         assert_eq!(second.search_spans, second_spans, "searching one terminal doesn't draw in another");
     }
 
+    /// What zsh with the OSC 133 hooks in defaults/AGENTS.md writes: precmd
+    /// ends the last command, the prompt is marked from its start to the
+    /// input, preexec starts output.
+    fn prompt() -> &'static str {
+        "\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07"
+    }
+
+    fn command(typed: &str, output: &str) -> String {
+        format!("{}{typed}\r\n\x1b]133;C\x07{output}", prompt())
+    }
+
+    fn last_output(cols: u16, rows: u16, bytes: &str) -> Option<String> {
+        let mut vt = Vt::new(cols, rows);
+        vt.write(bytes.as_bytes());
+        assert_eq!(vt.has_last_output(), vt.last_output().is_some(), "has_last_output disagrees for {bytes:?}");
+        vt.last_output()
+    }
+
+    #[test]
+    fn the_cursor_is_on_the_prompt_from_its_first_line_to_what_is_typed_at_it() {
+        let on_prompt = |bytes: &str| {
+            let mut vt = Vt::new(40, 5);
+            vt.write(bytes.as_bytes());
+            vt.cursor_on_prompt()
+        };
+        assert!(!on_prompt("banner\r\n"), "unmarked output");
+        assert!(on_prompt(prompt()), "a one-line prompt");
+        assert!(on_prompt(&format!("{}ls -la", prompt())), "typing at it");
+        let two_lines = "\x1b]133;D;0\x07\x1b]133;A\x07~/src main\r\n$ \x1b]133;B\x07";
+        assert!(on_prompt(two_lines), "a two-line prompt's second line");
+        assert!(!on_prompt(&command("ls", "a\r\nb\r\n")), "the command's output");
+        // Far down the history: the cursor's row in the screen, not the history.
+        assert!(on_prompt(&("line\r\n".repeat(50) + prompt())), "under scrollback");
+        assert!(!on_prompt(&(command("ls", "") + &"line\r\n".repeat(50))), "output under scrollback");
+    }
+
+    #[test]
+    fn last_output_is_the_last_finished_command_between_its_prompts() {
+        let two = command("echo one", "one\r\n") + &command("printf 'a\\nb\\n'", "a\r\nb\r\n");
+        assert_eq!(last_output(40, 10, &(two.clone() + prompt())).as_deref(), Some("a\nb"));
+        // A command still running: the one before it.
+        assert_eq!(last_output(40, 10, &(two.clone() + &command("sleep 9; echo late", "partial"))).as_deref(), Some("a\nb"));
+        // Enter on an empty prompt runs nothing: the command before counts.
+        let empty = format!("{}\r\n", prompt());
+        assert_eq!(last_output(40, 10, &(two.clone() + &empty + &empty + prompt())).as_deref(), Some("a\nb"));
+        // A right prompt and a redrawn prompt are prompt, not typed input:
+        // Enter on them is still an empty prompt.
+        let right = format!("{}\x1b[30G\x1b]133;P;k=r\x07main\x1b]133;B\x07\x1b[3G\r\n", prompt());
+        assert_eq!(last_output(40, 10, &(two.clone() + &right + prompt())).as_deref(), Some("a\nb"));
+        let redrawn = format!("{}\r\x1b[K\x1b]133;A\x07$ \x1b]133;B\x07\r\n", prompt());
+        assert_eq!(last_output(40, 10, &(two.clone() + &redrawn + prompt())).as_deref(), Some("a\nb"));
+        // The last command printed nothing: nothing to copy, not an older output.
+        assert_eq!(last_output(40, 10, &(two.clone() + &command("cd /tmp", "") + prompt())), None);
+        // Blank lines it printed last are dropped, blank lines inside kept.
+        assert_eq!(last_output(40, 10, &(command("x", "1\r\n\r\n2\r\n\r\n\r\n") + prompt())).as_deref(), Some("1\n\n2"));
+        // Before any command finished.
+        assert_eq!(last_output(40, 10, prompt()), None);
+        assert_eq!(last_output(40, 10, &command("sleep 9", "partial")), None);
+    }
+
+    #[test]
+    fn last_output_reaches_into_scrollback_and_joins_wrapped_lines() {
+        let long: String = (0..60).map(|i| format!("line {i}\r\n")).collect();
+        let text = last_output(20, 5, &(command("seq", &long) + prompt())).unwrap();
+        assert_eq!(text.lines().count(), 60, "{text}");
+        assert!(text.starts_with("line 0\nline 1\n") && text.ends_with("line 59"), "{text}");
+        // A line wider than the terminal comes back as the one line it was.
+        let wide = "0123456789".repeat(3);
+        assert_eq!(last_output(12, 6, &(command("w", &format!("{wide}\r\nnext\r\n")) + prompt())).as_deref(), Some(format!("{wide}\nnext").as_str()));
+        // Wide characters wrapped at an odd width leave a spacer at the edge, not a space.
+        let cjk = "日本語のテキストと😀絵文字";
+        assert_eq!(last_output(11, 6, &(command("w", &format!("{cjk}\r\n")) + prompt())).as_deref(), Some(cjk));
+    }
+
+    #[test]
+    fn last_output_needs_marks_on_the_primary_screen() {
+        // No shell integration: a shell or an agent without marks.
+        assert_eq!(last_output(40, 10, "$ ls\r\na b\r\n$ "), None);
+        // Output whose own prompt went unmarked (written before the view
+        // attached) would run to the top of the history: not offered.
+        assert_eq!(last_output(40, 10, &format!("old\r\n$ ls\r\n\x1b]133;C\x07a b\r\n{}", prompt())), None);
+        // A prompt redrawn without its marks (oh-my-posh's transient prompt
+        // unless its PS1 is wrapped too) is tagged as typed input: Enter on it
+        // reads as a command that printed nothing. The screen can't tell it
+        // from `cd` typed at that prompt, so the fix is the shell's marks.
+        let shell = command("ls", "a b\r\n");
+        let unmarked = format!("{}\r\x1b[K 15:04 > \r\n", prompt());
+        assert_eq!(last_output(40, 10, &(shell.clone() + &unmarked + prompt())), None);
+        let marked = format!("{}\r\x1b[K\x1b]133;A\x07 15:04 > \x1b]133;B\x07\r\n", prompt());
+        assert_eq!(last_output(40, 10, &(shell + &marked + prompt())).as_deref(), Some("a b"));
+        // A full-screen program over a marked shell.
+        let shell = command("ls", "a b\r\n") + prompt();
+        assert_eq!(last_output(40, 10, &shell).as_deref(), Some("a b"));
+        assert_eq!(last_output(40, 10, &(shell.clone() + "vim\r\n\x1b]133;C\x07\x1b[?1049hediting")), None);
+        assert_eq!(last_output(40, 10, &(shell + "vim\r\n\x1b]133;C\x07\x1b[?1049hediting\x1b[?1049l")).as_deref(), Some("a b"), "back on the primary screen");
+    }
+
     #[test]
     fn terminal_search_highlights_both_cells_of_a_wide_character() {
         let spans = |cols: u16, text: &str, query: &str| {
@@ -2386,14 +2929,78 @@ mod tests {
     }
 
     #[test]
-    fn scrollback_retains_five_thousand_styled_lines() {
-        for cols in [80, 200] {
+    fn released_frame_caches_read_the_same_frame_again() {
+        let cells = |f: &Frame| f.rows.iter().map(|r| (**r).clone()).collect::<Vec<_>>();
+        let mut vt = Vt::new(20, 4);
+        vt.write(b"\x1b[31mred\x1b[0m \x1b[1;44mbold\x1b[0m\r\nplain\r\n$ ");
+        let shown = vt.frame();
+        assert!(vt.release_frame_caches());
+        assert!(vt.frame_caches_released());
+        let again = vt.frame();
+        assert!(!vt.frame_caches_released());
+        assert!(cells(&shown) == cells(&again) && shown.cursor_cell == again.cursor_cell && shown.bg == again.bg, "a released terminal read a different frame");
+
+        // Held mid synchronized update: the held frame is what shows next.
+        vt.write(b"\x1b[?2026hhalf");
+        assert!(!vt.release_frame_caches(), "released the frame a synchronized update holds");
+        vt.write(b" done\x1b[?2026l");
+        assert!(vt.release_frame_caches());
+        // Released, a synchronized update doesn't fill the render state again.
+        vt.write(b"\x1b[?2026hnext");
+        assert!(vt.frame_caches_released());
+        vt.write(b"\x1b[?2026l");
+        let text: String = vt.frame().rows[2].iter().map(|c| c.text.as_str()).collect();
+        assert!(text.starts_with("$ half donenext"), "{text:?}");
+    }
+
+    #[test]
+    fn a_row_stays_the_same_rc_only_while_it_reads_the_same() {
+        let text = |f: &Frame| f.rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>()).collect::<Vec<_>>();
+        let mut vt = Vt::new(10, 4);
+        vt.write(b"a\r\nb\r\nc\r\nd");
+        let first = vt.frame();
+        vt.write(b"\r\ne");
+        let scrolled = vt.frame();
+        assert_eq!(text(&scrolled), ["b", "c", "d", "e"]);
+        for y in 0..3 {
+            assert!(Rc::ptr_eq(&scrolled.rows[y], &first.rows[y + 1]), "row {y} only moved up");
+        }
+
+        vt.write(b"\x1b[1;1HB\x1b[4;2H");
+        let edited = vt.frame();
+        assert!(!Rc::ptr_eq(&edited.rows[0], &scrolled.rows[0]), "a row written over");
+        assert!((1..4).all(|y| Rc::ptr_eq(&edited.rows[y], &scrolled.rows[y])));
+
+        vt.select(Select::Press, 0, 1, 1.0, 25.0, 10.0, 20.0);
+        vt.select(Select::Drag, 2, 1, 25.0, 25.0, 10.0, 20.0);
+        let selected = vt.frame();
+        assert!(!Rc::ptr_eq(&selected.rows[1], &edited.rows[1]), "a row selected");
+        assert!(Rc::ptr_eq(&selected.rows[2], &edited.rows[2]));
+
+        vt.set_theme(Theme { fg: Rgb(1, 2, 3), ..theme() });
+        let recolored = vt.frame();
+        assert!(!Rc::ptr_eq(&recolored.rows[2], &selected.rows[2]), "new colors");
+
+        vt.resize(12, 4, 9, 18);
+        let resized = vt.frame();
+        assert!(resized.rows.iter().zip(&recolored.rows).all(|(a, b)| !Rc::ptr_eq(a, b)), "a new width");
+    }
+
+    #[test]
+    fn scrollback_keeps_the_latest_styled_lines_within_its_byte_cap() {
+        // 80 columns: all 5000 fit. 200 columns: the byte cap drops the oldest,
+        // but never below the 2000 lines an attach replays (`hc::attach`).
+        for (cols, all_kept) in [(80, true), (200, false)] {
             let mut vt = Vt::new(cols, 25);
             for line in 1..=5000 {
                 vt.write(format!("\x1b[1;31m{line:04}\x1b[0m {}\r\n", "x".repeat(cols as usize - 6)).as_bytes());
             }
             vt.scroll_viewport(-10_000);
-            for first in (1..=5000).step_by(25) {
+            let top: String = vt.frame().rows[0].iter().map(|c| c.text.as_str()).collect();
+            let oldest: usize = top[..4].parse().unwrap_or_else(|_| panic!("{cols} columns: {top:?}"));
+            assert_eq!(oldest == 1, all_kept, "{cols} columns: oldest kept is line {oldest}");
+            assert!(5000 - oldest + 1 >= 2000, "{cols} columns: only {} lines kept", 5000 - oldest + 1);
+            for first in (oldest..=5000 - 24).step_by(25) {
                 let frame = vt.frame();
                 for (offset, row) in frame.rows.iter().enumerate() {
                     let text: String = row.iter().map(|c| c.text.as_str()).collect();
@@ -2415,6 +3022,45 @@ mod tests {
     }
 
     #[test]
+    fn tail_text_is_the_last_lines_that_carry_anything() {
+        let mut vt = Vt::new(20, 6);
+        vt.write("old\r\n❯ 中文 ok   \r\n\r\n───\r\nend".as_bytes());
+        assert_eq!(vt.tail_text(3), ["❯ 中文 ok", "───", "end"], "blank rows skipped, a wide character read once");
+        assert_eq!(vt.tail_text(10), ["old", "❯ 中文 ok", "───", "end"]);
+        for i in 0..30 {
+            vt.write(format!("\r\nline {i}").as_bytes());
+        }
+        vt.scroll_viewport(-10);
+        assert_eq!(vt.tail_text(1), ["line 29"], "the live screen, wherever the person scrolled");
+    }
+
+    #[test]
+    fn tail_lines_mark_what_is_drawn_faint() {
+        let mut vt = Vt::new(30, 6);
+        // Claude Code's suggestion of the next prompt: ❯, a no-break space, then faint text.
+        vt.write("❯\u{a0}\x1b[2mfix the 中文 tests\x1b[0m\r\n".as_bytes());
+        vt.write("❯\u{a0}typed\r\n".as_bytes());
+        vt.write("ab\x1b[2mcd\x1b[22mef\x1b[2m😀g   \x1b[0m\r\n".as_bytes());
+        vt.write("\x1b[2m   \x1b[0m\r\n".as_bytes());
+        vt.write("x\x1b[2m   \x1b[0m".as_bytes());
+        let lines = vt.tail_lines(10);
+        let slices = |i: usize| -> Vec<String> {
+            let units: Vec<u16> = lines[i].text.encode_utf16().collect();
+            lines[i].faint.iter().map(|[a, b]| String::from_utf16(&units[*a..*b]).unwrap()).collect()
+        };
+        assert_eq!(lines.len(), 4, "a line of faint blanks carries nothing");
+        assert_eq!(lines[3], StyledLine { text: "x".into(), faint: vec![] }, "a stretch of faint blanks trimmed away is gone");
+        assert_eq!(lines[0].text, "❯\u{a0}fix the 中文 tests");
+        assert_eq!(lines[0].faint, [[2, 18]], "wide characters count once, the no-break space is not faint");
+        assert_eq!(slices(0), ["fix the 中文 tests"]);
+        assert_eq!(lines[1], StyledLine { text: "❯\u{a0}typed".into(), faint: vec![] });
+        assert_eq!(lines[2].text, "abcdef😀g");
+        assert_eq!(lines[2].faint, [[2, 4], [6, 9]], "an emoji is two UTF-16 units; trailing faint blanks trimmed");
+        assert_eq!(slices(2), ["cd", "😀g"]);
+        assert_eq!(vt.tail_text(10), ["❯\u{a0}fix the 中文 tests", "❯\u{a0}typed", "abcdef😀g", "x"], "the same text");
+    }
+
+    #[test]
     fn synchronized_output_releases_at_its_deadline() {
         let mut vt = Vt::new(20, 3);
         vt.write(b"before");
@@ -2426,6 +3072,77 @@ mod tests {
         assert_eq!(vt.render_hold_deadline(), Some(since + MAX_HOLD));
         assert!(text(vt.frame()).starts_with("after"));
         assert_eq!(vt.render_hold_deadline(), None);
+    }
+
+    /// Drawn, then hidden long enough to release its frame caches, then a
+    /// synchronized update begins with the `half`-drawn screen.
+    fn released_mid_hold() -> Vt {
+        let mut vt = Vt::new(20, 3);
+        vt.write(b"\x1b]11;rgb:12/34/56\x1b\\before");
+        let _ = vt.frame();
+        assert!(vt.release_frame_caches());
+        vt.write(b"\x1b[?2026h\r\x1b[Khalf");
+        vt
+    }
+
+    fn row_text(frame: &Frame, y: usize) -> String {
+        frame.rows[y].iter().map(|c| c.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_released_terminal_shown_mid_hold_draws_nothing_until_the_hold_ends() {
+        let mut vt = released_mid_hold();
+        let waiting = vt.frame();
+        assert_eq!((waiting.rows.len(), waiting.rows[0].len()), (3, 20));
+        assert!(waiting.rows.iter().flat_map(|r| r.iter()).all(|c| c.text.is_empty() && c.bg.is_none()), "showed the half-drawn screen");
+        assert!(waiting.cursor.is_none() && waiting.cursor_cell.is_none());
+        assert_eq!(waiting.bg, Rgb(0x12, 0x34, 0x56), "not in the terminal's background");
+        assert!(vt.render_hold_deadline().is_some(), "no wake-up at the hold's deadline");
+        assert!(vt.frame_caches_released(), "drawing nothing filled the render state");
+        assert!(vt.release_frame_caches(), "a hold that kept nothing keeps it released");
+        vt.write(b" done\x1b[?2026l");
+        assert!(vt.shows_change(), "the finished screen asks for no redraw");
+        assert!(row_text(&vt.frame(), 0).starts_with("half done"));
+        assert!(!vt.frame_caches_released());
+    }
+
+    #[test]
+    fn a_released_terminal_shown_mid_hold_keeps_its_finished_frame_for_the_next_hold() {
+        let mut vt = released_mid_hold();
+        assert!(row_text(&vt.frame(), 0).is_empty());
+        vt.write(b" done\x1b[?2026l\x1b[?2026h\r\x1b[Knext");
+        assert!(row_text(&vt.frame(), 0).starts_with("half done"), "drew nothing, or the half-drawn screen, while the next hold runs");
+        assert!(!vt.release_frame_caches(), "released the frame the next hold keeps");
+        vt.write(b"\x1b[?2026l");
+        assert!(row_text(&vt.frame(), 0).starts_with("next"));
+
+        // Hidden again before its hold ends, it captures nothing.
+        let mut vt = released_mid_hold();
+        let _ = vt.frame();
+        assert!(vt.release_frame_caches());
+        vt.write(b" done\x1b[?2026l");
+        assert!(vt.frame_caches_released(), "captured a frame for a terminal hidden again");
+    }
+
+    #[test]
+    fn a_hold_past_its_deadline_no_longer_keeps_a_hidden_terminal_from_releasing() {
+        let mut vt = Vt::new(20, 3);
+        vt.write(b"before\x1b[?2026hstalled");
+        assert!(!vt.release_frame_caches());
+        vt.shared.held_since = Some(Instant::now() - MAX_HOLD - Duration::from_millis(1));
+        assert!(vt.release_frame_caches(), "a program stalled mid-update kept the render state");
+        assert_eq!(vt.render_hold_deadline(), None);
+        assert!(row_text(&vt.frame(), 0).starts_with("beforestalled"));
+    }
+
+    #[test]
+    fn a_released_terminal_shown_mid_hold_draws_at_the_deadline() {
+        let mut vt = released_mid_hold();
+        assert!(row_text(&vt.frame(), 0).is_empty());
+        vt.shared.held_since = Some(Instant::now() - MAX_HOLD - Duration::from_millis(1));
+        assert!(row_text(&vt.frame(), 0).starts_with("half"));
+        assert_eq!(vt.render_hold_deadline(), None);
+        assert!(!vt.frame_caches_released());
     }
 
     #[test]
@@ -2487,7 +3204,7 @@ mod tests {
     fn a_frame_reads_again_only_the_rows_that_changed() {
         let mut vt = Vt::new(20, 4);
         // The cursor ends on the last row: the row it leaves counts as changed.
-        vt.write(b"one\r\ntwo\r\nthree\r\n");
+        vt.write(b"one\r\ntwo\r\n\x1b[31mthree\x1b[0m\r\n");
         let before = vt.frame();
         vt.write(b"\x1b[2;1Hchanged");
         let after = vt.frame();
@@ -2495,9 +3212,13 @@ mod tests {
         assert!(same(0) && same(2), "untouched rows aren't read again");
         assert!(!same(1));
         assert!(after.rows[1].iter().map(|c| c.text.as_str()).collect::<String>().starts_with("changed"));
+        // A palette change marks no row dirty: every row is read again, and
+        // the one drawn in that color changes.
         vt.write(b"\x1b]4;1;rgb:12/34/56\x1b\\");
         let recolored = vt.frame();
-        assert!(!Rc::ptr_eq(&after.rows[0], &recolored.rows[0]), "a palette change reads every row");
+        assert_eq!(recolored.rows[2][0].fg, Rgb(0x12, 0x34, 0x56), "a palette change reads every row");
+        assert!(!Rc::ptr_eq(&after.rows[2], &recolored.rows[2]));
+        assert!(Rc::ptr_eq(&after.rows[0], &recolored.rows[0]), "a row that reads the same is kept");
     }
 
     #[test]
@@ -2554,7 +3275,7 @@ mod tests {
         let mut vt = Vt::new(8, 2);
         vt.set_theme(Theme { minimum_contrast: 1.6, ..theme() });
         let fg = Rgb(30, 31, 40);
-        for code in (0x2500..=0x259f).chain(0xe0b0..=0xe0d7).chain(0x1fb00..=0x1fbff).chain(0x1cc00..=0x1cebf).chain([0x23fa]) {
+        for code in (0x2500..=0x259f).chain(0xe0b0..=0xe0d7).chain(0x1fb00..=0x1fbff).chain(0x1cc00..=0x1cebf).chain((!cfg!(target_os = "macos")).then_some(0x23fa)) {
             let ch = char::from_u32(code).unwrap();
             vt.write(format!("\x1b[H\x1b[38;2;30;31;40;48;2;32;33;42m{ch}X").as_bytes());
             let frame = vt.frame();
@@ -2562,6 +3283,9 @@ mod tests {
             let text = frame.rows[0].iter().find(|c| c.text == "X").unwrap();
             assert_ne!(text.fg, fg, "ordinary text still gets contrast adjustment");
         }
+        // On macOS ⏺ is font text, contrast-adjusted as Ghostty adjusts it.
+        #[cfg(target_os = "macos")]
+        assert!(!preserves_graphics_color("\u{23fa}"));
         for code in [0x24ff, 0x25a0, 0xe0af, 0xe0d8, 0x1faff, 0x1fc00, 0x1cbff, 0x1cec0] {
             assert!(!preserves_graphics_color(&char::from_u32(code).unwrap().to_string()), "{code:x}");
         }
@@ -2789,6 +3513,123 @@ mod tests {
         assert_eq!(&bgra[..], &[0, 0, 255, 255]);
         let reply = String::from_utf8(vt.take_replies()).unwrap();
         assert!(reply.contains("i=7") && reply.contains("OK"), "{reply:?}");
+    }
+
+    /// The 1x1 red PNG above, sent with `t`'s `medium` (a path's base64 for
+    /// a file); returns the terminal's reply.
+    pub(crate) fn send_kitty_png(vt: &mut Vt, id: u32, medium: &str, payload: &str) -> String {
+        vt.write(format!("\x1b_Ga=t,f=100,t={medium},i={id},q=0;{payload}\x1b\\").as_bytes());
+        String::from_utf8(vt.take_replies()).unwrap()
+    }
+
+    pub(crate) const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    /// A PNG file in the temp folder, removed when dropped.
+    pub(crate) struct PngFile(pub std::path::PathBuf);
+
+    impl PngFile {
+        pub(crate) fn new(name: &str) -> PngFile {
+            use base64::Engine;
+            let path = std::env::temp_dir().join(format!("{name}-{}.png", std::process::id()));
+            std::fs::write(&path, base64::engine::general_purpose::STANDARD.decode(RED_PNG).unwrap()).unwrap();
+            PngFile(path)
+        }
+
+        pub(crate) fn payload(&self) -> String {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(self.0.to_str().unwrap())
+        }
+    }
+
+    impl Drop for PngFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn kitty_images_by_path_load_only_when_allowed() {
+        let file = PngFile::new("herdr-vt-kitty-file");
+        let mut vt = Vt::new(20, 5);
+        let refused = send_kitty_png(&mut vt, 1, "f", &file.payload());
+        assert!(refused.contains("EINVAL: unsupported medium"), "{refused:?}");
+        assert!(send_kitty_png(&mut vt, 2, "d", RED_PNG).contains("OK"));
+
+        vt.allow_image_files(true);
+        let loaded = send_kitty_png(&mut vt, 3, "f", &file.payload());
+        assert!(loaded.contains("i=3") && loaded.contains("OK"), "{loaded:?}");
+        assert_eq!(vt.image_bgra(3, [0, 0, 1, 1]), Some((1, 1, vec![0, 0, 255, 255])));
+        assert!(file.0.exists(), "a file sent by path is the program's to keep");
+        assert!(send_kitty_png(&mut vt, 4, "d", RED_PNG).contains("OK"));
+
+        // Reading these deletes them, which a second window on the terminal can't survive.
+        let temp = PngFile::new("herdr-vt-tty-graphics-protocol");
+        let refused = send_kitty_png(&mut vt, 5, "t", &temp.payload());
+        assert!(refused.contains("EINVAL: unsupported medium"), "{refused:?}");
+        assert!(temp.0.exists());
+        use base64::Engine;
+        let shm = base64::engine::general_purpose::STANDARD.encode("/herdr-vt-kitty-shm");
+        let refused = send_kitty_png(&mut vt, 6, "s", &shm);
+        assert!(refused.contains("EINVAL: unsupported medium"), "{refused:?}");
+
+        vt.allow_image_files(false);
+        let refused = send_kitty_png(&mut vt, 7, "f", &file.payload());
+        assert!(refused.contains("EINVAL: unsupported medium"), "{refused:?}");
+    }
+
+    /// A path to a FIFO with no writer used to block libghostty's open, and
+    /// with it the thread that called `Vt::write`: the whole app.
+    #[cfg(unix)]
+    #[test]
+    fn kitty_image_path_to_a_fifo_is_refused_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct RemoveDir(std::path::PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        // A reused process id may find a stale folder, FIFO and all, from an earlier run.
+        let dir = RemoveDir(std::env::temp_dir().join(format!("herdr-vt-kitty-fifo-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir(&dir.0).unwrap();
+        let fifo = dir.0.join("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // A blocked open would hang the test forever, so after a deadline a
+        // writer releases it and the test fails on the elapsed time instead.
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let watchdog = std::thread::spawn({
+            let done = done.clone();
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !done.load(Ordering::Relaxed) {
+                    if Instant::now() > deadline {
+                        let fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
+                        if fd >= 0 {
+                            unsafe { libc::close(fd) };
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let mut vt = Vt::new(20, 5);
+        vt.allow_image_files(true);
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::STANDARD.encode(fifo.to_str().unwrap());
+        let start = Instant::now();
+        let reply = send_kitty_png(&mut vt, 9, "f", &payload);
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::Relaxed);
+        watchdog.join().unwrap();
+
+        assert!(elapsed < Duration::from_secs(1), "the open blocked for {elapsed:?}");
+        assert!(reply.contains("i=9") && !reply.contains("OK"), "{reply:?}");
     }
 
     #[test]

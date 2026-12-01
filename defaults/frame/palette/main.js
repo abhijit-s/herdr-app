@@ -2,14 +2,14 @@
 // Places (spaces, tabs) stay in the picker. Fuzzy: your letters in
 // order, word starts and runs rank higher. Empty: recent first, then every
 // group. Choices are entries of their own ("Layout: Zen"); commands that need
-// a name ask for it. Mods add entries of their own with `palette` in their
-// mod.json. Enter runs, ↑/↓ move, Esc closes.
+// a name ask for it. Mods add entries of their own with `actions` (listed under
+// the mod's name) or `palette` in their mod.json. Enter runs, ↑/↓ move, Esc closes.
 // The app's own mod: rewritten from the binary on every start.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { exists, readdir, readFile } from "fs/promises";
-import { appHome, commands, layouts, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+import { appHome, commands, layouts, modActions, keys, run, theme, themes, settings, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
 
 // The list keeps one height while you move: rows and group titles have fixed
 // heights, and the window shows as many as fit in LIST_H.
@@ -25,6 +25,7 @@ const GROUPS = ["Recent", "Tab", "Pane", "Space", "Layout", "Terminal", "Agent",
 const NAMED = [
   ["tab.new", {}, "Tab", "New tab", "tab agent new task"],
   ["mod.open", { name: "picker" }, "Tab", "Go to space or tab…", "switch jump find"],
+  ["mod.open", { name: "tab-move" }, "Tab", "Move tab to space…", "send relocate workspace"],
   ["tab.rename", {}, "Tab", "Rename tab", "tab"],
   ["tab.close", {}, "Tab", "Close tab", "tab kill"],
   ["tab.next", {}, "Tab", "Next tab", "tab"],
@@ -33,8 +34,15 @@ const NAMED = [
   ["pane.split", { direction: "down" }, "Pane", "Split down", "horizontal"],
   ["pane.close", {}, "Pane", "Close pane", "kill"],
   ["pane.zoom", {}, "Pane", "Zoom pane", "maximize fullscreen"],
+  ["pane.zoom_text_in", {}, "Pane", "Pane text bigger", "zoom font size terminal"],
+  ["pane.zoom_text_out", {}, "Pane", "Pane text smaller", "zoom font size terminal"],
+  ["pane.zoom_text_reset", {}, "Pane", "Reset pane text size", "zoom font size terminal"],
+  ["focus.toggle_follows_mouse", {}, "Pane", "Toggle focus follows mouse", "hover pointer mouse focus"],
   ...["left", "right", "up", "down"].map((d) => ["pane.go", { direction: d }, "Pane", `Focus pane ${d}`, "move go"]),
   ...["left", "right", "up", "down"].map((d) => ["pane.swap", { direction: d }, "Pane", `Swap pane ${d}`, "move"]),
+  ["pane.arrange", { mode: "next" }, "Pane", "Next pane arrangement", "layout tile tiling cycle even"],
+  ...["tiled", "bsp", "master", "columns", "rows"].map((m) => ["pane.arrange", { mode: m }, "Pane", `Arrange panes: ${m}`, "layout tile tiling grid even"]),
+  ["pane.arrange", { mode: "off" }, "Pane", "Arrange panes: off", "layout tile tiling manual stop auto"],
   ["space.new", {}, "Space", "New space", "workspace"],
   ["space.rename", {}, "Space", "Rename space", "workspace"],
   ["space.close", {}, "Space", "Close space", "workspace kill"],
@@ -49,6 +57,7 @@ const NAMED = [
   ["terminal.paste", {}, "Terminal", "Paste", "clipboard"],
   ["agent.next", {}, "Agent", "Next agent", ""],
   ["agent.prev", {}, "Agent", "Previous agent", ""],
+  ["session.resume", {}, "Agent", "Resume sessions", "restore restart reboot claude continue"],
   ["window.minimize", {}, "Window", "Minimize window", ""],
   ["window.maximize", {}, "Window", "Maximize window", "restore"],
   ["window.close", {}, "Window", "Close window", "quit"],
@@ -60,15 +69,16 @@ const NAMED = [
   ["app.zoom_in", {}, "App", "Zoom in", "bigger font size"],
   ["app.zoom_out", {}, "App", "Zoom out", "smaller font size"],
   ["app.zoom_reset", {}, "App", "Reset zoom", "font size"],
+  ["toast.dismiss_all", {}, "App", "Dismiss notifications", "toasts close clear hide"],
   ["app.quit", {}, "App", "Quit Herdr", "exit"],
 ];
 
 // Commands that act on something you point at (ids, terminals): not for a list.
 const HIDDEN = new Set([
-  "space.move", "tab.move", "space.select", "tab.select", "pane.focus", "terminal.keep",
+  "space.move", "tab.move", "space.select", "tab.select", "pane.focus", "pane.refocus", "terminal.keep",
   "terminal.park", "terminal.kill", "terminal.show", "agent.focus", "layout.set", "layout.toggle",
   "layout.show", "layout.hide", "layout.resize", "layout.select", "mod.open", "overlay.close",
-  "tab.settle", "tab.unsettle",
+  "tab.settle", "tab.unsettle", "session.saved",
   "app.palette", "app.hide", "app.hide_others", "app.show_all", "app.theme", "app.settings",
 ]);
 
@@ -146,7 +156,8 @@ function entryId(name, args) {
 
 // Every entry for the state we're in now.
 function entries(mods = []) {
-  const known = new Map(commands().map((c) => [c.name, c]));
+  const all = commands();
+  const known = new Map(all.map((c) => [c.name, c]));
   const mac = win()?.platform === "macos";
   const list = NAMED.filter(([n]) => known.has(n))
     .filter(([n]) => !(mac && n.startsWith("window.")))
@@ -166,24 +177,30 @@ function entries(mods = []) {
   }
   // Anything new in the app shows up too, until it gets a better name here.
   const named = new Set(NAMED.map(([n]) => n));
-  for (const c of known.values()) {
+  for (const c of all) {
     if (named.has(c.name) || HIDDEN.has(c.name) || c.args.some((a) => a.required && a.name !== "name")) continue;
     list.push({ name: c.name, args: {}, ...titleOf(c.name), words: c.about });
   }
-  const all = list.map((e) => ({ ...e, id: `${e.name}:${JSON.stringify(e.args)}` }));
-  if (!mods.length) return all;
-  const have = new Set(all.map((e) => entryId(e.name, e.args)));
+  // The app checked these (`herdr-app status` names any it left out).
+  for (const a of modActions()) {
+    list.push({ name: a.command, args: a.args, group: a.mod, title: a.title, words: a.keywords, mod: a.mod });
+  }
+  const out = list.map((e) => ({ ...e, id: e.mod ? `${e.mod}/${e.title}` : `${e.name}:${JSON.stringify(e.args)}` }));
+  if (!mods.length) return out;
+  const have = new Set(out.map((e) => entryId(e.name, e.args)));
   for (const p of mods) {
     const e = modEntry(p, known);
     const id = e && entryId(e.name, e.args);
     if (!e || have.has(id)) continue;
     have.add(id);
-    all.push({ ...e, id });
+    out.push({ ...e, id });
   }
-  return all;
+  return out;
 }
 
-// The global key whose action runs the same command and arguments.
+// The global key whose action runs the same command and arguments: `name` or
+// `name:value` in keys.json. A value fills one argument, so an entry with more
+// has no such key.
 function keyOf(e, bound) {
   const [first, ...other] = Object.keys(e.args);
   const value = e.args[first];
@@ -193,7 +210,7 @@ function keyOf(e, bound) {
     const shorthand = numericIndex
       ? first === "index" && Number.isSafeInteger(value) && value >= 0
       : first === e.modArgs?.[0]?.name && typeof value === "string";
-    if (!e.modArgs || (!other.length && shorthand)) want = `${e.name}:${value}`;
+    if (!other.length && (!e.modArgs || shorthand)) want = `${e.name}:${value}`;
   }
   for (const { section, keys, action } of bound) {
     if (section !== "global") continue;
@@ -305,13 +322,13 @@ export default class Palette extends View {
     this.recent = [e.id, ...this.recent.filter((r) => r !== e.id)].slice(0, 20);
     localStorage.setItem("recent", JSON.stringify(this.recent));
     this.close();
-    if (e.name === "mod.clone" && !e.args.name) {
+    if (e.name === "mod.clone" && !e.mod && !e.args.name) {
       openOverlay({ mod: "prompt", kind: "dialog", width: 380, props: {
         title: "Duplicate mod", hint: "Mod to copy; creates <name>-copy",
         command: { name: "mod.clone", args: {} },
       } });
     } else {
-      run(e.name, e.name === "layout.clone" && !e.args.name ? { name: shared("layout") ?? "main" } : e.args);
+      run(e.name, e.name === "layout.clone" && !e.mod && !e.args.name ? { name: shared("layout") ?? "main" } : e.args);
     }
   }
 
@@ -329,7 +346,10 @@ export default class Palette extends View {
     return all
       .map((e) => {
         const title = fuzzy(q, e.title);
-        const more = fuzzy(q, `${e.group} ${e.title} ${e.name} ${e.words}`);
+        // Keywords alone too: in the joined text the leftmost letters win, so a
+        // keyword typed whole ranked as scattered letters.
+        const more = [fuzzy(q, `${e.group} ${e.title} ${e.name} ${e.words}`), e.words ? fuzzy(q, e.words) : null]
+          .reduce((a, b) => (!a || (b && b.score > a.score) ? b : a), null);
         const best = title ?? (more && { score: more.score - 4, hits: [] });
         return best && { e, score: best.score, hits: best.hits };
       })

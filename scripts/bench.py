@@ -4,13 +4,14 @@
     scripts/bench.py [--bin target/release/herdr-app] [--seconds 20] [--sample]
 
 Runs the app on its own temporary home and core session, so nothing of yours
-is touched; prints the artifact folder and keeps it after cleanup. Requires hc
-on PATH and the Python running this script. Every scenario set uses only Python
-fixture programs. The window must stay
-visible while it runs (hidden windows aren't drawn, which flatters the
-numbers). Per scenario: CPU % of the app, the core and its holder
+is touched; prints the artifact folder (under --tmp) and keeps it after cleanup.
+Requires hc (on PATH, or --hc) and the Python running this script. Every scenario set uses only Python
+fixture programs. It sets HERDR_BENCH_DRAW_OCCLUDED, so on macOS the
+window draws even behind other windows (unset, a covered window isn't drawn,
+which flatters the numbers); keep the screen unlocked. Per scenario: CPU % of the app, the core and its holder
 (averaged over the run, 100 = one core), and draws per second (window
-renders, terminal renders, terminal grid paints). --sample also takes a
+renders, layout and overlay draws, cursor trail frames, terminal renders, terminal
+grid paints). --sample also takes a
 macOS `sample` profile per scenario into the bench folder.
 """
 
@@ -24,9 +25,11 @@ import subprocess
 import sys
 import time
 import tempfile
+import threading
 
 ROOT = None
 SESSION = None
+HC = "hc"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Like an agent: a spinner line redrawn in place, text streaming below it.
@@ -63,6 +66,21 @@ while True:
     time.sleep(0.1)
 """
 
+# An agent that keeps finishing: working for `busy` s, then idle for `rest` s,
+# after `start` s, so many of them raise "finished" alerts (toasts) in waves.
+CYCLE = r"""
+import sys, time
+start, busy, rest = map(float, sys.argv[1:4])
+w = sys.stdout.write
+w("\033]7501;state=idle:app=pi\033\\"); sys.stdout.flush()
+time.sleep(start)
+while True:
+    w("\033]7501;state=working:app=pi\033\\"); sys.stdout.flush()
+    time.sleep(busy)
+    w("\033]7501;state=idle:app=pi\033\\"); sys.stdout.flush()
+    time.sleep(rest)
+"""
+
 # Agents that only report: idle, or working without a word of output (the
 # spinners are all that moves), or working with a title that animates
 # (in front, or after a prefix).
@@ -82,6 +100,55 @@ while True:
     time.sleep(0.1)
 """
 
+# An agent running sub-agents in its own process, as Claude Code does with a hook
+# reporting them: OSC 7501 child records, one started and one cleared every 0.5 s,
+# about three live at a time, one blocked now and then.
+SUBAGENTS = r"""
+import sys, time
+w = sys.stdout.write
+w("\033]7501;state=working:app=pi\033\\")
+n = 0
+while True:
+    n += 1
+    state = "blocked" if n % 7 == 0 else "working"
+    w(f"\033]7501;state={state}:id=agent/a{n}:app=pi\033\\")
+    if n > 3:
+        w(f"\033]7501;state=clear:id=agent/a{n - 3}\033\\")
+    sys.stdout.flush()
+    time.sleep(0.5)
+"""
+
+# The cursor leaping across the screen and back every 300 ms and staying put
+# between, as a full-screen program moving its cursor would: each leap draws a
+# cursor trail with `cursor_trail: "all"`.
+LEAPS = r"""
+import sys, time
+w = sys.stdout.write
+w("\033[2J")
+n = 0
+while True:
+    n += 1
+    w("\033[3;5H" if n % 2 else "\033[20;70H")
+    sys.stdout.flush()
+    time.sleep(0.3)
+"""
+
+# A shell running bursts of commands: twenty prompts and outputs as fast as they
+# print, then still for half a second at a fresh prompt, over and over, so the
+# cursor jumps and settles twice a second.
+BURST = r"""
+import sys, time
+w = sys.stdout.write
+n = 0
+while True:
+    for i in range(20):
+        n += 1
+        w(f"$ echo {n}\r\n{n} done\r\n")
+    w("$ ")
+    sys.stdout.flush()
+    time.sleep(0.5)
+"""
+
 
 def env():
     e = dict(os.environ)
@@ -91,6 +158,8 @@ def env():
         XDG_STATE_HOME=f"{ROOT}/state",
         PYTHONIOENCODING="utf-8",
         HERDR_APP_NO_SOUND="1",
+        HERDR_APP_BACKGROUND="1",
+        HERDR_BENCH_DRAW_OCCLUDED="1",  # draw though it opens behind other windows
         HERDR_APP_BENCH=f"{ROOT}/frames.jsonl",
         WAYLAND_DISPLAY=e.get("WAYLAND_DISPLAY", ""),
     )
@@ -234,7 +303,7 @@ def rss_mb(pid):
 
 
 def core_pids():
-    out = subprocess.run(["hc", "server", "status", "--json"], env=env(), capture_output=True, text=True).stdout
+    out = subprocess.run([HC, "server", "status", "--json"], env=env(), capture_output=True, text=True).stdout
     s = json.loads(out or "{}")
     holders = [h["pid"] for h in s.get("holders", [])]
     return s.get("pid"), holders
@@ -243,9 +312,9 @@ def core_pids():
 def end_terminals():
     """Every terminal of the bench's core: they outlive `server stop` (their
     holder keeps them), and runs piling up end in too many open files."""
-    out = subprocess.run(["hc", "ls", "--json"], env=env(), capture_output=True, text=True).stdout
+    out = subprocess.run([HC, "ls", "--json"], env=env(), capture_output=True, text=True).stdout
     for t in json.loads(out or "{}").get("terminals", []):
-        subprocess.run(["hc", "kill", t["address"]], env=env(), capture_output=True)
+        subprocess.run([HC, "kill", t["address"]], env=env(), capture_output=True)
 
 
 def frames_since(offset):
@@ -253,7 +322,7 @@ def frames_since(offset):
         lines = f.readlines()[offset:]
     rows = [json.loads(l) for l in lines if l.strip()]
     n = max(len(rows), 1)
-    totals = {k: sum(r.get(k, 0) for r in rows) for k in ("window", "terminal", "grid", "rows", "window_ms", "frame_ms", "scripts", "script_ms", "materialize", "materialize_ms")}
+    totals = {k: sum(r.get(k, 0) for r in rows) for k in ("window", "body", "trail", "slide", "resizes", "terminal", "grid", "rows", "window_ms", "frame_ms", "scripts", "script_ms", "materialize", "materialize_ms", "presents", "link_starts")}
     result = {k: round(v / n, 1) for k, v in totals.items()}
     result["render_to_paint_ms"] = round(totals["frame_ms"] / totals["window"], 3) if totals["window"] else None
     return result
@@ -311,12 +380,133 @@ def measure(name, app, seconds, sample):
               f"app: user {row['app_user_ms']} ms/s, kernel {row['app_system_ms']} ms/s", flush=True)
     print(f"{name:16} window {row['window_end']} render-to-paint elapsed {row['render_to_paint_ms']} ms/draw", flush=True)
     print(f"{name:16} app {row['app_cpu']:5.1f}%  core {row['core_cpu']:5.1f}%  holder {row['holder_cpu']:5.1f}%  "
-          f"draws/s window {row['window']:5.1f} terminal {row['terminal']:5.1f} grid {row['grid']:5.1f} rows {row['rows']:6.1f}  "
+          f"draws/s window {row['window']:5.1f} body {row['body']:5.1f} trail {row['trail']:5.1f} terminal {row['terminal']:5.1f} grid {row['grid']:5.1f} rows {row['rows']:6.1f}  "
           f"render {row['window_ms']:5.1f} frame {row['frame_ms']:5.1f} ms/s  "
           f"mods: js {row['scripts']:4.1f}/s {row['script_ms']:5.1f} ms/s, native {row['materialize']:4.1f}/s {row['materialize_ms']:5.1f} ms/s  "
           f"{row['app_mb']} MB",
           flush=True)
+    print(f"{name:16} presents/s {row['presents']:5.1f}  display link starts/s {row['link_starts']:5.1f}", flush=True)
     return row
+
+
+def floats(bin, app, a, agent):
+    """Floating panes (pane.float): what a float costs the terminals under it.
+    Each pair is the same tab with and without floats; a moving float should
+    rebuild no rows of the panes under it, and its own only when its size changes."""
+    rows = ROWS_OUT
+    do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": agent})
+    rows.append(measure("agent-alone", app, a.seconds, a.sample))
+    do(bin, "pane.split", {"direction": "right"})
+    do(bin, "pane.float", {"rect": [0.3, 0.2, 0.4, 0.5]})
+    rows.append(measure("agent-under-float", app, a.seconds, a.sample))
+    do(bin, "tab.new", {"name": "four", "argv": agent})
+    for direction in ("right", "down", "down"):
+        do(bin, "pane.split", {"direction": direction, "argv": agent})
+    rows.append(measure("four-agents", app, a.seconds, a.sample))
+    for i, rect in enumerate(([0.05, 0.05, 0.4, 0.4], [0.3, 0.3, 0.4, 0.4], [0.55, 0.5, 0.4, 0.4])):
+        do(bin, "pane.split", {"direction": "right"})
+        do(bin, "pane.float", {"rect": rect})
+    rows.append(measure("three-floats", app, a.seconds, a.sample))
+    # The front float moving ten times a second, as a drag would (by keyboard, until phase 2).
+    stop = threading.Event()
+    def move():
+        step = 0
+        while not stop.is_set():
+            do(bin, "pane.float_move", {"direction": "right" if step % 20 < 10 else "left", "cells": 3})
+            step += 1
+            stop.wait(0.1)
+    mover = threading.Thread(target=move, daemon=True)
+    mover.start()
+    try:
+        rows.append(measure("float-moving", app, a.seconds, a.sample))
+    finally:
+        stop.set()
+        mover.join()
+
+
+def trail(bin, app, a, agent):
+    """Focus moving between panes (cursor_trail draws a comet per move): two
+    agents streaming beside a shell, still, then the focus hopping between
+    panes twice a second."""
+    rows = ROWS_OUT
+    do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": agent})
+    do(bin, "pane.split", {"direction": "right", "argv": agent})
+    do(bin, "pane.split", {"direction": "down"})
+    rows.append(measure("trail-still", app, a.seconds, a.sample))
+    stop = threading.Event()
+    def hop():
+        step = 0
+        while not stop.is_set():
+            do(bin, "pane.go", {"direction": ("left", "right", "down", "up")[step % 4]})
+            step += 1
+            stop.wait(0.5)
+    hopper = threading.Thread(target=hop, daemon=True)
+    hopper.start()
+    try:
+        rows.append(measure("trail-hops", app, a.seconds, a.sample))
+    finally:
+        stop.set()
+        hopper.join()
+
+
+def leaps(bin, app, a, leap):
+    """Cursor trails alone: one pane whose cursor leaps far every 300 ms, with
+    `cursor_trail` off and then "all" (the difference is what the trail frames
+    cost)."""
+    rows = ROWS_OUT
+    do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": leap})
+    for trail in ("off", "all"):
+        settings = json.load(open(f"{ROOT}/home/settings.json"))
+        settings["cursor_trail"] = trail
+        with open(f"{ROOT}/home/settings.json", "w") as f:
+            json.dump(settings, f)
+        rows.append(measure(f"leaps-{trail}", app, a.seconds, a.sample))
+
+
+def jumps(bin, app, a, agent, burst):
+    """Cursor jumps in the focused pane (cursor_trail "all"): a shell at rest,
+    an agent streaming in the focused pane, then a shell bursting commands in
+    the focused pane beside it."""
+    rows = ROWS_OUT
+    do(bin, "space.new", {"name": "bench", "folder": ROOT})
+    rows.append(measure("jumps-rest", app, a.seconds, a.sample))
+    do(bin, "tab.new", {"name": "stream", "argv": agent})
+    rows.append(measure("jumps-stream", app, a.seconds, a.sample))
+    do(bin, "pane.split", {"direction": "right", "argv": burst})
+    rows.append(measure("jumps-burst", app, a.seconds, a.sample))
+
+
+def arrange(bin, app, a, agent):
+    """Pane slides (pane_motion): four agents streaming while pane.arrange
+    cycles its modes every 2 s, with pane_motion "none" and then "basic". The
+    difference is what the slides cost; resizes per arrange should be one per
+    pane whose size changed, slides or not."""
+    rows = ROWS_OUT
+    do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": agent})
+    for direction in ("right", "down", "down"):
+        do(bin, "pane.split", {"direction": direction, "argv": agent})
+    for motion in ("none", "basic"):
+        settings = json.load(open(f"{ROOT}/home/settings.json"))
+        settings["pane_motion"] = motion
+        with open(f"{ROOT}/home/settings.json", "w") as f:
+            json.dump(settings, f)
+        stop = threading.Event()
+        def cycle():
+            while not stop.is_set():
+                do(bin, "pane.arrange", {"mode": "next"})
+                stop.wait(2)
+        cycler = threading.Thread(target=cycle, daemon=True)
+        cycler.start()
+        try:
+            row = measure(f"arrange-{motion}", app, a.seconds, a.sample)
+        finally:
+            stop.set()
+            cycler.join()
+        print(f"arrange-{motion:10} slide draws/s {row.get('slide', 0):5.1f}  resizes per arrange {row.get('resizes', 0) * 2:4.1f}", flush=True)
+        rows.append(row)
+
+
+ROWS_OUT = []
 
 
 def main():
@@ -325,18 +515,22 @@ def main():
     ap.add_argument("--seconds", type=int, default=20)
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--zoom", type=float, default=1.0)
-    ap.add_argument("--set", choices=["all", "spinners", "titles"], default="all",
-                    help="spinners: many spaces of idle agents, one agent working on screen; "
-                    "titles: eight agents whose titles spin after a prefix")
+    ap.add_argument("--set", choices=["all", "spinners", "toasts", "subagents", "floats", "trail", "jumps", "leaps", "titles", "arrange"], default="all",
+                    help="spinners: many spaces of idle agents, one agent working on screen; toasts: agents finishing in waves and in a storm, raising toasts; subagents: agents whose in-process sub-agents come and go (OSC 7501 child records); "
+                         "floats: floating panes over streaming agents, still and moving; trail: the focus hopping between panes beside streaming agents; jumps: the focused pane's cursor streaming and bursting; leaps: the cursor leaping every 300 ms with cursor trails off, then on; "
+                         "titles: eight agents whose titles spin after a prefix; arrange: four agents streaming while pane.arrange cycles every 2 s, pane_motion none then basic")
+    ap.add_argument("--hc", default="hc", help="the hc command to start and stop the bench's core with")
+    ap.add_argument("--tmp", default=None, help="where the bench folder goes (default /var/tmp; the system's on Windows)")
     ap.add_argument("--only", help="measure only this scenario, e.g. spinners+stream")
+    ap.add_argument("--settings", default="{}", help="JSON merged into the test home's settings.json, e.g. '{\"toast_duration\": \"long\"}'")
     a = ap.parse_args()
     if a.seconds <= 0:
         ap.error("--seconds must be positive")
-    global ONLY, ROOT, SESSION
-    ONLY = a.only
+    global ONLY, ROOT, SESSION, HC
+    ONLY, HC = a.only, a.hc
     bin = os.path.abspath(a.bin)
 
-    ROOT = tempfile.mkdtemp(prefix="herdr-app-bench-", dir=None if sys.platform == "win32" else "/var/tmp")
+    ROOT = tempfile.mkdtemp(prefix="herdr-app-bench-", dir=a.tmp or (None if sys.platform == "win32" else "/var/tmp"))
     SESSION = "hb" + os.path.basename(ROOT)[-6:]
     print(f"bench: {ROOT}", flush=True)
     with open(f"{ROOT}/run.json", "w") as f:
@@ -345,22 +539,33 @@ def main():
     with open(f"{ROOT}/home/shared.json", "w") as f:
         json.dump({"frame.welcomed": True, "layout": "main"}, f)
     with open(f"{ROOT}/home/settings.json", "w") as f:
-        json.dump({"zoom": a.zoom}, f)
+        # The subagents set counts them in pane headers too, unless --settings says otherwise.
+        header = {"pane_header_info": "{state} · {subagents}"} if a.set == "subagents" else {}
+        json.dump({"zoom": a.zoom, **header, **json.loads(a.settings)}, f)
     with open(f"{ROOT}/agent.py", "w") as f:
         f.write(AGENT)
     with open(f"{ROOT}/reports.py", "w") as f:
         f.write(REPORTS)
     with open(f"{ROOT}/tui.py", "w") as f:
         f.write(TUI)
+    with open(f"{ROOT}/cycle.py", "w") as f:
+        f.write(CYCLE)
+    with open(f"{ROOT}/subagents.py", "w") as f:
+        f.write(SUBAGENTS)
+    with open(f"{ROOT}/burst.py", "w") as f:
+        f.write(BURST)
+    with open(f"{ROOT}/leaps.py", "w") as f:
+        f.write(LEAPS)
+    cycle = lambda start, busy, rest: [sys.executable, "-u", f"{ROOT}/cycle.py", str(start), str(busy), str(rest)]
     agent = [sys.executable, "-u", f"{ROOT}/agent.py"]
     tui = [sys.executable, "-u", f"{ROOT}/tui.py"]
     reports = lambda state: [sys.executable, "-u", f"{ROOT}/reports.py", state]
 
     log = open(f"{ROOT}/app.log", "w")
     app = awake = None
-    rows = []
+    rows = ROWS_OUT
     try:
-        core = subprocess.run(["hc", "server", "start"], env=env(), capture_output=True, text=True)
+        core = subprocess.run([HC, "server", "start"], env=env(), capture_output=True, text=True)
         if core.returncode:
             sys.exit(f"bench: core startup failed: {core.stdout}{core.stderr}")
         app = subprocess.Popen([bin], env=env(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
@@ -392,6 +597,44 @@ def main():
             rows.append(measure("spinners+stream", app.pid, a.seconds, a.sample))
             do(bin, "tab.new", {"name": "title", "argv": reports("title")})
             rows.append(measure("spinners+title", app.pid, a.seconds, a.sample))
+            return
+        if a.set == "floats":
+            floats(bin, app.pid, a, agent)
+            return
+        if a.set == "trail":
+            trail(bin, app.pid, a, agent)
+            return
+        if a.set == "arrange":
+            arrange(bin, app.pid, a, agent)
+            return
+        if a.set == "leaps":
+            leaps(bin, app.pid, a, [sys.executable, "-u", f"{ROOT}/leaps.py"])
+            return
+        if a.set == "jumps":
+            jumps(bin, app.pid, a, agent, [sys.executable, "-u", f"{ROOT}/burst.py"])
+            return
+        if a.set == "subagents":
+            # Six agents, each with sub-agents coming and going twice a second; one on screen.
+            for i in range(6):
+                do(bin, "space.new", {"name": f"subs{i}", "folder": ROOT, "argv": reports("idle")})
+            rows.append(measure("subagents-idle", app.pid, a.seconds, a.sample))
+            for i in range(6):
+                do(bin, "tab.new", {"name": f"team{i}", "argv": [sys.executable, "-u", f"{ROOT}/subagents.py"]})
+            rows.append(measure("subagents-churn", app.pid, a.seconds, a.sample))
+            return
+        if a.set == "toasts":
+            # The window opens behind (HERDR_APP_BACKGROUND), so every finish
+            # is one nobody saw: a toast, joined while they come within 3 s.
+            do(bin, "space.new", {"name": "bench", "folder": ROOT})
+            rows.append(measure("toasts-idle", app.pid, a.seconds, a.sample))
+            # 15 agents finishing within one second, every five seconds.
+            for i in range(15):
+                do(bin, "space.new", {"name": f"wave{i}", "folder": ROOT, "argv": cycle(1 + i / 15, 4, 1)})
+            rows.append(measure("toasts-burst", app.pid, a.seconds, a.sample))
+            # And 15 more finishing about twice a second each: a storm of ~30 alerts a second.
+            for i in range(15):
+                do(bin, "space.new", {"name": f"storm{i}", "folder": ROOT, "argv": cycle(i / 30, 0.25, 0.25)})
+            rows.append(measure("toasts-storm", app.pid, a.seconds, a.sample))
             return
         if a.set == "titles":
             do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": reports("prefixed")})
@@ -435,7 +678,7 @@ def main():
             awake.terminate()
             awake.wait()
         end_terminals()
-        subprocess.run(["hc", "server", "stop"], env=env(), capture_output=True)
+        subprocess.run([HC, "server", "stop"], env=env(), capture_output=True)
         print(f"results: {ROOT}/results.json", flush=True)
 
 

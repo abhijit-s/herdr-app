@@ -4,17 +4,22 @@ import { readFile } from "node:fs/promises";
 const source = (await readFile(new URL("../defaults/mods/agents/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Agents", "class Agents");
 
-function harness(pins: string[], globals: Record<string, unknown> = {}) {
-  const data = new Map([["pins", JSON.stringify(pins)]]);
+function harness(pins: string[], globals: Record<string, unknown> = {}, data = new Map<string, string>()) {
+  data.set("pins", JSON.stringify(pins));
   const writes: unknown[] = [];
   const storage = { getItem: (k: string) => data.get(k) ?? null, setItem: (k: string, v: string) => data.set(k, v), removeItem: (k: string) => data.delete(k) };
-  const Agents = new Function("View", "localStorage", "props", "run", ...Object.keys(globals), `${source}; return Agents;`)(
-    class {}, storage, () => ({}), (...args: unknown[]) => writes.push(args),
+  // Key commands for the mod: queued ones, then none ever again.
+  const commands: string[] = [];
+  const nextCommand = () => commands.length ? Promise.resolve(commands.shift()) : new Promise(() => {});
+  globals = { settings: () => ({ working_spinner: null }), ...globals };
+  const Agents = new Function("View", "localStorage", "props", "run", "nextCommand", ...Object.keys(globals), `${source}; return Agents;`)(
+    class {}, storage, () => ({}), (...args: unknown[]) => writes.push(args), nextCommand,
     ...Object.values(globals),
   );
   const agents = new Agents();
-  agents.init({}, { timer: { every() {} } });
-  return { agents, data, writes };
+  const spawned: ((cx: unknown) => Promise<void>)[] = [];
+  agents.init({}, { timer: { every() {} }, spawn: (f: (cx: unknown) => Promise<void>) => spawned.push(f) });
+  return { agents, data, writes, commands, spawned };
 }
 
 test("legacy pins migrate once listed, retaining offline pins until their labels arrive", () => {
@@ -49,36 +54,42 @@ test("already shared pins need no write and pending writes survive restart", () 
   expect(restarted.writes).toHaveLength(1);
 });
 
-test("an unnamed tab's row reads its terminal's title, not the tab number", () => {
+test("an unnamed tab's row reads its terminal's label, not the tab number", () => {
   const title = new Function("View", "localStorage", "props", "run", `${source}; return title;`)(class {}, {}, () => ({}), () => {});
-  const claude = { program: { name: "claude", key: "claude" }, title: "Herdr session names" };
+  const claude = { terminal: "t1", program: { name: "claude", key: "claude" }, label: "Herdr session names" };
   expect(title({ name: "3", named: false }, claude)).toBe("Herdr session names");
   expect(title({ name: "claude", named: true }, claude)).toBe("Herdr session names");
   expect(title({ name: "fix login", named: true }, claude)).toBe("fix login");
-  expect(title({ name: "3", named: false }, { ...claude, title: "claude" })).toBe("3");
+  // A label that is only the program's name or the address says less than the tab.
+  expect(title({ name: "3", named: false }, { ...claude, label: "claude" })).toBe("3");
+  expect(title({ name: "3", named: false }, { ...claude, label: "t1" })).toBe("3");
+  expect(title({ name: "3", named: false }, undefined)).toBe("3");
 });
 
+// The app's label is never the address when the program has a name
+// (pane_label::tests); a label from a build before that keeps the tab name.
 test("an empty OSC title published as the terminal address keeps the tab name", () => {
-  const title = new Function("View", `${source}; return title;`)(class {});
+  const title = new Function("View", "localStorage", "props", "run", `${source}; return title;`)(class {}, {}, () => ({}), () => {});
   for (const address of ["t2", "remote/t2"]) {
     for (const identity of [{ terminal: address }, { address }]) {
-      const lead = { ...identity, program: { name: "Claude Code", key: "claude" }, title: address };
+      const lead = { ...identity, program: { name: "Claude Code", key: "claude" }, title: address, label: address };
       expect(title({ name: "2", named: false }, lead)).toBe("2");
       expect(title({ name: "Claude Code", named: true }, lead)).toBe("Claude Code");
       expect(title({ name: "fix login", named: true }, lead)).toBe("fix login");
-      expect(title({ name: "2", named: false }, { ...lead, title: "renamed-task" })).toBe("renamed-task");
+      expect(title({ name: "2", named: false }, { ...lead, title: "renamed-task", label: "renamed-task" })).toBe("renamed-task");
     }
   }
 });
 
+// The app's label never is a folder title (pane_label::tests), so a folder
+// title leaves the label at the program's name and the tab keeps its own.
 test("a title that is a folder never replaces the tab's name", () => {
   const title = new Function("View", "localStorage", "props", "run", `${source}; return title;`)(class {}, {}, () => ({}), () => {});
-  const claude = { program: { name: "claude", key: "claude" }, title: "Herdr session names" };
-  expect(title({ name: "3", named: false }, { ...claude, title: "~/src/api" })).toBe("3");
-  expect(title({ name: "3", named: false }, { ...claude, title: "/tmp" })).toBe("3");
-  expect(title({ name: "3", named: false }, { ...claude, title: "\u2733 ~/src/api" })).toBe("3");
-  expect(title({ name: "3", named: false }, { ...claude, title: "C:\\src\\api" })).toBe("3");
-  expect(title({ name: "3", named: false }, { ...claude, title: "\u2733 Herdr session names" })).toBe("Herdr session names");
+  const claude = { terminal: "t1", program: { name: "claude", key: "claude" } };
+  for (const folder of ["~/src/api", "/tmp", "\u2733 ~/src/api", "C:\\src\\api"]) {
+    expect(title({ name: "3", named: false }, { ...claude, title: folder, label: "claude" })).toBe("3");
+  }
+  expect(title({ name: "3", named: false }, { ...claude, title: "\u2733 Herdr session names", label: "Herdr session names" })).toBe("Herdr session names");
 });
 
 test("tab labels prefer the first agent, then focused terminal, then first terminal", () => {
@@ -150,9 +161,9 @@ test("a failed agent check keeps cached launchable agents and shows an error ins
 for (const sort of ["priority", "grouped"]) test(`${sort} render reads panes once and refreshes labels on the next render`, () => {
   const list = Array.from({ length: 64 }, (_, i) => ({
     address: `t${i}`, pane: `p${i}`, tab: `tab${i}`, space: "s1", space_name: "Project",
-    program: { name: "Claude", key: "claude", agent: true }, title: "Fallback", status: "idle", seq: i,
+    program: { name: "Claude", key: "claude", agent: true }, title: "Fallback", label: "Fallback", status: "idle", seq: i,
   }));
-  const snapshot = list.map((a, i) => ({ tab: a.tab, terminal: a.address, program: a.program, title: `Task ${i}` }));
+  const snapshot = list.map((a, i) => ({ tab: a.tab, terminal: a.address, program: a.program, label: `Task ${i}` }));
   let reads = 0;
   const orders: string[][] = [];
   const { agents } = harness([], {
@@ -167,7 +178,7 @@ for (const sort of ["priority", "grouped"]) test(`${sort} render reads panes onc
   expect(reads).toBe(1);
   for (let i = 0; i < list.length; i++) expect(first).toContain(`Task ${i}`);
   expect(orders[0]).toHaveLength(list.length);
-  snapshot[63].title = "Updated task";
+  snapshot[63].label = "Updated task";
   const second = textOf(agents.render({}).node);
   expect(reads).toBe(2);
   expect(second).toContain("Updated task");
@@ -175,18 +186,33 @@ for (const sort of ["priority", "grouped"]) test(`${sort} render reads panes onc
   expect(orders[1]).toEqual(orders[0]);
 });
 
+test("an agent whose tab isn't listed yet reads as its label", () => {
+  const program = { name: "Claude", key: "claude", agent: true };
+  const list = [{ address: "t1", pane: "p1", tab: "new-tab", space: "s1", space_name: "Project", program, title: "claude-prompt-9acc2eb1-37f2.md - Nvim", label: "vendor-insights", status: "working", seq: 1 }];
+  const { agents } = harness([], {
+    agents: () => list, terminals: () => [], panes: () => [], focused: () => null, spaces: () => [{ tabs: [] }],
+    layout: () => ({ id: "sidebar", size: { px: 268 } }), shared: () => "priority",
+    theme: () => ({}), settings: () => ({ working_spinner: null }), setAgentOrder: () => {},
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  });
+  const text = textOf(agents.render({}).node);
+  expect(text).toContain("vendor-insights");
+  expect(text).not.toContain("Nvim");
+});
+
+// The app's agents() carries each agent's label (its cleaned title); upstream's test agents gain one.
 for (const sort of ["priority", "grouped"]) for (const named of [false, true]) test(`${sort}: agents sharing a ${named ? "named" : "numbered"} tab keep their own titles`, () => {
   const program = { name: "Claude", key: "claude", agent: true };
   let list = ["Alpha task", "Beta task", "Solo task"].map((title, i) => ({
     address: `t${i}`, pane: `p${i}`, tab: i < 2 ? "shared" : "solo", space: "s1", space_name: "Project",
-    program, title, status: "idle", seq: i,
+    program, title, label: title, status: "idle", seq: i,
   }));
   const { agents } = harness([], {
     agents: () => list, terminals: () => list.map(a => ({ ...a, state: "live" })),
     panes: () => list.map(a => ({ ...a, terminal: a.address })), focused: () => null,
     spaces: () => [{ tabs: [{ id: "shared", name: named ? "Named tab" : "1", named }, { id: "solo", name: "Solo tab", named: true }] }],
     layout: () => ({ id: "sidebar", size: { px: 268 } }), shared: () => sort,
-    theme: () => ({}), setAgentOrder() {},
+    theme: () => ({}), settings: () => ({ working_spinner: null }), setAgentOrder() {},
     div: element, v_flex: element, h_flex: element, svg: element, image: element,
   });
   const rows = () => {
@@ -210,22 +236,24 @@ for (const sort of ["priority", "grouped"]) for (const named of [false, true]) t
 });
 
 // A kept sub-agent: started by t1 (`hc run`), then given a pane (`terminal.keep`).
-function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent: "t1" }], paneless = [] as { address: string; parent: string }[], pinned = [] as string[], statuses = {} as Record<string, string>, others = [] as string[] } = {}) {
-  const program = { name: "Claude", key: "claude", agent: true };
+type Kid = { address: string; parent: string };
+function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent: "t1" }] as Kid[], paneless = [] as Kid[], pinned = [] as string[], statuses = {} as Record<string, string>, others = [] as string[], mode = undefined as string | undefined, records = {} as Record<string, unknown>, data = new Map<string, string>(), before = (_: any) => {}, more = (_: any) => ({}), set = {} as Record<string, unknown> } = {}) {
+  const program = { name: "Claude", key: "claude", agent: true, icon: "claude.svg", tint: true };
   const status = (address: string) => statuses[address] ?? "working";
-  const row = (address: string, seq: number) => ({ address, pane: `p-${address}`, tab: "tab1", space: "s1", space_name: "Project", program, title: `Task ${address}`, status: status(address), seq, pinned: pinned.includes(address) });
+  const row = (address: string, seq: number) => ({ address, pane: `p-${address}`, tab: "tab1", space: "s1", space_name: "Project", program, title: `Task ${address}`, label: `Task ${address}`, status: status(address), seq, pinned: pinned.includes(address), ...more(address) });
   const list = [row("t1", 1), ...kept.map((k, i) => row(k.address, i + 2)), ...others.map((a, i) => row(a, i + 10))];
   const live = (address: string, parent: string | null) => ({ address, parent, state: "live", status: status(address), program, labels: {} });
   const orders: string[][] = [];
   const { agents, writes } = harness([], {
     agents: () => list,
-    terminals: () => [live("t1", null), ...others.map(a => live(a, null)), ...paneless.map(k => live(k.address, k.parent)), ...kept.map(k => live(k.address, k.parent))],
-    panes: () => list.map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title })), focused: () => null,
+    terminals: () => [{ ...live("t1", null), records }, ...others.map(a => live(a, null)), ...paneless.map(k => live(k.address, k.parent)), ...kept.map(k => live(k.address, k.parent))],
+    panes: () => list.map(a => ({ tab: a.tab, terminal: a.address, program, title: a.title, label: a.label })), focused: () => null,
     spaces: () => [{ tabs: [{ id: "tab1", name: "Project", named: true }] }],
     layout: () => ({ id: "sidebar", size: { px: width } }), shared: () => sort,
-    theme: () => ({}), setAgentOrder: (order: string[]) => orders.push(order),
+    theme: () => ({}), settings: () => ({ working_spinner: null, agents_subagents: mode, ...set }), setAgentOrder: (order: string[]) => orders.push(order),
     div: element, v_flex: element, h_flex: element, svg: element, image: element,
-  });
+  }, data);
+  before(agents);
   const ids: string[] = [];
   const clicks = new Map<string, () => void>();
   const texts = new Map<string, string>();
@@ -234,7 +262,7 @@ function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent
     (node?.children ?? []).forEach(walk);
   };
   walk(agents.render({}).node);
-  return { ids, clicks, writes, texts, order: orders[orders.length - 1] };
+  return { ids, clicks, writes, texts, order: orders[orders.length - 1], agents, data };
 }
 
 for (const sort of ["priority", "grouped"]) test(`${sort}: a kept sub-agent shows once, under its parent, and its row focuses its pane`, () => {
@@ -265,6 +293,122 @@ for (const sort of ["priority", "grouped"]) test(`${sort}: a kept sub-agent keep
   expect(pinned.texts.get("ag-t1")).toContain("Task t1");
   expect(pinned.texts.get("ag-t3")).toContain("Task t3");
   expect(keptRender(sort, { kept: [{ address: "t3", parent: "t9" }] }).ids).toContain("ag-t3"); // its parent ended
+});
+
+// agents_subagents: t1 with a sub-agent it started (t2, no pane) and a child record.
+const subs = { kept: [] as Kid[], paneless: [{ address: "t2", parent: "t1" }], records: { "agent/9/a": { title: "Explore", state: "working" } } };
+// What a click's handler gets as its event and its cx.
+const event = {};
+const cx = { notify() {}, stop_propagation() {} };
+
+for (const sort of ["priority", "grouped"]) {
+  test(`${sort}: sub-agents as a tree by default and when set to tree`, () => {
+    for (const mode of [undefined, "tree"]) {
+      const { ids, texts } = keptRender(sort, { ...subs, mode });
+      expect(ids).toContain("sub-t2");
+      expect(ids).toContain("sub-t1#agent/9/a");
+      expect(texts.get("sub-count")!.trim()).toBe("2");
+      expect(ids).toContain("fold-t1");
+    }
+  });
+
+  test(`${sort}: folded starts every agent folded, with its count, and a click opens one`, () => {
+    const data = new Map<string, string>();
+    const { ids, texts, clicks } = keptRender(sort, { ...subs, mode: "folded", data });
+    expect(ids).not.toContain("sub-t2");
+    expect(ids).not.toContain("sub-t1#agent/9/a");
+    expect(texts.get("sub-count")!.trim()).toBe("2");
+    clicks.get("fold-t1")!(event, cx);
+    expect(JSON.parse(data.get("folds")!)).toEqual({ t1: false });
+    expect(keptRender(sort, { ...subs, mode: "folded", data }).ids).toContain("sub-t2");
+  });
+
+  test(`${sort}: off draws no sub-agent rows, count or fold, and a kept sub-agent gets its own row`, () => {
+    const off = keptRender(sort, { ...subs, mode: "off" });
+    for (const id of ["sub-t2", "sub-t1#agent/9/a", "sub-count", "fold-t1"]) expect(off.ids).not.toContain(id);
+    const kept = keptRender(sort, { mode: "off" });
+    expect(kept.ids).toContain("ag-t3");
+    expect(kept.ids).not.toContain("sub-t3");
+    expect([...kept.order].sort()).toEqual(["t1", "t3"]);
+    // A remembered open fold doesn't bring the tree back.
+    expect(keptRender(sort, { ...subs, mode: "off", data: new Map([["folds", JSON.stringify({ t1: false })]]) }).ids).not.toContain("sub-t2");
+  });
+
+  test(`${sort}: a fold the person makes is kept across restarts, over the setting`, () => {
+    const data = new Map<string, string>();
+    const first = keptRender(sort, { ...subs, data });
+    first.clicks.get("fold-t1")!(event, cx);
+    expect(JSON.parse(data.get("folds")!)).toEqual({ t1: true });
+    expect(keptRender(sort, { ...subs, data }).ids).not.toContain("sub-t2");
+    // The agent's icon folds too: opened again it is as the setting says, so a change of setting reaches it.
+    keptRender(sort, { ...subs, data }).clicks.get("agent-fold-t1")!(event, cx);
+    expect(JSON.parse(data.get("folds")!)).toEqual({});
+    expect(keptRender(sort, { ...subs, data }).ids).toContain("sub-t2");
+    expect(keptRender(sort, { ...subs, mode: "folded", data }).ids).not.toContain("sub-t2");
+  });
+}
+
+test("folds go with their agent's entry: an agent gone and old loses its fold", () => {
+  const day = 86400000;
+  const now = Date.now();
+  const data = new Map([
+    ["changed", JSON.stringify({ t1: { s: "idle", at: now - 40 * day }, gone: { s: "idle", at: now - 40 * day }, recent: { s: "idle", at: now - day } })],
+    ["folds", JSON.stringify({ t1: true, gone: true, recent: false, never: true })],
+  ]);
+  // t1 starts working, so the entries are looked over.
+  keptRender("priority", { ...subs, data });
+  expect(JSON.parse(data.get("folds")!)).toEqual({ t1: true, recent: false });
+  expect(Object.keys(JSON.parse(data.get("changed")!)).sort()).toEqual(["recent", "t1"]);
+});
+
+for (const sort of ["priority", "grouped"]) test(`${sort}: fold all and unfold all set every listed agent against the setting`, async () => {
+  const data = new Map<string, string>();
+  const kept = { ...subs, kept: [{ address: "t3", parent: "t9" }] }; // t3: its own row, its parent gone
+  expect(keptRender(sort, { ...kept, data, before: (a) => a.command("fold_all") }).ids).not.toContain("sub-t2");
+  expect(JSON.parse(data.get("folds")!)).toEqual({ t1: true, t3: true });
+  keptRender(sort, { ...kept, data, before: (a) => a.command("something_else") });
+  expect(JSON.parse(data.get("folds")!)).toEqual({ t1: true, t3: true });
+  // Unfold all opens them, over agents_subagents folded too.
+  expect(keptRender(sort, { ...kept, mode: "folded", data, before: (a) => a.command("unfold_all") }).ids).toContain("sub-t2");
+  expect(JSON.parse(data.get("folds")!)).toEqual({ t1: false, t3: false });
+  // Under tree, unfolding all is the setting itself: nothing to keep.
+  keptRender(sort, { ...kept, data, before: (a) => a.command("unfold_all") });
+  expect(JSON.parse(data.get("folds")!)).toEqual({});
+});
+
+test("key commands reach the agents mod through nextCommand", async () => {
+  const list = [{ address: "t1" }, { address: "t2" }];
+  const { data, commands, spawned } = harness([], { agents: () => list });
+  expect(spawned).toHaveLength(1);
+  commands.push("fold_all");
+  let notified = 0;
+  spawned[0]({ notify: () => notified++ });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(JSON.parse(data.get("folds")!)).toEqual({ t1: true, t2: true });
+  expect(notified).toBe(1);
+});
+
+// card_info (the agents mod's setting, always a template: its schema default names another
+// machine): t1 on another machine, drawn in place of its machine with no "is it set" check.
+for (const sort of ["priority", "grouped"]) test(`${sort}: a row shows its card info in place of its machine, the default too`, () => {
+  const info = (text: string, noSpace?: string | null) => ({ text, segments: [{ sep: "", text, ask: false }], ...(noSpace === undefined ? {} : { no_space: noSpace === null ? null : { text: noSpace, segments: [] } }) });
+  const remote = (card: Record<string, unknown>) => {
+    const r = keptRender(sort, { kept: [], more: (a: string) => ({ address: `vps/${a}`, pane: `p-${a}`, ...card }), set: {} });
+    return r.texts.get("ag-vps/t1");
+  };
+  // The default, as Herdr resolves it: the info without its space, which the header or the name already says.
+  // The default, `{remote} · {space}`: the machine's bare name, as the rows always drew it.
+  expect(remote({ card_info: info("vps · Project", "vps") })).toContain("vps");
+  expect(remote({ card_info: info("vps · Project", "vps") })).not.toContain("@vps");
+  expect(remote({ card_info: info("vps · Project", "vps") })).not.toContain("vps · Project");
+  // A template without {space} has no no_space: its info as it is.
+  expect(remote({ card_info: info("main · idle") })).toContain("main · idle");
+  // Nothing to show, or nothing once the space is left out: no machine either.
+  expect(remote({ card_info: null })).not.toContain("vps");
+  expect(remote({ card_info: info("Project", null) })).not.toContain("Project Project");
+  // A build without card_info: the machine.
+  expect(remote({})).toContain("vps");
 });
 
 test("a kept sub-agent's done doesn't pull its working parent above other working agents", () => {
@@ -303,44 +447,4 @@ for (const width of [268, 44]) test(`the focused agent's row is marked as select
   };
   walk(agents.render({}).node);
   expect([...fills]).toEqual([["ag-t1", undefined], ["ag-t2", "selected"]]);
-});
-
-test("a title that opens with a bracket keeps it; each agent's own prefix still goes", () => {
-  const title = new Function("View", "localStorage", "props", "run", `${source}; return title;`)(class {}, {}, () => ({}), () => {});
-  const clean = new Function("View", "localStorage", "props", "run", `${source}; return clean;`)(class {}, {}, () => ({}), () => {});
-  const claude = { program: { name: "claude", key: "claude" }, title: "" };
-  // The reported bug: a Claude Code session renamed "[herdr] config" showed as "herdr] config".
-  expect(title({ name: "3", named: false }, { ...claude, title: "[herdr] config" })).toBe("[herdr] config");
-  // Titles as each agent writes them (from its source).
-  const titles: [string, string][] = [
-    ["[herdr] config", "[herdr] config"], // Claude Code: the session name
-    ["⠋ [herdr] config | herdr-app", "[herdr] config | herdr-app"], // Codex working
-    ["[ ! ] Action Required | [herdr] config | herdr-app", "Action Required | [herdr] config | herdr-app"], // Codex needs you
-    ["[ . ] Action Required | [herdr] config | herdr-app", "Action Required | [herdr] config | herdr-app"], // ... its other blink phase
-    ["● [ ! ] Action Required | herdr-app", "Action Required | herdr-app"], // ... with the microphone on
-    ["✦  [herdr] config (herdr-app)", "[herdr] config (herdr-app)"], // Gemini working
-    ["◇  Ready (herdr-app)", "Ready (herdr-app)"], // Gemini idle
-    ["OC | [herdr] config", "OC | [herdr] config"], // OpenCode
-    ["π - [herdr] config - herdr-app", "π - [herdr] config - herdr-app"], // Pi
-    ["⠋ - Thinking - [herdr] config - grok", "Thinking - [herdr] config - grok"], // Grok: the spinner's " - " goes too
-  ];
-  for (const [raw, shown] of titles) expect(clean(raw)).toBe(shown);
-});
-
-test("a title's leading emoji stays, a status glyph before it goes", () => {
-  const title = new Function("View", "localStorage", "props", "run", `${source}; return title;`)(class {}, {}, () => ({}), () => {});
-  const row = (t: string) => title({ name: "3", named: false }, { program: { name: "claude", key: "claude" }, title: t });
-  for (const e of ["🔴", "🟦", "✅", "❌", "⭐", "🚀", "🧠", "⚪", "🇰🇷", "👍🏽", "👨\u200d💻", "❤️", "⚙️", "#️⃣", "✋🏽"]) expect(row(`${e} login`)).toBe(`${e} login`);
-  expect(row("\u2733 🟢 login")).toBe("🟢 login");
-  expect(row("[ ! ] 🔴 login")).toBe("🔴 login");
-  expect(row("\u25cf [ ! ] 🔴 login")).toBe("🔴 login");
-  expect(row("\u2733 login")).toBe("login");
-  expect(row("\u280b - Thinking")).toBe("Thinking");
-  expect(row("✋  Action Required (proj)")).toBe("Action Required (proj)");
-  expect(row("⏳  ❤️ deploy")).toBe("❤️ deploy");
-  // A folder is still a folder behind its emoji.
-  expect(row("🔴 ~/proj")).toBe("3");
-  // An emoji is a name a person chose: alone, or beside the program's name, it is the row's name.
-  expect(row("🔴")).toBe("🔴");
-  expect(row("🔴 claude")).toBe("🔴 claude");
 });
