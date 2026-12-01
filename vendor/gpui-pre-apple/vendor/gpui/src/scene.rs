@@ -93,8 +93,31 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
+        // HERDR: a sprite drawn fully transparent never shows, so it is left
+        // out rather than keeping the window presenting for nothing.
+        if sprite.color.a <= 0. {
+            return;
+        }
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        if self.try_insert_primitive(sprite.into()) {
+            self.animations.push(animation);
+        }
+    }
+
+    /// HERDR: inserts a polychrome sprite that [`Self::advance_animations`]
+    /// keeps fading: only the animation's alpha reaches it, taken on top of
+    /// the sprite's opacity, since a polychrome sprite has no transformation.
+    pub(crate) fn insert_animated_polychrome_sprite(
+        &mut self,
+        mut sprite: PolychromeSprite,
+        mut animation: SpriteAnimation,
+    ) {
+        if sprite.opacity <= 0. {
+            return;
+        }
+        sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        animation.base_opacity = Some(sprite.opacity);
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -119,6 +142,14 @@ impl Scene {
     /// synced animation clock, without the scene being rebuilt.
     pub(crate) fn advance_animations(&mut self, elapsed: Duration) {
         for animation in &self.animations {
+            // HERDR: a polychrome sprite fades by its opacity.
+            if let Some(base_opacity) = animation.base_opacity {
+                if let Some(sprite) = self.polychrome_sprites.get_mut(animation.sprite_index) {
+                    sprite.opacity =
+                        base_opacity * animation.transformation.at(elapsed).alpha_factor();
+                }
+                continue;
+            }
             let Some(sprite) = self.monochrome_sprites.get_mut(animation.sprite_index) else {
                 continue;
             };
@@ -293,6 +324,12 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::PolychromeSprite(sprite) = primitive
+                        && let Some(animation) =
+                            prev_scene.animations.get(sprite.animation.0 as usize)
+                    {
+                        // HERDR: polychrome sprites animate too.
+                        self.insert_animated_polychrome_sprite(*sprite, *animation);
                     } else {
                         self.insert_primitive(primitive.clone());
                     }
@@ -327,6 +364,12 @@ impl Scene {
         // Sorting moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
+                if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
+                    animation.sprite_index = index;
+                }
+            }
+            // HERDR: and the polychrome sprites' animations theirs.
+            for (index, sprite) in self.polychrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
                     animation.sprite_index = index;
                 }
@@ -1105,6 +1148,9 @@ pub(crate) struct SpriteAnimation {
     center: Point<Pixels>,
     scale_factor: f32,
     base_color: Hsla,
+    // HERDR: a polychrome sprite's opacity before the animation's alpha, or
+    // None for a monochrome sprite.
+    base_opacity: Option<f32>,
     sprite_index: usize,
 }
 
@@ -1119,6 +1165,7 @@ impl SpriteAnimation {
             center,
             scale_factor,
             base_color: Hsla::default(),
+            base_opacity: None,
             sprite_index: usize::MAX,
         }
     }
@@ -1156,7 +1203,9 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    // HERDR: as `MonochromeSprite::animation`, in the `u32` that was its pad
+    // (same layout; every backend still reads it as pad and ignores it).
+    pub animation: SpriteAnimationId,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,

@@ -23,7 +23,7 @@ use crate::{
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
     SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TerminalText, TextInputConfiguration,
     TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    TimedTransformation, TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
     WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
@@ -1298,6 +1298,9 @@ pub struct Window {
     base_glyph_subpixel: bool,
     // HERDR: a color laid over the whole frame, above everything (`set_veil`).
     veil: Option<Hsla>,
+    // HERDR: the animation `paint_glyph` and `paint_emoji` give their sprites
+    // (`with_sprite_animation`).
+    sprite_animation: Option<TimedTransformation>,
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
@@ -2514,6 +2517,7 @@ impl Window {
             glyph_subpixel: false,
             base_glyph_subpixel: false,
             veil: None,
+            sprite_animation: None,
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
@@ -3398,6 +3402,40 @@ impl Window {
         self.rendered_frame.scene.underlines.clone()
     }
 
+    /// HERDR: the monochrome sprites in the most recently rendered frame's
+    /// scene, as its animations last moved them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_monochrome_sprites(&self) -> Vec<MonochromeSprite> {
+        self.rendered_frame.scene.monochrome_sprites.clone()
+    }
+
+    /// HERDR: the subpixel sprites in the most recently rendered frame's scene.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_subpixel_sprites(&self) -> Vec<SubpixelSprite> {
+        self.rendered_frame.scene.subpixel_sprites.clone()
+    }
+
+    /// HERDR: the polychrome sprites in the most recently rendered frame's
+    /// scene, as its animations last moved them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_polychrome_sprites(&self) -> Vec<PolychromeSprite> {
+        self.rendered_frame.scene.polychrome_sprites.clone()
+    }
+
+    /// HERDR: how long the window may wait between presents while only the
+    /// rendered frame's animations need one (None: nothing animates).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn painted_animation_frame_interval(&self) -> Option<Duration> {
+        self.rendered_frame.scene.animation_frame_interval()
+    }
+
+    /// HERDR: moves the rendered frame's animated sprites to where a present
+    /// now would show them, as the window does before every present.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn advance_painted_animations(&mut self, cx: &App) {
+        self.advance_scene_animations(cx);
+    }
+
     /// HERDR: the draw order of every primitive in the most recently rendered
     /// frame's scene, so tests can check what is painted on top.
     #[cfg(any(test, feature = "test-support"))]
@@ -4227,6 +4265,8 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        // HERDR: bench counter (`frame_counts`).
+        crate::frame_counts::presented();
         self.platform_window.draw(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
@@ -4943,6 +4983,47 @@ impl Window {
     /// Set it while rendering, as `set_glyph_thicken`.
     pub fn set_glyph_subpixel(&mut self, subpixel: bool) {
         self.base_glyph_subpixel = subpixel;
+    }
+
+    /// HERDR: paints the glyphs and emoji in `f` as sprites that
+    /// `transformation` keeps moving with no redraw, as
+    /// [`Svg::with_timed_transformation`](crate::Svg::with_timed_transformation)
+    /// does an SVG: about each glyph's center, on the app's synced animation
+    /// clock. Emoji take only its alpha, on top of their opacity. A frame of a
+    /// cycle is an [`Easing::Frame`](crate::Easing::Frame) alpha. The glyphs draw
+    /// grayscale, so every pose of them looks alike. Unlike an SVG it ignores
+    /// [`App::reduce_motion`]: check it and leave the scope out when it is set.
+    pub fn with_sprite_animation<R>(
+        &mut self,
+        transformation: TimedTransformation,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.sprite_animation.replace(transformation);
+        let result = f(self);
+        self.sprite_animation = outer;
+        result
+    }
+
+    /// HERDR: the animation a glyph or emoji painted at `bounds` takes, and
+    /// the transformation and alpha it is inserted at: its starting pose,
+    /// alpha included when nothing animates it, as `Svg` paints.
+    fn sprite_animation_at(
+        &self,
+        bounds: Bounds<ScaledPixels>,
+    ) -> (Option<SpriteAnimation>, TransformationMatrix, f32) {
+        let Some(timed) = self.sprite_animation else {
+            return (None, TransformationMatrix::unit(), 1.);
+        };
+        let scale_factor = self.scale_factor();
+        let center = bounds.center().map(|c| px(c.0 / scale_factor));
+        let pose = timed.starting_pose();
+        let transformation = pose.into_matrix(center, scale_factor);
+        if timed.is_animated() {
+            let animation = SpriteAnimation::new(timed, center, scale_factor);
+            (Some(animation), transformation, 1.)
+        } else {
+            (None, transformation, pose.alpha_factor())
+        }
     }
 
     /// HERDR: paints the monochrome glyphs in `f` with subpixel coverage when
@@ -5698,7 +5779,9 @@ impl Window {
         let (integer_origin, subpixel_variant) =
             glyph_raster_origin(glyph_origin.map(|c| c.0), subpixel_phase);
         let integer_origin = integer_origin.map(ScaledPixels);
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
+        // HERDR: glyphs in `with_sprite_animation` draw grayscale.
+        let subpixel_rendering = self.sprite_animation.is_none()
+            && self.should_use_subpixel_rendering(font_id, font_size);
         // HERDR: a fixed thickening, or none, replaces the color's dilation.
         let thicken = self.glyph_thicken;
         let dilation = match thicken {
@@ -5745,17 +5828,25 @@ impl Window {
                     transformation: TransformationMatrix::unit(),
                 });
             } else {
-                self.next_frame.scene.insert_primitive(MonochromeSprite {
+                // HERDR: animated in `with_sprite_animation`.
+                let (animation, transformation, alpha) = self.sprite_animation_at(bounds);
+                let sprite = MonochromeSprite {
                     order: 0,
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color: color.opacity(element_opacity * alpha),
                     tile,
-                    transformation: TransformationMatrix::unit(),
+                    transformation,
                     contrast: self.glyph_contrast,
                     contrast_pad: 0,
-                });
+                };
+                match animation {
+                    Some(animation) => {
+                        self.next_frame.scene.insert_animated_sprite(sprite, animation)
+                    }
+                    None => self.next_frame.scene.insert_primitive(sprite),
+                }
             }
         }
         Ok(())
@@ -5859,18 +5950,27 @@ impl Window {
                     .insert(params, (tile, raster_bounds));
             }
             let content_mask = self.snapped_content_mask();
-            let opacity = self.element_opacity();
+            // HERDR: animated in `with_sprite_animation`, by alpha alone.
+            let (animation, _, alpha) = self.sprite_animation_at(bounds);
+            let opacity = self.element_opacity() * alpha;
 
-            self.next_frame.scene.insert_primitive(PolychromeSprite {
+            let sprite = PolychromeSprite {
                 order: 0,
-                pad: 0,
+                animation: SpriteAnimationId::NONE,
                 grayscale: false.into(),
                 bounds,
                 corner_radii: Default::default(),
                 content_mask,
                 tile,
                 opacity,
-            });
+            };
+            match animation {
+                Some(animation) => self
+                    .next_frame
+                    .scene
+                    .insert_animated_polychrome_sprite(sprite, animation),
+                None => self.next_frame.scene.insert_primitive(sprite),
+            }
         }
         Ok(())
     }
@@ -6070,7 +6170,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(PolychromeSprite {
             order: 0,
-            pad: 0,
+            animation: SpriteAnimationId::NONE,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
             content_mask,

@@ -111,6 +111,10 @@ impl DisplayLink {
     }
 
     pub fn set_paused(&self, paused: bool) {
+        // HERDR: bench counter (`gpui::frame_counts`): a paused link resuming.
+        if !paused && self.link.isPaused() {
+            gpui::frame_counts::link_started();
+        }
         self.link.setPaused(paused);
     }
 

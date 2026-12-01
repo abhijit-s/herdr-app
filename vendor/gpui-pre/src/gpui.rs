@@ -37,6 +37,8 @@ mod elements;
 mod executor;
 mod geometry;
 mod gestures;
+/// HERDR: frame counters for benchmarks.
+pub mod frame_counts;
 mod global;
 mod input;
 mod inspector;

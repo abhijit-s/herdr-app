@@ -352,6 +352,17 @@ pub enum Easing {
     /// Unlike the other easings it ends where it started, so the value
     /// reaches `to` at the first beat and is back at `from` by the end.
     Heartbeat,
+    /// HERDR: frame `index` of `count` taking turns: the value is at `to`
+    /// during its slot, the `index`th of `count` equal slots of the period,
+    /// and at `from` otherwise. Paint each frame with its own index, alpha
+    /// from 0 to 1, a period of `count` slots, and at most one present a slot
+    /// ([`TimedTransformation::with_max_fps`]), and they step with no redraw.
+    Frame {
+        /// Which frame this is.
+        index: u32,
+        /// How many frames take turns (at least 1).
+        count: u32,
+    },
 }
 
 impl Easing {
@@ -362,6 +373,13 @@ impl Easing {
             Easing::EaseInOut => ease_in_out(delta),
             Easing::EaseOutQuint => ease_out_quint()(delta),
             Easing::Heartbeat => heartbeat(delta),
+            Easing::Frame { index, count } => {
+                let count = count.max(1);
+                // A hair past the slot's start, so a present landing exactly on
+                // it shows the new frame despite rounding in `delta`.
+                let slot = (delta * count as f32 + 1e-3).floor() as u32 % count;
+                if slot == index { 1. } else { 0. }
+            }
         }
     }
 }
@@ -409,7 +427,7 @@ impl TimedTransformation {
             .to(from.with_rotation(radians(from.rotate.0 + TAU)))
     }
 
-    fn is_animated(&self) -> bool {
+    pub(crate) fn is_animated(&self) -> bool {
         !self.period.is_zero() && self.from != self.to
     }
 
@@ -473,6 +491,11 @@ impl TimedTransformation {
             self.min_frame_interval = Some(Duration::from_secs_f64(1.0 / max_fps as f64));
         }
         self
+    }
+
+    /// HERDR: the transformation at the start of each period.
+    pub(crate) fn starting_pose(&self) -> Transformation {
+        self.from
     }
 
     pub(crate) fn min_frame_interval(&self) -> Option<Duration> {
@@ -711,6 +734,51 @@ mod tests {
                 Some(Duration::from_millis(50))
             );
         });
+    }
+
+    // HERDR: `Easing::Frame`.
+    #[crate::test]
+    fn test_frames_take_turns_without_rerendering(cx: &mut TestAppContext) {
+        let (mut pose_after, renders) = animate(
+            TimedTransformation::new(Duration::from_millis(300))
+                .from(Transformation::alpha(0.))
+                .to(Transformation::alpha(1.))
+                .with_alpha_easing(Easing::Frame { index: 1, count: 3 }),
+            cx,
+        );
+        let renders_before_frames = renders.get();
+
+        // Each call advances the clock further, to 150, 250, 350 and 450ms.
+        let alphas = [0, 150, 100, 100, 100]
+            .map(|ms| pose_after(Duration::from_millis(ms)).alpha);
+        assert_eq!(alphas, [0., 1., 0., 0., 1.]);
+        assert_eq!(renders.get(), renders_before_frames);
+    }
+
+    // HERDR: the invisible-sprite guard in `Scene::insert_animated_sprite`.
+    #[crate::test]
+    fn test_transparent_sprite_adds_no_animation(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TransparentView);
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+            assert_eq!(window.rendered_frame.scene.animation_frame_interval(), None);
+        });
+    }
+
+    struct TransparentView;
+
+    impl Render for TransparentView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            svg()
+                .data(SQUARE_SVG)
+                .size(px(16.))
+                .text_color(crate::transparent_black())
+                .with_timed_transformation(TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::default(),
+                ))
+        }
     }
 
     struct CappedView {
