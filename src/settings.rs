@@ -455,7 +455,7 @@ fn classic_panels(bg: u32, ink: u32) -> Vec<(&'static str, String)> {
         ("border", border.into()),
         ("input", input.into()),
         ("muted", hex(mix(bg, ink, if light { 0.66 } else { 0.6 }))),
-        ("dim", hex(mix(bg, ink, if light { 0.46 } else { 0.38 }))),
+        ("dim", hex(mix(bg, ink, if light { 0.56 } else { 0.38 }))),
         ("ring", hex(mix(bg, ink, 0.7))),
         ("idle", hex(mix(bg, ink, 0.38))),
         ("unknown", hex(mix(bg, ink, 0.38))),
@@ -4628,6 +4628,27 @@ mod tests {
         assert_eq!(Settings::compose(&person, &crate::layout::Look::default(), true).cell_rounding, CellRounding::Nearest);
         assert_eq!(serde_json::to_value(&person).unwrap()["cell_rounding"], "nearest");
         assert!(serde_json::from_value::<Person>(serde_json::json!({"cell_rounding": "up"})).is_err());
+    }
+
+    #[test]
+    fn dim_text_uses_a_stronger_light_theme_color_and_respects_overrides() {
+        fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
+            super::resolve(p, overrides, PanelColors::Classic, false, ToastStyle::Standard)
+        }
+        let contrast = |palette| {
+            let theme = resolve(palette, &BTreeMap::new());
+            let rgb = |name: &str| {
+                let color = u32::from_str_radix(&theme[name][1..], 16).unwrap();
+                crate::vt::Rgb((color >> 16) as u8, (color >> 8) as u8, color as u8)
+            };
+            crate::vt::contrast(rgb("dim"), rgb("chrome"))
+        };
+        let light = contrast(&PAPER);
+        let dark = contrast(&GRAPHITE);
+        assert!(light >= dark, "light sidebar contrast {light:.2} is below dark {dark:.2}");
+
+        let overrides = BTreeMap::from([("dim".into(), "#123456".into())]);
+        assert_eq!(resolve(&PAPER, &overrides)["dim"], "#123456");
     }
 
     #[test]

@@ -81,6 +81,8 @@ function delayNextWrite() {
   };
   return { started, release };
 }
+// What unavailableLayoutOptions() gives: positions of the shown layout's options its mods block.
+let unavailable: Record<string, unknown> = {};
 const values: Record<string, any> = {
   modSchemas: () => modSchemaList,
   modSettings: (mod: string) => ({ ...modDefaults(mod), ...(modLag.on ? modLag.seen[mod] : modDisk[mod]) }),
@@ -100,7 +102,7 @@ const values: Record<string, any> = {
   toastLooks: () => looksNow,
   // Herdr's cursor effect preview: an element that remembers its id and props.
   CursorPreview: { new: (id: string, props: any) => { const el = element(); el.calls.cursorPreview = [id, props]; return el; } },
-  themes: () => themeList, layouts: () => layoutList, layoutOptions: () => ({}), setShared: (key: string, value: any) => { sharedDisk[key] = value; },
+  themes: () => themeList, layouts: () => layoutList, layoutOptions: () => ({}), unavailableLayoutOptions: () => unavailable, setShared: (key: string, value: any) => { sharedDisk[key] = value; },
   settings: () => ({ theme_dark: "ayu-mirage", theme_light: "ayu-light", ...composed }), window: () => windowNow, props: () => propsNow,
   // Pages search reads besides Text and Look: a build from source that checks nothing.
   updates: () => ({ app: { version: "0.1.0", updates: false }, core: { version: "0.1.17" }, checks: false }), telemetry: () => null,
@@ -260,6 +262,30 @@ async function change(raw: string | null, edit: (q: Record<string, any>) => void
   await settled((cx) => view.change(edit, cx));
   return { view, toasts: disk.toasts };
 }
+
+test("unavailable positions keep their row, explain why, and cannot be clicked", () => {
+  resetDisk(null);
+  unavailable = {
+    zebra: { blocked: { off: ["usage"] }, active: "on" },
+    mode: { blocked: { hide: ["panel"] }, active: "rail" },
+  };
+  try {
+    const view = new Settings();
+    const tree = view.layoutOptionRows({});
+    const strings = textsOf(tree);
+    expect(strings).toContain("Zebra");
+    expect(strings).toContain("Requires mod: usage.");
+    expect(strings).toContain("Requires mod: panel.");
+    const click = (id: string) => find(tree, id)?.calls.on_click?.[0];
+    expect(find(tree, "st-opt-zebra-0")).toBeDefined();
+    expect(click("st-opt-zebra-0")).toBeUndefined();
+    expect(click("st-opt-zebra-1")).toBeFunction();
+    expect(click("st-opt-mode-0")).toBeFunction();
+    expect(click("st-opt-mode-1")).toBeUndefined();
+  } finally {
+    unavailable = {};
+  }
+});
 
 test("a change writes settings.json, keeping what else it holds", async () => {
   const { view, toasts } = await change('{"font_size": 15}', (q) => (q.dock_bounce = true));
