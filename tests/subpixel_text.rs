@@ -85,17 +85,19 @@ fn find_row(text: Text, thicken: GlyphThicken, fg: u32, subpixel: bool) -> usize
     rows().iter().position(|r| r.text == text && r.thicken == thicken && r.fg == fg && r.subpixel == subpixel).unwrap()
 }
 
-/// Paints as the app does: the terminal grid inside
+/// Paints as the app does: the terminal grid inside `with_font_weight_shift(0)`,
 /// `with_glyph_thicken`, `with_glyph_contrast` and `with_glyph_subpixel`
 /// (src/terminal.rs); panels under the window's same settings.
 fn paint_row(i: usize, row: Row, window: &mut Window, cx: &mut App) {
     let top = point(px(0.), px(ROW * i as f32));
     window.paint_quad(fill(Bounds::new(top, size(px(WIDTH), px(ROW))), rgb(row.bg)));
     let run = TextRun { len: row.text.text.len(), font: font(row.text.family), color: rgb(row.fg).into(), background_color: None, underline: None, strikethrough: None };
-    let line = window.text_system().shape_line(row.text.text.into(), px(row.text.size), &[run], None);
-    window.with_glyph_thicken(row.thicken, |window| {
-        window.with_glyph_contrast(row.text.contrast, |window| {
-            window.with_glyph_subpixel(row.subpixel, |window| line.paint(top + point(px(4.), px(0.)), px(ROW), TextAlign::Left, None, window, cx).unwrap())
+    window.with_font_weight_shift(0.0, |window| {
+        let line = window.text_system().shape_line(row.text.text.into(), px(row.text.size), &[run], None);
+        window.with_glyph_thicken(row.thicken, |window| {
+            window.with_glyph_contrast(row.text.contrast, |window| {
+                window.with_glyph_subpixel(row.subpixel, |window| line.paint(top + point(px(4.), px(0.)), px(ROW), TextAlign::Left, None, window, cx).unwrap())
+            })
         })
     });
 }
@@ -689,19 +691,21 @@ impl Render for ShapeScene {
                     window.paint_quad(fill(Bounds::new(point(px(0.), top), size(px(WIDTH), px(SHAPE_CELL.1))), rgb(row.bg)));
                     let text = SHAPE_LINES.get(row.line).copied().unwrap_or(&stems);
                     let run = TextRun { len: text.len(), font: font("JetBrains Mono"), color: rgb(row.fg).into(), background_color: None, underline: None, strikethrough: None };
-                    let line = window.text_system().shape_line(text.to_string().into(), px(TERMINAL.size), &[run], None);
-                    window.with_glyph_thicken(row.thicken, |window| {
-                        window.with_glyph_contrast(TERMINAL.contrast, |window| {
-                            window.with_glyph_subpixel(row.subpixel, |window| {
-                                for run in &line.runs {
-                                    for glyph in &run.glyphs {
-                                        let origin = point(px(SHAPE_LEFT + SHAPE_CELL.0 * glyph.index as f32), top + px(SHAPE_BASELINE));
-                                        window.paint_glyph(origin, run.font_id, glyph.id, px(TERMINAL.size), rgb(row.fg).into()).unwrap();
+                    window.with_font_weight_shift(0.0, |window| {
+                        let line = window.text_system().shape_line(text.to_string().into(), px(TERMINAL.size), &[run], None);
+                        window.with_glyph_thicken(row.thicken, |window| {
+                            window.with_glyph_contrast(TERMINAL.contrast, |window| {
+                                window.with_glyph_subpixel(row.subpixel, |window| {
+                                    for run in &line.runs {
+                                        for glyph in &run.glyphs {
+                                            let origin = point(px(SHAPE_LEFT + SHAPE_CELL.0 * glyph.index as f32), top + px(SHAPE_BASELINE));
+                                            window.paint_glyph(origin, run.font_id, glyph.id, px(TERMINAL.size), rgb(row.fg).into()).unwrap();
+                                        }
                                     }
-                                }
+                                })
                             })
                         })
-                    })
+                    });
                 }
                 let _ = cx;
             },

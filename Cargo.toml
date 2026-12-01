@@ -57,6 +57,11 @@ name = "text_contrast"
 path = "tests/text_contrast.rs"
 harness = false
 
+[[test]]
+name = "weight_ink"
+path = "tests/weight_ink.rs"
+harness = false
+
 [dev-dependencies]
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["test-support"] }
 gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }

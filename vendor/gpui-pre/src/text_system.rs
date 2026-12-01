@@ -698,6 +698,9 @@ impl TextSystem {
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
     font_runs_buffer: Cell<Vec<FontRun>>,
+    // HERDR: added to every run's weight as it is shaped, so explicit
+    // weights keep their distance from the default.
+    weight_shift: Cell<f32>,
     #[deref]
     text_system: Arc<TextSystem>,
 }
@@ -711,8 +714,31 @@ impl WindowTextSystem {
                 text_system.font_generation.clone(),
             ),
             font_runs_buffer: Cell::default(),
+            weight_shift: Cell::new(0.0),
             text_system,
         }
+    }
+
+    /// HERDR: the weight every run shaped from here on is shifted by
+    /// (`Window::set_font_weight_shift`). The old shift.
+    pub fn replace_weight_shift(&self, shift: f32) -> f32 {
+        self.weight_shift.replace(shift)
+    }
+
+    /// HERDR: the weight every run shaped from here on is shifted by.
+    pub fn weight_shift(&self) -> f32 {
+        self.weight_shift.get()
+    }
+
+    /// HERDR: `font` as shaped: its weight shifted, within 100 to 900.
+    fn resolve_run_font(&self, font: &Font) -> FontId {
+        let shift = self.weight_shift.get();
+        if shift == 0.0 {
+            return self.resolve_font(font);
+        }
+        let mut font = font.clone();
+        font.weight = FontWeight((font.weight.0 + shift).clamp(100.0, 900.0));
+        self.resolve_font(&font)
     }
 
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {
@@ -824,7 +850,8 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                // HERDR: at the window's weight shift.
+                let font_id = self.resolve_run_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
@@ -951,7 +978,8 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            // HERDR: at the window's weight shift.
+            let font_id = self.resolve_run_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
