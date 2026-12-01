@@ -26,7 +26,7 @@ fn layer_slot(tab: &str) -> String {
 impl AppWindow {
     /// The layout's pane frame, for floating panes: always framed, even alone.
     pub(super) fn float_frame(&self) -> Option<&PaneFrame> {
-        self.chrome.visible_blocks().into_iter().find_map(|n| match n.content() {
+        self.shown_chrome().visible_blocks().into_iter().find_map(|n| match n.content() {
             Some(Content::Context { pane, .. }) => pane.as_ref(),
             _ => None,
         })

@@ -26,7 +26,7 @@ let spaceList: any[] = [];
 const values: Record<string, any> = {
   View: class {}, div: element, svg: element, v_flex: element, h_flex: element,
   run: (...args: any[]) => ran.push(args), props: () => menuProps, closeOverlay: () => {}, openOverlay: () => {},
-  theme: () => new Proxy({}, { get: () => "#000000" }), keys: () => [], exec: async () => ({ code: 1 }),
+  theme: () => new Proxy({}, { get: () => "#000000" }), keys: () => [], window: () => ({ platform: "linux" }), exec: async () => ({ code: 1 }),
   terminals: () => [{ address: "t2", labels: {} }], spaces: () => spaceList, panes: () => [{ pane: "p1", terminal: "t1", focused: true }, { pane: "p2", terminal: "t2", focused: false }],
   focused: () => ({ pane: "p1", terminal: "t1" }),
   menuItems: () => items,

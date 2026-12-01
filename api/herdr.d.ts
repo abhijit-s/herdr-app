@@ -453,7 +453,8 @@ export interface Place {
  *  with `import * as herdr from "herdr"` and `typeof herdr.recentPlaces === "function"`. Live. */
 export function recentPlaces(): Place[];
 
-/** The shown layout (layouts/<name>.json) with its clicks on it. Its name is shared("layout").
+/** The layout as written with saved clicks. Option sets affect the window, not this tree.
+ *  Its name is shared("layout").
  *  Root `terminal_menu?: string` chooses a terminal right-click menu mod (default: "menu").
  *  Unknown names warn and fall back to "menu". This replaces the menu, not its items.
  *  Opens a pointer popup with mod.json overlay width/height (default 220 wide, at most 420 tall: it fits

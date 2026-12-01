@@ -195,7 +195,7 @@ impl AppWindow {
         let args = if self.model.tab_of(&pane).is_some() {
             json!({ "pane": pane })
         } else {
-            match terminal_block(&self.chrome, Some(&pane)).and_then(Node::terminal) {
+            match terminal_block(self.shown_chrome(), Some(&pane)).and_then(Node::terminal) {
                 Some(terminal) => json!({ "terminal": terminal }),
                 None => return,
             }
@@ -234,8 +234,8 @@ impl AppWindow {
             return terminal.then_some(float);
         }
         let tab = self.model.active_tab().filter(|_| self.shows_tab()).map(|t| t.shown());
-        let pane = tab.into_iter().flat_map(|t| t.visible_blocks()).chain(self.chrome.visible_blocks()).filter(|n| n.terminal().is_some()).find(|n| holds(&n.id))?;
-        let mut over = tab.into_iter().chain([&self.chrome]).flat_map(visible_nodes).flat_map(|n| n.floating.iter().filter(|f| !f.hidden));
+        let pane = tab.into_iter().flat_map(|t| t.visible_blocks()).chain(self.shown_chrome().visible_blocks()).filter(|n| n.terminal().is_some()).find(|n| holds(&n.id))?;
+        let mut over = tab.into_iter().chain([self.shown_chrome()]).flat_map(visible_nodes).flat_map(|n| n.floating.iter().filter(|f| !f.hidden));
         let mut windows = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window);
         if over.any(|f| holds(&floats::slot(&f.id))) || windows.any(|o| holds(&o.slot)) {
             return None;
