@@ -1483,7 +1483,7 @@ declare module "gpui-kit" {
     /** Sets the width. */
     w<Self extends Element>(this: Self, value: Length): Self;
 
-    // The 3148 no-argument style methods, generated from GPUI's reflection
+    // The 3149 no-argument style methods, generated from GPUI's reflection
     // table. A name here is a name the runtime dispatches, and the
     // documentation is GPUI's own.
     /**
@@ -19069,6 +19069,16 @@ declare module "gpui-kit" {
      * 1px
      */
     size_px<Self extends Element>(this: Self): Self;
+    /**
+     * HERDR: draws the text of this element and its children as the host's
+     *
+     * terminal text (`Window::set_terminal_text`): the terminal's family,
+     *
+     * weight, fallbacks, features and glyph rendering. The size and line
+     *
+     * height stay this element's, and its own font styles win.
+     */
+    terminal_text<Self extends Element>(this: Self): Self;
     /**
      * Sets the text size to 'extra extra large'.
      *

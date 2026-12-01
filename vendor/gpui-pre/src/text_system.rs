@@ -1218,6 +1218,20 @@ pub struct RenderGlyphParams {
     pub foreground: [u8; 4],
 }
 
+/// HERDR: how text under `Styled::terminal_text` draws
+/// (`Window::set_terminal_text`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalText {
+    /// The family, features, fallbacks and weight; its style is unused.
+    pub font: Font,
+    /// As `Window::with_glyph_thicken`.
+    pub thicken: GlyphThicken,
+    /// As `Window::with_glyph_contrast`.
+    pub contrast: f32,
+    /// As `Window::with_glyph_subpixel`.
+    pub subpixel: bool,
+}
+
 /// HERDR: how macOS font smoothing thickens monochrome glyphs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlyphThicken {
