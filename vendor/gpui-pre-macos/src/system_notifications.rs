@@ -12,6 +12,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 use block2::RcBlock;
@@ -19,17 +21,20 @@ use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, Task,
+    SystemNotificationAction, SystemNotificationResponse, SystemNotificationSound, Task,
 };
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString};
+use objc2_foundation::{
+    NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString, NSURL,
+};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-    UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-    UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
-    UNNotificationRequest, UNNotificationResponse, UNUserNotificationCenter,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNNotificationAction, UNNotificationActionOptions, UNNotificationAttachment,
+    UNNotificationCategory, UNNotificationCategoryOptions, UNNotificationDefaultActionIdentifier,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
     UNUserNotificationCenterDelegate,
 };
 
@@ -39,11 +44,20 @@ type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationRespon
 pub(crate) enum NotificationCommand {
     Show(SystemNotification),
     Dismiss(SharedString),
+    /// HERDR: reads the authorization status into `allowed`.
+    RefreshAllowed,
 }
+
+// HERDR: the authorization status last read, shared with the worker.
+const ALLOWED_UNKNOWN: u8 = 0;
+const ALLOWED_YES: u8 = 1;
+const ALLOWED_NO: u8 = 2;
 
 pub(crate) struct SystemNotificationState {
     initialized: bool,
     commands: Option<Sender<(NotificationCommand, oneshot::Sender<()>)>>,
+    /// HERDR: `ALLOWED_*`, written by the worker's completion handlers.
+    allowed: Arc<AtomicU8>,
     callback: ResponseCallback,
     /// The center's `delegate` property is weak; keeping the delegate retained
     /// here keeps response handling alive for the app's lifetime.
@@ -56,6 +70,7 @@ impl SystemNotificationState {
         Self {
             initialized: false,
             commands: None,
+            allowed: Arc::new(AtomicU8::new(ALLOWED_UNKNOWN)),
             callback: Rc::new(RefCell::new(None)),
             _delegate: None,
             _response_task: None,
@@ -84,6 +99,25 @@ impl SystemNotificationState {
                 );
             }
         })
+    }
+
+    /// HERDR: `Some(false)` without an app bundle or once authorization is
+    /// denied; not determined counts as allowed, as posting asks. Returns the
+    /// status last read and queues a fresh read for next time, as the person
+    /// may change it any time.
+    pub(crate) fn allowed(&mut self, executor: &ForegroundExecutor) -> Option<bool> {
+        self.initialize(executor);
+        let Some(commands) = &self.commands else {
+            return Some(false);
+        };
+        let known = match self.allowed.load(Ordering::Relaxed) {
+            ALLOWED_YES => Some(true),
+            ALLOWED_NO => Some(false),
+            _ => None,
+        };
+        let (completed, _completion) = oneshot::channel();
+        _ = commands.send((NotificationCommand::RefreshAllowed, completed));
+        known
     }
 
     pub(crate) fn on_response(
@@ -122,14 +156,20 @@ impl SystemNotificationState {
         self._delegate = Some(delegate);
 
         let (commands, pending_commands) = channel::<(NotificationCommand, oneshot::Sender<()>)>();
+        let allowed = self.allowed.clone();
         let worker = std::thread::Builder::new()
             .name("system-notifications".into())
             .spawn(move || {
-                let mut center = autoreleasepool(|_| NotificationCenter::new());
+                let mut center = autoreleasepool(|_| {
+                    let center = NotificationCenter::new(allowed);
+                    center.refresh_allowed();
+                    center
+                });
                 for (command, completed) in pending_commands {
                     autoreleasepool(|_| match command {
                         NotificationCommand::Show(notification) => center.show(notification),
                         NotificationCommand::Dismiss(tag) => center.dismiss(&tag),
+                        NotificationCommand::RefreshAllowed => center.refresh_allowed(),
                     });
                     // The caller may stop waiting without cancelling the operation.
                     _ = completed.send(());
@@ -167,15 +207,36 @@ struct NotificationCenter {
     categories:
         HashMap<Vec<SystemNotificationAction>, (SharedString, Retained<UNNotificationCategory>)>,
     authorization_requested: bool,
+    /// HERDR: see `SystemNotificationState::allowed`.
+    allowed: Arc<AtomicU8>,
 }
 
 impl NotificationCenter {
-    fn new() -> Self {
+    fn new(allowed: Arc<AtomicU8>) -> Self {
         Self {
             center: UNUserNotificationCenter::currentNotificationCenter(),
             categories: HashMap::new(),
             authorization_requested: false,
+            allowed,
         }
+    }
+
+    // HERDR: denied is the only status that stops a posted notification.
+    fn refresh_allowed(&self) {
+        let allowed = self.allowed.clone();
+        let completion = RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
+            // SAFETY: the center passes a valid settings object for the
+            // duration of the callback.
+            let status = unsafe { settings.as_ref() }.authorizationStatus();
+            let value = if status == UNAuthorizationStatus::Denied {
+                ALLOWED_NO
+            } else {
+                ALLOWED_YES
+            };
+            allowed.store(value, Ordering::Relaxed);
+        });
+        self.center
+            .getNotificationSettingsWithCompletionHandler(&completion);
     }
 
     fn request_authorization(&mut self) {
@@ -183,7 +244,12 @@ impl NotificationCenter {
             return;
         }
         self.authorization_requested = true;
-        let completion = RcBlock::new(|granted: Bool, error: *mut NSError| {
+        let allowed = self.allowed.clone();
+        let completion = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            allowed.store(
+                if granted.as_bool() { ALLOWED_YES } else { ALLOWED_NO },
+                Ordering::Relaxed,
+            );
             // SAFETY: when non-null, `error` is a valid `NSError` for the
             // duration of the callback.
             if let Some(error) = unsafe { error.as_ref() } {
@@ -197,7 +263,11 @@ impl NotificationCenter {
         });
         self.center
             .requestAuthorizationWithOptions_completionHandler(
-                UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
+                // HERDR: without Badge, macOS hides the Dock badge that mods
+                // set with setBadge.
+                UNAuthorizationOptions::Alert
+                    | UNAuthorizationOptions::Sound
+                    | UNAuthorizationOptions::Badge,
                 &completion,
             );
     }
@@ -208,6 +278,24 @@ impl NotificationCenter {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&notification.title));
         content.setBody(&NSString::from_str(&notification.body));
+        // HERDR: subtitle, sound (without one the notification is silent) and image.
+        if !notification.subtitle.is_empty() {
+            content.setSubtitle(&NSString::from_str(&notification.subtitle));
+        }
+        match &notification.sound {
+            SystemNotificationSound::Silent => {}
+            SystemNotificationSound::Default => {
+                content.setSound(Some(&UNNotificationSound::defaultSound()));
+            }
+            SystemNotificationSound::Named(name) => {
+                content.setSound(Some(&UNNotificationSound::soundNamed(&NSString::from_str(
+                    name,
+                ))));
+            }
+        }
+        if let Some(image) = notification.image.as_deref().and_then(attachment) {
+            content.setAttachments(&NSArray::from_retained_slice(&[image]));
+        }
         if !notification.actions.is_empty() {
             let category_identifier = self.register_category(&notification.actions);
             content.setCategoryIdentifier(&NSString::from_str(&category_identifier));
@@ -283,6 +371,30 @@ impl NotificationCenter {
     }
 }
 
+/// HERDR: an image file as an attachment. The notification center moves the
+/// file into its own store once the request is added.
+fn attachment(path: &std::path::Path) -> Option<Retained<UNNotificationAttachment>> {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+    // SAFETY: no options dictionary is passed.
+    match unsafe {
+        UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+            &NSString::from_str("image"),
+            &url,
+            None,
+        )
+    } {
+        Ok(attachment) => Some(attachment),
+        Err(error) => {
+            log::warn!(
+                "system notification image {} not attached: {}",
+                path.display(),
+                error.localizedDescription()
+            );
+            None
+        }
+    }
+}
+
 struct DelegateIvars {
     sender: mpsc::UnboundedSender<SystemNotificationResponse>,
 }
@@ -338,8 +450,10 @@ define_class!(
             completion_handler: &block2::DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
             completion_handler
+                // HERDR: Sound, so a frontmost app's notification plays its sound.
                 .call((UNNotificationPresentationOptions::Banner
-                    | UNNotificationPresentationOptions::List,));
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound,));
         }
     }
 );
@@ -357,6 +471,31 @@ mod tests {
     use super::*;
     use futures::FutureExt as _;
 
+    // HERDR: `allowed` answers from the last read and queues a fresh one.
+    #[gpui::test]
+    fn test_notifications_allowed_reports_the_last_status_read(cx: &mut gpui::TestAppContext) {
+        let mut unbundled = SystemNotificationState {
+            initialized: true,
+            ..SystemNotificationState::new()
+        };
+        assert_eq!(unbundled.allowed(&cx.foreground_executor), Some(false));
+
+        let (sender, receiver) = channel();
+        let mut state = SystemNotificationState {
+            initialized: true,
+            commands: Some(sender),
+            ..SystemNotificationState::new()
+        };
+        assert_eq!(state.allowed(&cx.foreground_executor), None);
+        state.allowed.store(ALLOWED_NO, Ordering::Relaxed);
+        assert_eq!(state.allowed(&cx.foreground_executor), Some(false));
+        state.allowed.store(ALLOWED_YES, Ordering::Relaxed);
+        assert_eq!(state.allowed(&cx.foreground_executor), Some(true));
+        let commands: Vec<_> = receiver.try_iter().map(|(command, _)| command).collect();
+        let refresh = || NotificationCommand::RefreshAllowed;
+        assert_eq!(commands, vec![refresh(), refresh(), refresh()]);
+    }
+
     #[gpui::test]
     async fn test_notification_commands_do_not_wait_for_the_service(cx: &mut gpui::TestAppContext) {
         let (sender, receiver) = channel();
@@ -370,6 +509,7 @@ mod tests {
             title: "Finished".into(),
             body: "Ready for input".into(),
             actions: vec![],
+            ..Default::default()
         };
 
         // No service consumes commands until after every UI call has returned.

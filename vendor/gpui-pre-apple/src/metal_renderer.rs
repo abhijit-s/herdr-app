@@ -9,6 +9,8 @@ use gpui::{
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::kCGColorSpaceSRGB;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
@@ -190,6 +192,21 @@ impl MetalRenderer {
                 layer.setColorspace(Some(&display_p3_color_space));
             } else {
                 log::error!("unable to create the Display P3 color space");
+            }
+        } else {
+            // HERDR: GPUI's colors are sRGB, but an untagged layer's bytes reach
+            // the display without color matching, so saturated colors draw off
+            // on a wide-gamut display. Tagged as sRGB, the compositor converts
+            // them. iOS layers gained `colorspace` only in iOS 16.
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: The constant is extern, from Core Graphics
+                let srgb_name = unsafe { kCGColorSpaceSRGB };
+                if let Some(srgb_color_space) = CGColorSpace::with_name(Some(srgb_name)) {
+                    layer.setColorspace(Some(&srgb_color_space));
+                } else {
+                    log::error!("unable to create the sRGB color space");
+                }
             }
         }
         // Support direct-to-display rendering if the window is not transparent

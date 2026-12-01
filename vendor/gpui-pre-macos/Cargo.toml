@@ -190,6 +190,8 @@ version = "0.3.2"
 features = [
     "CGDirectDisplay",
     "CGColor",
+    # HERDR: `window_layers_are_tagged_srgb` reads the layer's color space name.
+    "CGColorSpace",
     "objc2",
 ]
 default-features = false
@@ -270,10 +272,14 @@ features = [
     "block2",
     "UNNotification",
     "UNNotificationAction",
+    # HERDR: notification image, authorization status and sound.
+    "UNNotificationAttachment",
     "UNNotificationCategory",
     "UNNotificationContent",
     "UNNotificationRequest",
     "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationSound",
     "UNNotificationTrigger",
     "UNUserNotificationCenter",
 ]

@@ -891,11 +891,8 @@ impl MacWindowState {
 
     // HERDR: from zed #67486 (resume CADisplayLink instead of rebuilding CAMetalDisplayLink).
     fn start_display_link(&mut self) {
-        if !self
-            .native_window()
-            .occlusionState()
-            .contains(NSWindowOcclusionState::Visible)
-        {
+        // HERDR: `presented` honours the bench's draw-occluded switch.
+        if !presented(self.native_window()) {
             self.stop_display_link();
             return;
         }
@@ -3307,12 +3304,26 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     }
 }
 
+/// HERDR: whether AppKit presents the window: its occlusion state, unless
+/// `HERDR_BENCH_DRAW_OCCLUDED=1` was set at launch. That benchmark-only switch
+/// treats every window as presented (display link running, `Visible`), so
+/// `scripts/bench.py` measures drawing for windows that open behind others.
+fn presented(native_window: &NSWindow) -> bool {
+    static DRAW_OCCLUDED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        draws_occluded(std::env::var_os("HERDR_BENCH_DRAW_OCCLUDED").as_deref())
+    });
+    *DRAW_OCCLUDED
+        || native_window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+}
+
+fn draws_occluded(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 fn visibility(state: &MacWindowState) -> WindowVisibility {
-    let is_visible = state
-        .native_window()
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible);
-    if is_visible {
+    if presented(state.native_window()) {
         WindowVisibility::Visible
     } else {
         WindowVisibility::Hidden
@@ -3354,11 +3365,8 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if lock
-        .native_window()
-        .occlusionState()
-        .contains(NSWindowOcclusionState::Visible)
-    {
+    // HERDR: `presented` honours the bench's draw-occluded switch.
+    if presented(lock.native_window()) {
         lock.move_traffic_light();
         lock.start_display_link();
     } else {
@@ -4469,6 +4477,38 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // HERDR: window layers are tagged sRGB unless the window asks for Display P3.
+    #[test]
+    fn window_layers_are_tagged_srgb() {
+        use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB};
+        // SAFETY: The constants are extern, from Core Graphics
+        let names = unsafe { [(false, kCGColorSpaceSRGB), (true, kCGColorSpaceDisplayP3)] };
+        for (use_display_p3, expected) in names {
+            let renderer = renderer::new_renderer(renderer::Context::default(), false, use_display_p3)
+                .expect("a Metal device");
+            let space = renderer
+                .layer()
+                .expect("a window renderer owns its layer")
+                .colorspace()
+                .expect("the layer has a color space");
+            let name = CGColorSpace::name(Some(&space));
+            assert_eq!(name.as_deref(), Some(expected), "use_display_p3: {use_display_p3}");
+        }
+    }
+
+    // HERDR: the bench's draw-occluded switch.
+    #[test]
+    fn occluded_windows_stop_drawing_unless_the_bench_switch_is_exactly_1() {
+        assert!(!draws_occluded(None), "unset: occlusion decides, as upstream");
+        for off in ["", "0", "true", "yes", " 1"] {
+            assert!(
+                !draws_occluded(Some(std::ffi::OsStr::new(off))),
+                "{off:?} must not switch it on"
+            );
+        }
+        assert!(draws_occluded(Some(std::ffi::OsStr::new("1"))));
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

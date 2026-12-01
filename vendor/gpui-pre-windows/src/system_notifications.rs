@@ -164,7 +164,12 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     let binding = document.CreateElement(h!("binding"))?;
     binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
     visual.AppendChild(&binding)?;
-    for text in [&notification.title, &notification.body] {
+    // HERDR: a subtitle, when there is one, is the line between title and body.
+    let subtitle = Some(&notification.subtitle).filter(|subtitle| !subtitle.is_empty());
+    for text in [Some(&notification.title), subtitle, Some(&notification.body)]
+        .into_iter()
+        .flatten()
+    {
         let element = document.CreateElement(h!("text"))?;
         element.SetInnerText(&text.as_ref().into())?;
         binding.AppendChild(&element)?;
