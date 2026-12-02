@@ -1122,7 +1122,7 @@ fn materialize_component(
         | Component::Combobox(_)
         | Component::DatePicker(..) => materialize_overlay_component(runtime, component, parts),
         Component::Svg(_) | Component::Image(_) | Component::Path { .. } => {
-            materialize_media_component(node, id, component, inherited, parts, window, cx)
+            materialize_media_component(node, id, component, inherited, parts)
         }
         Component::Accordion(_)
         | Component::AccordionItem
@@ -1746,8 +1746,6 @@ fn materialize_media_component(
     component: Component,
     inherited: gpui::Hsla,
     parts: Box<MaterializeParts>,
-    window: &mut Window,
-    cx: &mut App,
 ) -> AnyElement {
     let MaterializeParts {
         refinement,
