@@ -2,7 +2,7 @@
 //!
 //! This replaces the macOS-only `HeadlessMetalAppContext` with a platform-neutral
 //! implementation backed by `TestPlatform`. Tests supply a real `PlatformTextSystem`
-//! (e.g. `DirectWriteTextSystem` on Windows, `MacTextSystem` on macOS) to get
+//! (e.g. `DirectWriteTextSystem` on Windows, `AppleTextSystem` on macOS) to get
 //! accurate glyph measurements while keeping everything else deterministic.
 //!
 //! Optionally, a renderer factory can be provided to enable real GPU rendering
@@ -13,7 +13,7 @@ use crate::{
     Context, Entity, EntityId, ForegroundExecutor, Global, Pixels, PlatformHeadlessRenderer,
     PlatformTextSystem, Render, Reservation, Size, Task, TestDispatcher, TestPlatform, TextSystem,
     Window, WindowBounds, WindowHandle, WindowOptions,
-    app::{GpuiBorrow, GpuiMode},
+    app::{GpuiBorrow, GpuiMode, test_context::test_window},
 };
 use anyhow::Result;
 use image::RgbaImage;
@@ -130,6 +130,15 @@ impl HeadlessAppContext {
         self.dispatcher.run_until_parked();
     }
 
+    /// Simulates the window moving to a display with a different scale factor.
+    pub fn simulate_window_scale_factor_change(
+        &mut self,
+        window: AnyWindowHandle,
+        scale_factor: f32,
+    ) {
+        test_window(&self.app, window).simulate_scale_factor_change(scale_factor);
+    }
+
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
         self.dispatcher.advance_clock(duration);
@@ -159,20 +168,6 @@ impl HeadlessAppContext {
     ) -> Result<R> {
         let mut app = self.app.borrow_mut();
         app.update_window(window, f)
-    }
-
-    /// HERDR: simulates the window moving to a display at `scale_factor`.
-    pub fn simulate_scale_factor_change(&mut self, window: AnyWindowHandle, scale_factor: f32) {
-        let test_window = self
-            .app
-            .borrow_mut()
-            .windows
-            .get_mut(window.id)
-            .and_then(|window| window.as_deref_mut())
-            .and_then(|window| window.platform_window.as_test().cloned());
-        if let Some(mut test_window) = test_window {
-            test_window.simulate_scale_factor_change(scale_factor);
-        }
     }
 
     /// Captures a screenshot from a window.

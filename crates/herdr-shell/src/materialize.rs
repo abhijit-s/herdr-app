@@ -1769,8 +1769,10 @@ fn materialize_media_component(
             image.style().text.color = Some(inherited);
             // HERDR: `spin`. GPUI turns the drawn sprite at each present, so a
             // step draws nothing again: not the view, nor the window above it.
+            // About 10 steps a second, and a small spinner looks the same.
             if let Some(period) = behavior.spin {
-                image = image.spinning(period);
+                let turn = gpui::TimedTransformation::rotation(period, gpui::Transformation::default());
+                image = image.with_timed_transformation(turn.with_max_fps(10.));
             }
             image.into_any_element()
         }
@@ -2276,7 +2278,7 @@ where
         if let Some(callback) = behavior.on_scroll_wheel {
             let runtime = Rc::downgrade(runtime);
             let bounds = Rc::clone(&bounds);
-            element = element.on_scroll_wheel(move |event, window, cx| {
+            element = element.on_scroll(move |event, window, cx| {
                 let Some(runtime) = runtime.upgrade() else {
                     return;
                 };
@@ -2737,11 +2739,6 @@ struct SizeObserver {
     application: Option<u64>,
     callback: CallbackId,
     runtime: Weak<ShellRuntime>,
-}
-
-impl IntoElement for SizeObserver {
-    type Element = Self;
-    fn into_element(self) -> Self { self }
 }
 
 impl gpui::Element for SizeObserver {
@@ -3257,10 +3254,10 @@ struct Loop {
     easing: String,
 }
 
-/// One clock for every view, GPUI's spinners' too, so loops in different mods
-/// keep in step.
+/// One clock for every view, so loops in different mods keep in step.
 fn loop_clock_ms() -> f64 {
-    gpui::spin_clock_ms()
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }
 
 thread_local! {
@@ -3334,9 +3331,10 @@ fn apply_loops(behavior: &Behavior, refinement: &mut StyleRefinement, window: &W
 
 /// HERDR: `frames(list, ms)`'s text: every frame shaped once, stacked and
 /// centred in the widest one's box, each painted as one frame of a GPUI
-/// frame cycle, so a present shows the one the shared clock is on and a step
-/// draws nothing, as `spin` does. At most 255 frames, `ms` 16 to 65535. Only
-/// glyphs take turns: an underline or background paints under every frame.
+/// sprite animation ([`frame`]), so a present shows the one the shared clock
+/// is on and a step draws nothing, as `spin` does. At most 255 frames, `ms` 16
+/// to 65535. Only glyphs take turns: an underline or background paints under
+/// every frame.
 struct FramesText {
     frames: Vec<SharedString>,
     period_ms: u16,
@@ -3349,12 +3347,15 @@ impl FramesText {
     }
 }
 
-impl IntoElement for FramesText {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
+/// Frame `index` of `count`, each shown for `period_ms`: fully opaque during
+/// its slot of the cycle and invisible otherwise, presented once a slot.
+fn frame(index: u32, count: u32, period_ms: u16) -> gpui::TimedTransformation {
+    let slot = Duration::from_millis(u64::from(period_ms.max(1)));
+    gpui::TimedTransformation::new(slot * count)
+        .from(gpui::Transformation::alpha(0.))
+        .to(gpui::Transformation::alpha(1.))
+        .with_alpha_easing(gpui::Easing::Frame { index, count })
+        .with_max_fps(1000. / f32::from(period_ms.max(1)))
 }
 
 impl gpui::Element for FramesText {
@@ -3417,7 +3418,7 @@ impl gpui::Element for FramesText {
             let mut paint = |window: &mut Window| line.paint(origin, *line_height, gpui::TextAlign::Left, None, window, cx);
             // One frame never changes: drawn plainly, it doesn't keep the window presenting.
             let painted = if count > 1 {
-                window.with_frame_cycle(gpui::FrameCycle { index: index as u8, count, period_ms: self.period_ms }, paint)
+                window.with_sprite_animation(frame(index as u32, u32::from(count), self.period_ms), paint)
             } else {
                 paint(window)
             };

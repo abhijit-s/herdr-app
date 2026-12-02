@@ -383,6 +383,7 @@ fn params(id: gpui::FontId, glyph: &gpui::ShapedGlyph) -> RenderGlyphParams {
         is_emoji: glyph.is_emoji,
         subpixel_rendering: false,
         dilation: 0,
+        thicken: gpui::GlyphThicken::Auto,
         foreground: [0, 0, 0, 255],
     }
 }

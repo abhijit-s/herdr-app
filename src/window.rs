@@ -1638,7 +1638,7 @@ impl AppWindow {
         }
         let k_time = mtime(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
-            match crate::keys::load() {
+            match crate::keys::load(cx) {
                 Ok(bindings) => {
                     crate::keys::install(bindings, cx);
                     let _ = std::fs::remove_file(file("keys.error"));
@@ -7297,7 +7297,7 @@ impl AppWindow {
                 .when(!fit_toast, |d| d.flex())
                 .occlude()
                 // The dialog may sit between a card and the stack's scroll area.
-                .when(o.kind == OverlayKind::Toast, |d| d.on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+                .when(o.kind == OverlayKind::Toast, |d| d.on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                     let delta = event.delta.pixel_delta(window.line_height());
                     let dy = if delta.y.is_zero() { delta.x } else { delta.y };
                     let scroll = &this.toast_scroll;
@@ -7409,7 +7409,7 @@ impl AppWindow {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.toast_scroll)
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .flex()
                 .flex_col()
                 .gap(gap)
@@ -7487,11 +7487,6 @@ impl OverlaySlot {
             None => draw(window),
         });
     }
-}
-
-impl IntoElement for OverlaySlot {
-    type Element = Self;
-    fn into_element(self) -> Self { self }
 }
 
 impl Element for OverlaySlot {
@@ -8376,8 +8371,8 @@ impl Render for AppWindow {
             && !window.view_dirty(lower)
             && !window.view_dirty(upper);
         if !trail_only {
-            window.redraw_view(lower);
-            window.redraw_view(upper);
+            window.refresh_view_in_prepaint(lower);
+            window.refresh_view_in_prepaint(upper);
         }
         let tree = AnyView::from(self.lower.clone())
             .cached(StyleRefinement::default().size_full())
@@ -11537,7 +11532,7 @@ export default class Recent extends View {
     /// the rows it reaches without rendering the page again.
     #[gpui::test]
     fn theme_grid(cx: &mut gpui::TestAppContext) {
-        use gpui::{ScrollDelta, ScrollWheelEvent};
+        use gpui::{ScrollDelta, ScrollEvent};
         use serde_json::json;
         if !running_alone("theme_grid") {
             return;
@@ -11567,7 +11562,7 @@ export default class Recent extends View {
         let at = cx.debug_bounds("st-t-grid-100").unwrap().center();
         let before = renders(cx);
         for _ in 0..4 {
-            cx.simulate_event(ScrollWheelEvent { position: at, delta: ScrollDelta::Pixels(point(px(0.), px(250.))), ..Default::default() });
+            cx.simulate_event(ScrollEvent { position: at, delta: ScrollDelta::Pixels(point(px(0.), px(250.))), ..Default::default() });
             cx.run_until_parked();
         }
         let (scrolled, scroll_renders) = (laid_out(cx), renders(cx) - before);
@@ -15718,7 +15713,7 @@ export default class Keeper extends View {
         cx.simulate_mouse_down(from, MouseButton::Left, none);
         cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
         cx.simulate_mouse_up(to, MouseButton::Left, none);
-        cx.simulate_event(gpui::ScrollWheelEvent { position: to, delta: gpui::ScrollDelta::Lines(point(0., 3.)), ..Default::default() });
+        cx.simulate_event(gpui::ScrollEvent { position: to, delta: gpui::ScrollDelta::Lines(point(0., 3.)), ..Default::default() });
         wait(cx, 100);
         let drawing = |cx: &mut gpui::VisualTestContext| term.update(cx, |t, _| t.drawing());
         let (shown, released) = drawing(cx);
@@ -16319,17 +16314,20 @@ export default class Probe extends View {
             cx.executor().advance_clock(Duration::from_millis(500));
             cx.run_until_parked();
         };
-        // The quads of this veil, and whether each is above every other primitive.
+        // The quads of this veil, and whether each is drawn above every other
+        // primitive: the last quad, with nothing ordered after it (shadows and
+        // quads may share its order, and draw before it).
         let veils = |veil: super::Hsla, cx: &mut gpui::VisualTestContext| {
             cx.update(|window, _| {
                 let viewport = window.viewport_size().scale(window.scale_factor());
                 let orders = window.painted_orders();
-                window.painted_quads().into_iter()
-                    .filter(|q| q.background == gpui::Background::from(veil))
-                    .map(|q| {
+                let quads = window.painted_quads();
+                quads.iter().enumerate()
+                    .filter(|(_, q)| q.background == gpui::Background::from(veil))
+                    .map(|(i, q)| {
                         assert_eq!(q.bounds.origin, gpui::Point::default(), "the veil starts at the window's corner");
                         assert_eq!(q.bounds.size, viewport, "the veil covers the window");
-                        orders.iter().filter(|o| **o >= q.order).count() == 1
+                        i + 1 == quads.len() && orders.iter().all(|o| *o <= q.order)
                     })
                     .collect::<Vec<_>>()
             })
@@ -16385,11 +16383,11 @@ export default class Probe extends View {
         cx.run_until_parked();
         window.update(cx, |_, window, _| {
             let quads = window.painted_quads();
-            let top = quads.iter().max_by_key(|q| q.order).unwrap();
-            assert_eq!(top.background, gpui::Background::from(gpui::hsla(0.0, 0.0, 0.0, 0.25)));
-            assert_eq!(window.painted_orders().iter().filter(|o| **o >= top.order).count(), 1);
-            let blue = quads.iter().find(|q| q.background == gpui::Background::from(gpui::blue())).expect("the deferred draw is painted");
-            assert!(blue.order < top.order);
+            let top = quads.last().unwrap();
+            assert_eq!(top.background, gpui::Background::from(gpui::hsla(0.0, 0.0, 0.0, 0.25)), "the veil is the last quad drawn");
+            assert!(window.painted_orders().iter().all(|o| *o <= top.order), "nothing is ordered above the veil");
+            let blue = quads.iter().position(|q| q.background == gpui::Background::from(gpui::blue())).expect("the deferred draw is painted");
+            assert!(blue + 1 < quads.len() && quads[blue].order <= top.order, "the deferred draw is under the veil");
         }).unwrap();
     }
 
@@ -17269,25 +17267,31 @@ export default class Probe extends View {
                 window.painted_quads()
             })
         };
-        let covers = |cx: &mut gpui::VisualTestContext, color| {
-            let mut masks = painted(cx).iter()
-                .filter(|quad| quad.border_color == super::c(color))
-                .map(|quad| quad.content_mask.bounds)
-                .collect::<Vec<_>>();
+        let corner_masks = |quads: &[gpui::Quad], color, rounded| {
+            let mut groups: Vec<(gpui::Bounds<gpui::ScaledPixels>, gpui::Bounds<gpui::ScaledPixels>)> = Vec::new();
+            for quad in quads {
+                if quad.border_color != color || (rounded && quad.corner_radii == Default::default()) {
+                    continue;
+                }
+                if let Some((_, mask)) = groups.iter_mut().find(|(bounds, _)| *bounds == quad.bounds) {
+                    *mask = mask.union(&quad.content_mask.bounds);
+                } else {
+                    groups.push((quad.bounds, quad.content_mask.bounds));
+                }
+            }
+            let mut masks = groups.into_iter().map(|(_, mask)| mask).collect::<Vec<_>>();
             masks.sort_by(|a, b| {
                 a.origin.y.0.total_cmp(&b.origin.y.0)
                     .then_with(|| a.origin.x.0.total_cmp(&b.origin.x.0))
             });
             masks
         };
+        let covers = |cx: &mut gpui::VisualTestContext, color| corner_masks(&painted(cx), super::c(color), false);
         let corners_with_border_arcs = |cx: &mut gpui::VisualTestContext| {
             let quads = painted(cx);
-            quads.iter().filter(|cover| {
-                cover.border_color == super::c(desk) && quads.iter().any(|line| {
-                    line.border_color == super::c(border)
-                        && line.corner_radii != Default::default()
-                        && cover.content_mask.bounds.intersect(&line.content_mask.bounds) == line.content_mask.bounds
-                })
+            let arcs = corner_masks(&quads, super::c(border), true);
+            corner_masks(&quads, super::c(desk), false).iter().filter(|cover| {
+                arcs.iter().any(|line| cover.intersect(line) == *line)
             }).count()
         };
         assert!(covers(cx, desk).is_empty(), "no tab");
@@ -17538,7 +17542,7 @@ export default class Fixture extends View {
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(-120.0))),
             ..Default::default()
@@ -17781,7 +17785,7 @@ export default class Probe extends View { render() { return div().child("probe")
             assert_eq!(mounted.len(), 3, "block, float and popup: {mounted:?}");
         });
         for (section, kind, value) in [("mod:zz-probe.off", "mod", name), ("layout:my.copy", "layout", "my.copy")] {
-            let bindings = crate::keys::parse(&json!({ (section): { "f6": "app.help" }, "global": { "f7": "app.help" } }).to_string()).unwrap();
+            let bindings = cx.read(|app| crate::keys::parse(&json!({ (section): { "f6": "app.help" }, "global": { "f7": "app.help" } }).to_string(), app)).unwrap();
             assert_eq!(bindings.len(), 2);
             use gpui::KeyBindingContextPredicate::{Descendant, Equal, Identifier};
             let equal = Equal(kind.into(), value.into());

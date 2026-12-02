@@ -1410,7 +1410,7 @@ impl TerminalView {
         false
     }
 
-    fn scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let mut g = self.grid.borrow_mut();
         let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows, crate::settings::get().terminal_scroll_speed);
@@ -2088,7 +2088,14 @@ fn paste_image_fallback(vt: &mut vt::Vt, text: Option<&str>) -> Option<Vec<u8>> 
 
 fn synthetic_key(keys: &str) -> Result<KeyDownEvent, String> {
     let invalid = || format!("unknown terminal key {keys:?}; use one key in keys.json syntax");
-    let mut keystroke = Keystroke::parse(keys).map_err(|_| invalid())?;
+    let os = if cfg!(target_os = "macos") {
+        gpui::OperatingSystem::Mac
+    } else if cfg!(target_os = "windows") {
+        gpui::OperatingSystem::Windows
+    } else {
+        gpui::OperatingSystem::Linux
+    };
+    let mut keystroke = Keystroke::parse_with_os(keys, os).map_err(|_| invalid())?;
     let (key, shifted, base) = map_key(&keystroke.key).ok_or_else(invalid)?;
     if key == GHOSTTY_KEY_UNIDENTIFIED || keystroke.key_char.is_some() {
         return Err(invalid());
@@ -3525,7 +3532,7 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::key_down))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.dropped(paths.paths().to_vec(), cx)))
             .on_drop(cx.listener(Self::dropped_from_mod))
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
             .when(self.link.is_some(), |d| d.cursor_pointer())
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
@@ -4673,7 +4680,7 @@ mod tests {
         }
 
         cx.update(gpui_base::init);
-        let bindings = crate::keys::parse(crate::keys::DEFAULTS).expect("shipped keys parse");
+        let bindings = cx.read(|app| crate::keys::parse(crate::keys::DEFAULTS, app)).expect("shipped keys parse");
         cx.update(|app| crate::keys::install(bindings, app));
         let (root, cx) = cx.add_window_view(|_, cx| {
             Root(cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)))
@@ -4943,7 +4950,7 @@ mod tests {
         }
 
         cx.update(gpui_base::init);
-        let bindings = crate::keys::parse(crate::keys::DEFAULTS).expect("shipped keys parse");
+        let bindings = cx.read(|app| crate::keys::parse(crate::keys::DEFAULTS, app)).expect("shipped keys parse");
         cx.update(|app| crate::keys::install(bindings, app));
         let (root, cx) = cx.add_window_view(|_, cx| {
             Root(cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)))
@@ -5259,7 +5266,7 @@ mod tests {
         }
 
         let mut cx = gpui::HeadlessAppContext::with_platform(
-            Arc::new(gpui_macos::MacTextSystem::new()),
+            Arc::new(gpui_apple::AppleTextSystem::new()),
             Arc::new(()),
             gpui_platform::current_headless_renderer,
         );
@@ -5269,7 +5276,7 @@ mod tests {
         });
         let window = cx.open_window(size(px(300.), px(ROW * 3.0)), |_, cx| cx.new(|_| Rows)).unwrap();
         for (scale, exact, quarter) in [(1.0_f32, -0.1_f32, 0.0_f32), (2.0, -0.2, -0.25)] {
-            cx.simulate_scale_factor_change(window.into(), scale);
+            cx.simulate_window_scale_factor_change(window.into(), scale);
             let image = cx
                 .update_window(window.into(), |_, window, cx| {
                     assert_eq!(window.scale_factor(), scale);
@@ -5479,7 +5486,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn core_text() -> gpui::WindowTextSystem {
         use super::*;
-        let system = Arc::new(TextSystem::new(Arc::new(gpui_macos::MacTextSystem::new())));
+        let system = Arc::new(TextSystem::new(Arc::new(gpui_apple::AppleTextSystem::new())));
         system.add_fonts(crate::settings::BUNDLED_FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()).unwrap();
         WindowTextSystem::new(system)
     }
@@ -5500,7 +5507,7 @@ mod tests {
         let path = std::env::var("HERDR_GRID_DUMP").expect("HERDR_GRID_DUMP=<settings.json>");
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        let platform = Arc::new(gpui_macos::MacTextSystem::new());
+        let platform = Arc::new(gpui_apple::AppleTextSystem::new());
         let system = Arc::new(TextSystem::new(platform.clone()));
         system
             .add_fonts(
@@ -6178,7 +6185,7 @@ mod tests {
     fn macos_fallback_symbols_are_fitted_by_their_ink() {
         use super::*;
         assert!(!crate::sprites::is_sprite("\u{23fa}"), "⏺ draws from the fonts, as in Ghostty");
-        let system = Arc::new(TextSystem::new(Arc::new(gpui_macos::MacTextSystem::new())));
+        let system = Arc::new(TextSystem::new(Arc::new(gpui_apple::AppleTextSystem::new())));
         system.add_fonts(crate::settings::BUNDLED_FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()).unwrap();
         let ts = WindowTextSystem::new(system);
         let original = crate::settings::get();

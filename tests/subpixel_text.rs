@@ -14,6 +14,10 @@
 //! glyphs' summed coverage straight from the rasteriser.
 //! With HERDR_SUBPIXEL_PNG set to a folder, saves the rows there as PNGs,
 //! named with HERDR_SUBPIXEL_PNG_TAG (default "1x").
+//! Exact glyph x: a glyph painted at a phase (`Window::with_glyph_phase`)
+//! lands a whole pixel plus its quarter variant plus the phase to the right,
+//! and both rasterisers move its ink by exactly that shift. At phase 0
+//! `paint_glyph` keeps upstream's quarter-pixel rounding.
 use gpui::{prelude::*, *};
 
 const TERMINAL_TEXT: &str = "fn main() { let ok = x != 0x1f; } // quick brown fox @ 0O lI1";
@@ -299,6 +303,52 @@ fn check_strength_sweep(text_system: &std::sync::Arc<dyn PlatformTextSystem>) {
     }
 }
 
+/// Upstream's quarter-pixel rounding in `paint_glyph`, with its
+/// `round_half_toward_zero`.
+fn upstream_raster_origin(origin: Point<f32>) -> (Point<f32>, Point<u8>) {
+    let round = |v: f32| (v.abs() - 0.5).ceil().copysign(v);
+    let quantized = Point::new(
+        round(origin.x * SUBPIXEL_VARIANTS_X as f32) / SUBPIXEL_VARIANTS_X as f32,
+        round(origin.y * SUBPIXEL_VARIANTS_Y as f32) / SUBPIXEL_VARIANTS_Y as f32,
+    );
+    let variant = Point::new(
+        (quantized.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
+        (quantized.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+    );
+    (quantized.map(f32::trunc), variant)
+}
+
+/// At phase 0 `glyph_raster_origin` is upstream's rounding, bit for bit,
+/// across every eighth of a pixel from -40 to 40 and some odd fractions; at a
+/// phase, an origin a whole pixel plus the phase past zero draws at that whole
+/// pixel, variant 0. `glyph_phase` keeps the phase-0 atlas key for whole moves.
+fn check_raster_origin() {
+    let mut origins: Vec<f32> = (-320..=320).map(|i| i as f32 / 8.).collect();
+    origins.extend([0.1, 0.37, 1.13, 7.6249, 7.6251, -3.3, 12.875_001, 1e-7, -1e-7, -0.0]);
+    for &x in &origins {
+        for &y in &[0.0f32, 10.5, 11.5, -2.5, 13.2] {
+            let origin = point(x, y);
+            let (whole, variant) = glyph_raster_origin(origin, 0.);
+            let (up_whole, up_variant) = upstream_raster_origin(origin);
+            assert_eq!(variant, up_variant, "variant at {origin:?}");
+            assert_eq!((whole.x.to_bits(), whole.y.to_bits()), (up_whole.x.to_bits(), up_whole.y.to_bits()), "origin at {origin:?}");
+        }
+    }
+    for phase in [0.1f32, 0.3, 0.5, 0.9] {
+        for whole in [-3i32, 0, 1, 17, 400] {
+            let (at, variant) = glyph_raster_origin(point(whole as f32 + phase, 0.), phase);
+            assert_eq!((at.x, variant.x), (whole as f32, 0), "phase {phase} at {whole}");
+        }
+    }
+    assert_eq!(glyph_phase(-0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(glyph_phase(0.999_999_94), 0.0);
+    assert_eq!(glyph_phase(3.0), 0.0);
+    assert_eq!(glyph_phase(f32::NAN), 0.0);
+    assert!((glyph_phase(2.25) - 0.25).abs() < 1e-6);
+    assert!((glyph_phase(-0.25) - 0.75).abs() < 1e-6);
+    println!("raster origin: phase 0 matches upstream at {} origins", origins.len() * 5);
+}
+
 /// A glyph rasterised at a phase (`RenderGlyphParams::subpixel_phase`, as the
 /// terminal paints its cells) moves its ink right by the phase, grayscale and
 /// subpixel, thickened and plain, alone and on top of a quarter variant: the
@@ -551,7 +601,7 @@ impl Render for Screen {
 fn time_first_frame(cx: &mut HeadlessAppContext) {
     for subpixel in [false, true] {
         let window = cx.open_window(size(px(1600.), px(760.)), |_, cx| cx.new(|_| Screen { subpixel })).unwrap();
-        cx.simulate_scale_factor_change(window.into(), 1.0);
+        cx.simulate_window_scale_factor_change(window.into(), 1.0);
         let [first, second] = [0, 1].map(|_| {
             cx.update_window(window.into(), |_, window, cx| {
                 window.refresh();
@@ -719,7 +769,7 @@ fn check_shape(cx: &mut HeadlessAppContext) {
     let rows = shape_rows();
     let stems = stem_rows();
     let window = cx.open_window(size(px(WIDTH), px(SHAPE_CELL.1 * (rows.len() + stems.len()) as f32)), |_, cx| cx.new(|_| ShapeScene)).unwrap();
-    cx.simulate_scale_factor_change(window.into(), 1.0);
+    cx.simulate_window_scale_factor_change(window.into(), 1.0);
     let image = cx.update_window(window.into(), |_, window, cx| draw(window, cx)).unwrap();
     save_shape_pngs(&image, &rows);
     let inks: Vec<Vec<Vec<f32>>> = rows.iter().enumerate().map(|(i, &row)| shape_ink(&image, i, row)).collect();
@@ -866,6 +916,7 @@ fn save_shape_pngs(image: &image::RgbaImage, rows: &[ShapeRow]) {
 
 #[cfg(target_os = "macos")]
 fn main() {
+    check_raster_origin();
     let platform_text_system = gpui_platform::current_platform(true).text_system();
     let mut cx = HeadlessAppContext::with_platform(platform_text_system.clone(), std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
     cx.update(add_fonts);
@@ -876,12 +927,12 @@ fn main() {
     let window = cx.open_window(size(px(WIDTH), px(ROW * rows as f32)), |_, cx| cx.new(|_| Scene)).unwrap();
     // Test windows open at 2x.
     cx.update_window(window.into(), |_, window, cx| check_retina(window, cx)).unwrap();
-    cx.simulate_scale_factor_change(window.into(), 1.0);
+    cx.simulate_window_scale_factor_change(window.into(), 1.0);
     cx.update_window(window.into(), |_, window, cx| check(window, cx)).unwrap();
     // Moving back to a 2x display and to 1x again.
-    cx.simulate_scale_factor_change(window.into(), 2.0);
+    cx.simulate_window_scale_factor_change(window.into(), 2.0);
     let at_2x = cx.update_window(window.into(), |_, window, cx| colored(window, cx)).unwrap();
-    cx.simulate_scale_factor_change(window.into(), 1.0);
+    cx.simulate_window_scale_factor_change(window.into(), 1.0);
     let at_1x = cx.update_window(window.into(), |_, window, cx| colored(window, cx)).unwrap();
     println!("moving displays: {at_2x} colored px at 2x, {at_1x} back at 1x");
     assert_eq!(at_2x, 0, "grayscale at 2x");

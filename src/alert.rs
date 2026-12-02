@@ -263,7 +263,7 @@ pub fn show(mut notification: SystemNotification, icon: Option<Source>, cx: &App
 pub fn dismiss(tag: &str, cx: &App) {
     tracing::debug!(tag, "system notification withdrawn");
     WAITING.with(|w| w.borrow_mut().remove(tag));
-    cx.dismiss_system_notification(tag);
+    cx.dismiss_system_notification(tag).detach();
 }
 
 /// `system.notify`: a notification any program posts as Herdr.

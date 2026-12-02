@@ -1902,8 +1902,8 @@ fn duplicate_element_negative_control(cx: &mut TestAppContext) {
     assert!(format!("{error:#}").contains("already added to a parent"), "{error:#}");
 }
 
-#[test]
-fn shipped_layouts_and_keys() {
+#[gpui::test]
+fn shipped_layouts_and_keys(cx: &mut gpui::TestAppContext) {
     let staged = Staged::new();
     let mods: BTreeSet<_> = staged
         .entries()
@@ -1946,7 +1946,7 @@ fn shipped_layouts_and_keys() {
         include_str!("../../defaults/keys.json"),
         include_str!("../../defaults/keys.macos.json"),
     ] {
-        crate::keys::parse(text).unwrap();
+        cx.read(|cx| crate::keys::parse(text, cx)).unwrap();
         let sections: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(text).unwrap();
         for bindings in sections.values() {
             for action in bindings.values() {
@@ -2420,7 +2420,7 @@ fn changes_diff_draws_as_terminal_text() {
         Panel(DescriptionSession::load(runtime, root, policy, window, cx).unwrap())
     });
     let handle: gpui::AnyWindowHandle = window.into();
-    cx.simulate_window_frame_request(handle);
+    handle.update(cx, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
 
     let fonts = text.fonts.lock().unwrap().clone();
     let mut drawn: Vec<_> = text

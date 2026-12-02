@@ -40,6 +40,7 @@ impl SystemNotificationState {
         if let Some(app_name) = app_name {
             builder.appname(app_name);
         }
+        // HERDR: no subtitle line here, so the body starts with it.
         let body = match (notification.subtitle.is_empty(), notification.body.is_empty()) {
             (true, _) => notification.body.to_string(),
             (false, true) => notification.subtitle.to_string(),

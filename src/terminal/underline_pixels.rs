@@ -56,7 +56,7 @@ fn underline_pixels() {
     ));
 
     let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(gpui_macos::MacTextSystem::new()),
+        Arc::new(gpui_apple::AppleTextSystem::new()),
         Arc::new(()),
         gpui_platform::current_headless_renderer,
     );

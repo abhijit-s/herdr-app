@@ -3,7 +3,7 @@
 //! ayu-mirage ANSI colours, background and a neutral, each painted as a
 //! cell-sized quad, read back from the GPU. Headless frames have no layer, so
 //! this guards GPUI's colors before the compositor, not the layer's sRGB tag
-//! (`window_layers_are_tagged_srgb` in gpui-pre-apple covers that).
+//! (`window_layers_are_tagged_srgb` in gpui-pre-macos covers that).
 
 use gpui::{prelude::*, *};
 
@@ -40,7 +40,7 @@ fn main() {
     let mut cx = HeadlessAppContext::with_platform(text_system, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
     let window = cx.open_window(size(px(CELL.0 * COLORS.len() as f32), px(CELL.1)), |_, cx| cx.new(|_| Cells)).unwrap();
     for scale in [2.0, 1.0] {
-        cx.simulate_scale_factor_change(window.into(), scale);
+        cx.simulate_window_scale_factor_change(window.into(), scale);
         let image = cx
             .update_window(window.into(), |_, window, cx| {
                 let _ = window.draw(cx);

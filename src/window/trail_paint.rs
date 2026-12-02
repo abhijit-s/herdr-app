@@ -85,9 +85,9 @@ pub(crate) fn paint_layers(layers: &[Layer], tint: &Tint, window: &mut Window) {
         }
         let mut path = match layer.stroke {
             Some(w) => PathBuilder::stroke(px(w)),
-            None => PathBuilder::fill().with_style(PathStyle::Fill(
-                FillOptions::default().with_fill_rule(FillRule::EvenOdd),
-            )),
+            None => PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+                fill_rule: FillRule::EvenOdd,
+            })),
         };
         path.add_polygon(&layer.outline, !layer.open);
         if let Some(hole) = &layer.hole {
