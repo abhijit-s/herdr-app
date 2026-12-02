@@ -439,7 +439,8 @@ mod tests {
         }
         cx.update(|_| {
             settings::set(settings::Settings {
-                cursor_trail_duration_ms: 50,
+                // Long enough that a slow runner's unoptimised frames still fit several.
+                cursor_trail_duration_ms: 250,
                 ..on(settings::TrailStyle::Sweep, settings::Arrival::Ripple)
             })
         });

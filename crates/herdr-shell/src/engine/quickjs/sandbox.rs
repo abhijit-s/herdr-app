@@ -515,9 +515,23 @@ fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
             Some(ScopePhase::Event | ScopePhase::Task) => budgets.event,
             None => budgets.detached,
         };
+        #[cfg(feature = "render-test-support")]
+        let budget = budget * TEST_BUDGET_SCALE.with(Cell::get);
 
         started.elapsed() > budget
     }
+}
+
+// HERDR: render tests on an unoptimised build (CI's) run a mod several times
+// slower than the budgets assume, so they stretch them for their own thread.
+#[cfg(feature = "render-test-support")]
+thread_local! {
+    static TEST_BUDGET_SCALE: Cell<u32> = const { Cell::new(1) };
+}
+
+#[cfg(feature = "render-test-support")]
+pub(crate) fn scale_budgets_on_this_thread(factor: u32) {
+    TEST_BUDGET_SCALE.with(|scale| scale.set(factor.max(1)));
 }
 
 #[cfg(test)]

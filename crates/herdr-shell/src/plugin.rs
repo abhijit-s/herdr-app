@@ -1254,6 +1254,13 @@ fn load_view_with_policy(
     loaded
 }
 
+/// HERDR: multiplies every script time budget for runtimes used on the calling
+/// thread, for render tests on builds slower than the budgets assume.
+#[cfg(feature = "render-test-support")]
+pub fn scale_script_budgets(factor: u32) {
+    crate::engine::quickjs::sandbox::scale_budgets_on_this_thread(factor);
+}
+
 // HERDR: describe the same loaded JS view repeatedly without native materialization.
 #[cfg(feature = "render-test-support")]
 pub struct DescriptionSession {

@@ -470,6 +470,7 @@ fn check_every_glyph_grows(text_system: &std::sync::Arc<dyn PlatformTextSystem>)
 
 /// CoreText's advances, which lay the line out, match the outlines swash
 /// draws subpixel glyphs from.
+#[cfg(target_os = "macos")]
 fn check_advances(text_system: &std::sync::Arc<dyn PlatformTextSystem>) {
     let bytes: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf");
     let swash_font = swash::FontRef::from_index(bytes, 0).unwrap();
