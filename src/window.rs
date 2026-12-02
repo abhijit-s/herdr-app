@@ -13245,6 +13245,7 @@ export default class Recent extends View {
         }
         if !cfg!(target_os = "macos") {
             let keys = json!({"global": {"ctrl-=": "pane.zoom_text_in", "ctrl--": "pane.zoom_text_out", "ctrl-0": "pane.zoom_text_reset", "ctrl-alt-=": "app.zoom_in", "ctrl-alt-0": "app.zoom_reset"}});
+            std::fs::create_dir_all(crate::mods::app_dir()).unwrap();
             std::fs::write(crate::keys::path(), keys.to_string()).unwrap();
         }
         let app_zoom_in = if cfg!(target_os = "macos") { "cmd-=" } else { "ctrl-alt-=" };
