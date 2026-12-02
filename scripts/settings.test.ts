@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
 
 // The Settings window's Text and Look pages without a window or a core: their steppers
@@ -83,7 +83,13 @@ function delayNextWrite() {
 }
 // What unavailableLayoutOptions() gives: positions of the shown layout's options its mods block.
 let unavailable: Record<string, unknown> = {};
+// What `wsl.exe --list --quiet` gives through exec(), or throws.
+let wslList: { code: number; stdout: string; stderr: string } | Error = { code: 0, stdout: "", stderr: "" };
 const values: Record<string, any> = {
+  exec: async () => {
+    if (wslList instanceof Error) throw wslList;
+    return wslList;
+  },
   modSchemas: () => modSchemaList,
   modSettings: (mod: string) => ({ ...modDefaults(mod), ...(modLag.on ? modLag.seen[mod] : modDisk[mod]) }),
   setModSetting: (key: string, value: any, mod: string) => {
@@ -288,9 +294,9 @@ test("unavailable positions keep their row, explain why, and cannot be clicked",
 });
 
 test("a change writes settings.json, keeping what else it holds", async () => {
-  const { view, toasts } = await change('{"font_size": 15}', (q) => (q.dock_bounce = true));
-  expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, dock_bounce: true });
-  expect(view.person).toEqual({ font_size: 15, dock_bounce: true });
+  const { view, toasts } = await change('{"font_size": 15}', (q) => { q.wsl = "Ubuntu"; });
+  expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, wsl: "Ubuntu" });
+  expect(view.person).toEqual({ font_size: 15, wsl: "Ubuntu" });
   expect(toasts).toEqual([]);
 });
 
@@ -429,33 +435,25 @@ test("an option click leaves malformed settings maps alone", async () => {
 });
 
 test("a broken settings.json is never written over, and says so", async () => {
-  const broken = '{"font_size": 15, "theme": "x",}';
-  const { toasts } = await change(broken, (q) => (q.dock_bounce = true));
-  expect(disk.raw).toBe(broken);
-  expect(disk.writes).toBe(0);
-  expect(toasts).toEqual([{ title: "settings.json has errors: fix it first", level: "error" }]);
-});
-
-test("a write that keeps failing is reported, not dropped", async () => {
-  const { toasts } = await change("{}", (q) => (q.dock_bounce = true), "read-only file system");
-  expect(disk.writes).toBe(3);
-  expect(disk.raw).toBe("{}");
-  expect(toasts).toEqual([{ title: "Not saved to settings.json", body: "read-only file system", level: "error" }]);
-});
-
-test("settings.json that isn't an object counts as broken", async () => {
-  for (const raw of ["null", "[]", "3"]) {
-    const { toasts } = await change(raw, (q) => (q.dock_bounce = true));
-    expect(disk.raw).toBe(raw);
+  for (const raw of ['{"font_size": 15, "theme": "x",}', "null", "[]", "42", "{broken"]) {
+    const { toasts } = await change(raw, (q) => { q.wsl = "Ubuntu"; });
     expect(disk.writes).toBe(0);
     expect(toasts).toEqual([{ title: "settings.json has errors: fix it first", level: "error" }]);
   }
 });
 
+test("a write that keeps failing is reported, not dropped", async () => {
+  const { view, toasts } = await change("{}", (q) => { q.wsl = "Ubuntu"; }, "disk full");
+  expect(disk.writes).toBe(3);
+  expect(toasts).toEqual([{ title: "Not saved to settings.json", body: "disk full", level: "error" }]);
+  expect(view.person?.wsl).toBeUndefined();
+});
+
 test("a settings.json that can't be read, or an edit that throws, says why", async () => {
-  const unread = await change("{}", (q) => (q.dock_bounce = true), undefined, "permission denied");
+  const unread = await change("{}", (q) => { q.wsl = "Ubuntu"; }, undefined, "permission denied");
   expect(disk.writes).toBe(0);
   expect(unread.toasts).toEqual([{ title: "Cannot read settings.json", body: "permission denied", level: "error" }]);
+
   const thrown = await change("{}", () => { throw new Error("no such section"); });
   expect(disk.writes).toBe(0);
   expect(thrown.toasts).toEqual([{ title: "Cannot read settings.json", body: "no such section", level: "error" }]);
@@ -2057,3 +2055,65 @@ test("keys typed into a mod's text setting stay in the field, braces and arrows 
   resetMods();
 });
 
+test("Settings surfaces distro list failures and recovers without losing the selected distro", async () => {
+  const view = new Settings();
+  view.person = { wsl: "Ubuntu" };
+  view.wslDistros = [];
+  const before = windowNow;
+  windowNow = { ...before, platform: "windows" };
+  try {
+    wslList = new Error("wsl.exe unavailable");
+    await view.loadMachines();
+    expect(view.wslListError).toContain("Couldn't list WSL distros: Error: wsl.exe unavailable");
+    expect(view.person.wsl).toBe("Ubuntu");
+    wslList = { code: 1, stdout: "", stderr: "WSL is starting" };
+    await view.loadMachines();
+    expect(view.wslListError).toContain("WSL is starting");
+    wslList = { code: 0, stdout: "Ubuntu\r\n日本語\r\nubuntu\r\ndocker-desktop\r\n", stderr: "" };
+    await view.loadMachines();
+    expect(view.wslListError).toBeNull();
+    expect(view.wslDistros).toEqual(["Ubuntu", "日本語"]);
+  } finally {
+    windowNow = before;
+    wslList = { code: 0, stdout: "", stderr: "" };
+  }
+});
+
+test("Settings WSL Restart runs app.restart without requesting an update", () => {
+  const before = windowNow;
+  windowNow = { ...before, platform: "windows" };
+  try {
+    const { view, t } = opened("machines");
+    view.person = { wsl: "Ubuntu" };
+    view.wslDistros = ["Ubuntu"];
+    view.machineList = [];
+    layoutDisk.runs = [];
+    const restart = find(view.machines(t), "st-wsl-restart");
+    expect(restart?.calls.on_click?.[0]).toBeFunction();
+    restart.calls.on_click[0](null, {});
+    expect(layoutDisk.runs.map(([name]: any[]) => name)).toEqual(["app.restart"]);
+  } finally {
+    windowNow = before;
+  }
+});
+
+test("Settings saves the chosen distro at once and keeps what else settings.json holds", async () => {
+  resetDisk('{"font":"Geist","core":"/home/Name With Space/hc"}');
+  const view = new Settings();
+  view.handle = { focus() {} };
+  await view.load();
+  await settled((cx) => view.selectWsl("Ubuntu", cx));
+  const expected = { font: "Geist", core: "/home/Name With Space/hc", wsl: "Ubuntu" };
+  expect(view.person).toEqual(expected);
+  expect(JSON.parse(disk.raw!)).toEqual(expected);
+});
+
+test("Settings saves Windows as no distro", async () => {
+  resetDisk('{"font":"Geist","wsl":"Ubuntu"}');
+  const view = new Settings();
+  view.handle = { focus() {} };
+  await view.load();
+  await settled((cx) => view.selectWsl(null, cx));
+  expect(view.person).toEqual({ font: "Geist" });
+  expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});

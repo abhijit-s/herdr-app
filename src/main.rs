@@ -60,6 +60,7 @@ mod update_notes;
 mod vt;
 mod win32_keys;
 mod window;
+mod wsl;
 
 use gpui::*;
 
@@ -112,6 +113,18 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
     (!path.starts_with('-') && paths.next().is_none()).then(|| std::path::Path::new(path))
 }
 
+fn prepare_wsl_check() -> Result<(), String> {
+    if !cfg!(windows) || !settings::path().try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    let Ok(person) = settings::load_person() else { return Ok(()) };
+    wsl::init(person.wsl);
+    if let Some(distro) = wsl::active() {
+        // A check runs real mod operations. Never fall back to an unvalidated `hc`.
+        let bin = core_bin::find(person.core.as_deref())?.ok_or_else(|| format!("No guest herdr-core found in WSL ({distro}); install it in Setup before checking mods."))?;
+        core_bin::use_core(bin);
+    }
+    Ok(())
+}
+
 fn main() {
     startup_timing::begin();
     let args: Vec<String> = std::env::args().collect();
@@ -123,6 +136,10 @@ fn main() {
     }
     // `herdr-app check <mod>` / `herdr-app types <mod>`: gpui-shell's own checker, with Herdr's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
+        if args[1] == "check" && let Err(error) = prepare_wsl_check() {
+            eprintln!("herdr-app check: {error}");
+            std::process::exit(1);
+        }
         let problems = args.get(2).filter(|_| args[1] == "check").map(|dir| mods::mod_json_problems(std::path::Path::new(dir))).unwrap_or_default();
         if !problems.is_empty() {
             eprintln!("{}", problems.join("\n"));
@@ -192,10 +209,12 @@ fn main() {
     let fresh = !settings::path().exists();
     // The core people installed; without one, the setup screen installs it.
     let person = settings::load_person();
+    wsl::init(person.as_ref().ok().and_then(|p| p.wsl.clone()));
     let configured = person.as_ref().ok().and_then(|p| p.core.clone());
     let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match core_bin::find(configured.as_deref()) {
-        None => Err(setup::Need::Install),
-        Some(bin) => {
+        Err(error) => Err(setup::Need::Connect(error)),
+        Ok(None) => Err(setup::Need::Install),
+        Ok(Some(bin)) => {
             core_bin::use_core(bin);
             match hc::Core::connect() {
                 // One that can't serve this app gets the screen that fixes it.
