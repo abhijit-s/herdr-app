@@ -16865,7 +16865,8 @@ export default class Probe extends View {
             })
         });
         assert_eq!(ends(cx), (vec![json!("t22")], vec![json!("t22")]), "✕");
-        popup(json!({ "argv": ["tail", "-F", "x"], "hold": true }), cx);
+        // Windows refuses hold (above).
+        popup(json!({ "argv": ["tail", "-F", "x"], "hold": !cfg!(windows) }), cx);
         peek_t5(cx);
         assert!(ends(cx).0.is_empty(), "a link's peek only hides it");
         hide(cx);
