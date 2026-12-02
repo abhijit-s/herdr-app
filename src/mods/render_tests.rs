@@ -586,9 +586,16 @@ fn describe(
 /// How many times slower than the dev profile a mod runs here. CI builds every
 /// crate unoptimised (`.github/workflows/ci.yml`), the script engine included,
 /// while the script time budgets and these tests' speed bounds are set for the
-/// dev profile, which optimises it (`Cargo.toml`).
+/// dev profile, which optimises it (`Cargo.toml`). Windows runners are the
+/// slowest and overran 10x.
 fn script_slowdown() -> u32 {
-    if std::env::var_os("CI").is_some() { 10 } else { 1 }
+    if std::env::var_os("CI").is_none() {
+        1
+    } else if cfg!(windows) {
+        40
+    } else {
+        10
+    }
 }
 
 fn describe_with_values(

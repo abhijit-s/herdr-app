@@ -16615,11 +16615,16 @@ export default class Probe extends View {
     /// `terminal.popup` starts the program as `hc run --bg --no-parent` would
     /// (`--rm` unless it waits), peeks at it at once, and a waiter gets its
     /// exit code when it finishes, after which the terminal is removed.
+    ///
+    /// Not on Windows: most of it is about held popups, and `hold` runs
+    /// through sh, which Windows refuses.
+    #[cfg(not(windows))]
     #[test]
     fn a_popup_runs_its_program_and_peeks_at_it() {
         in_own_process("popup_peeks");
     }
 
+    #[cfg(not(windows))]
     #[gpui::test]
     fn popup_peeks(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
