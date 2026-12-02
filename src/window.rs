@@ -9952,6 +9952,9 @@ export default class Probe extends View {
         if !running_alone("layout_option_changes") {
             return;
         }
+        // The Settings window reads the layout file on a reader thread, whose
+        // answer can wake the scheduler from that thread.
+        cx.executor().allow_parking();
         let probe = r#"
 import { View, div } from "gpui-kit";
 import { layout, layoutOptions, nextCommand, run, setShared } from "herdr";
@@ -10770,7 +10773,8 @@ export default class TestSettings extends Settings {
             return;
         }
         // The shipped mod, its root and text column keyed per toast so their bounds can be read.
-        let shipped = include_str!("../defaults/mods/toast/main.js");
+        // A Windows checkout may end the lines in CRLF.
+        let shipped = include_str!("../defaults/mods/toast/main.js").replace("\r\n", "\n");
         let keyed = shipped.replace(r#".id("toast")"#, r#".id(`toast-${p.overlay}`)"#).replace("v_flex()\n        .flex_1()", "v_flex()\n        .id(`text-${p.overlay}`)\n        .flex_1()");
         // Two roots (the card's, and the other designs') and the card's text column.
         assert_eq!(keyed.matches("${p.overlay}").count(), 3, "the toast mod changed shape: key its roots and text column again");
@@ -15275,7 +15279,11 @@ export default class Keeper extends View {
         std::fs::create_dir_all(home.join(".claude/sessions")).unwrap();
         std::fs::write(home.join(".claude/sessions/4242.json"), r#"{"name":"vendor-insights"}"#).unwrap();
         // SAFETY: this test runs alone in its own process (`in_own_process`).
-        unsafe { std::env::set_var("HOME", &home) };
+        // Windows' home folder is USERPROFILE, not HOME.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+        }
         listed("claude", Some(4242), cx);
         assert_eq!(label(cx), "vendor-insights");
         let after_session = resolved();
@@ -16662,13 +16670,23 @@ export default class Probe extends View {
 
         // Waiting: kept for the exit code, held output, the size asked for.
         // It replaces the popup still open, whose program ends.
-        assert_eq!(popup(json!({ "argv": ["sh", "-c", "exit 7"], "wait": true, "hold": true, "width": 600 }), cx), json!({ "terminal": "t9" }));
+        let mut waiting = json!({ "argv": ["sh", "-c", "exit 7"], "wait": true, "hold": true, "width": 600 });
+        if cfg!(windows) {
+            // Hold wraps the program in sh: Windows refuses it before running anything.
+            assert_eq!(popup(waiting.clone(), cx), json!({ "error": "terminal.popup hold needs sh, which Windows lacks" }));
+            waiting["hold"] = json!(false);
+        }
+        assert_eq!(popup(waiting, cx), json!({ "terminal": "t9" }));
         let run = take("terminal.run").pop().unwrap();
         assert_eq!(run["rm"], json!(false));
         let argv = run["argv"].as_array().unwrap();
-        assert_eq!(argv[..2], [json!("sh"), json!("-c")]);
-        assert!(!argv[2].as_str().unwrap().contains("read -"), "dash has no read -n: {}", argv[2]);
-        assert_eq!(argv[3..], [json!("popup"), json!("sh"), json!("-c"), json!("exit 7")]);
+        if cfg!(windows) {
+            assert_eq!(argv[..], [json!("sh"), json!("-c"), json!("exit 7")]);
+        } else {
+            assert_eq!(argv[..2], [json!("sh"), json!("-c")]);
+            assert!(!argv[2].as_str().unwrap().contains("read -"), "dash has no read -n: {}", argv[2]);
+            assert_eq!(argv[3..], [json!("popup"), json!("sh"), json!("-c"), json!("exit 7")]);
+        }
         assert_eq!(run["cwd"], json!(super::home()));
         let (layout, width) = peeked(cx);
         assert!(layout.to_string().contains(r#"{"terminal":"t9"}"#), "the new popup replaces the last");

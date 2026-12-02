@@ -469,11 +469,12 @@ mod tests {
             if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).unwrap();
+            // A Windows checkout may end the lines in CRLF.
+            let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
             let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
             let mut in_tab = false;
             for (i, line) in code.lines().enumerate() {
-                if name.ends_with("src/model.rs") {
+                if path.ends_with("src/model.rs") {
                     in_tab = if line == "impl Tab {" { true } else { in_tab && line != "}" };
                 }
                 if !in_tab && forbidden.iter().any(|f| line.contains(f)) {

@@ -277,11 +277,12 @@ fn hidden_tabs_follow_the_panel_scale_and_block_padding() {
 }
 
 /// The tab block fills the window, so neither change below moves its area or
-/// the terminals' cell: only the rest of the refit key can notice them.
+/// the terminals' cell: only the rest of the refit key can notice them. No
+/// system title bar: Windows draws its strip at the panels' zoom.
 #[gpui::test]
 fn hidden_tabs_follow_look(cx: &mut gpui::TestAppContext) {
     if !running_alone("hidden_tabs_follow_look") { return; }
-    let layout = serde_json::json!({ "id": "root", "type": "block",
+    let layout = serde_json::json!({ "id": "root", "type": "block", "titlebar": "none",
         "content": { "tab": "active", "pane": { "border": { "width": 10, "color": "border" }, "gap": 8, "lone": true } } });
     let (view, cx) = open_window(cx, "size-probe", "export default () => null;", layout);
     let mut root = crate::model::pane("a", "probe-a");

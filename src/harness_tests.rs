@@ -37,7 +37,8 @@ fn fixtures() -> Vec<Fixture> {
     paths.sort();
     let mut out = Vec::new();
     for p in paths {
-        let text = std::fs::read_to_string(&p).unwrap();
+        // A Windows checkout may end the lines in CRLF.
+        let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
         for (n, chunk) in text.split("\n=====\n").enumerate() {
             let (head, body) = chunk.split_once("\n---\n").unwrap_or_else(|| panic!("{}: no --- line", p.display()));
             let field = |k: &str| head.lines().find_map(|l| l.strip_prefix("# ")?.strip_prefix(k)?.strip_prefix(':').map(|v| v.trim().to_owned())).unwrap_or_default();

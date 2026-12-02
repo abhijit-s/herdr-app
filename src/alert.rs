@@ -669,6 +669,9 @@ mod tests {
         let long = parse_notify(&json!({ "title": "t".repeat(500), "body": "b".repeat(5000) })).unwrap();
         assert_eq!((long.title.chars().count(), long.body.chars().count()), (NOTIFY_TITLE_MAX, NOTIFY_BODY_MAX));
         assert!(long.title.ends_with('…'));
+        // Built from the temp folder: "/etc/hosts" isn't absolute on Windows.
+        let not_an_image = std::env::temp_dir().join("hosts");
+        let missing = std::env::temp_dir().join("herdr-nonexistent").join("i.png");
         let fails = [
             (json!({}), "title is required"),
             (json!({ "title": " \n " }), "title is required"),
@@ -682,8 +685,8 @@ mod tests {
             (json!({ "title": "x", "agent": "" }), "agent"),
             (json!({ "title": "x", "urgent": "yes" }), "urgent must be"),
             (json!({ "title": "x", "icon": "relative.png" }), "absolute"),
-            (json!({ "title": "x", "icon": "/etc/hosts" }), "must be one of"),
-            (json!({ "title": "x", "icon": "/nonexistent/i.png" }), "not a file"),
+            (json!({ "title": "x", "icon": not_an_image }), "must be one of"),
+            (json!({ "title": "x", "icon": missing }), "not a file"),
         ];
         for (args, why) in fails {
             let error = parse_notify(&args).expect_err(&args.to_string());

@@ -67,7 +67,9 @@ mod tests {
 
     #[test]
     fn build_follows_head_and_the_tree() {
-        let dir = std::env::temp_dir().join(format!("herdr-fork-build-{}-{:?}", std::process::id(), std::time::SystemTime::now()));
+        // Nanoseconds, not SystemTime's Debug, whose ':' Windows refuses in a name.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("herdr-fork-build-{}-{now}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(script::fork_build(&dir), None, "no git: no build");
@@ -76,7 +78,7 @@ mod tests {
         git(&dir, &["init", "-q", "--template="]);
         std::fs::write(dir.join("a"), "1").unwrap();
         git(&dir, &["add", "a"]);
-        git(&dir, &["commit", "-qm", "one"]);
+        git(&dir, &["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "one"]);
         let sha = git(&dir, &["rev-parse", "--short=7", "HEAD"]);
         assert_eq!(script::fork_build(&dir), Some(format!("fork.{sha}")));
         assert!(script::git_watch(&dir).iter().any(|f| f.ends_with(".git/HEAD")));
