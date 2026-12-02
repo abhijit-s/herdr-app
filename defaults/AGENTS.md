@@ -201,8 +201,8 @@ In the tab bar, drag a tab to reorder it: it follows the pointer and a line show
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
-  parent's tab without a pane; the `agents` mod shows them (a parent's
-  row counts its live ones, a copy icon and 2, in the colour of the most urgent:
+  parent's tab without a pane; the default sidebar and the `agents` mod
+  show them (in `agents`, a parent's row counts its live ones, a copy icon and 2, in the colour of the most urgent:
   blocked, working, else dim; `agents_subagents` folds or hides them), `terminal.peek` opens one,
   `terminal.keep` gives one a pane. A program's OSC 7501 child records
   (reports with an `id`, in `terminals()[i].records` by id) are sub-agents
@@ -226,16 +226,31 @@ In the tab bar, drag a tab to reorder it: it follows the pointer and a line show
 
 Each file is one whole window. `layout.switch` (`ctrl-shift-l`) cycles
 through them, `layout.switch {name}` picks one; `shared("layout")` is the
-shown one's name. Herdr ships `main` ("Herdr": spaces by machine and the
-agents list on the left, `workspace-chrome`; tabs as pills with a + menu
-that starts a terminal or any installed agent, `new-menu`; panes as cards
-with a header; Files and Changes panels on the right, `files` and
-`changes`, opened from the tab bar and remembered per space (which ones:
-shared `"workspace.panels"`, set by the welcome); a status bar,
-`workspace-status`), and as examples `terminals` ("Terminals": tabs in
-the title bar, panes as cards, a space picker) and `win98`
-("Herdr 98": a whole desktop in one mod, `win98`). Add a layout by
-writing a new file. The Files panel supports Windows folder paths with spaces,
+shown one's name. The default is `main` ("Herdr"). Its active tab joins
+the terminal surface, with Files and Changes beside the panes when open.
+`sheet-side` groups spaces by machine and shows agents and their helpers.
+`sheet-tabs` shows tabs, opens the new-tab menu and remembers the Files or
+Changes panel per space. The welcome sets which panels are available in
+shared `"workspace.panels"`. `sheet-pane` draws pane headers. There is no
+status row; the agent count sits in the Agents heading (with how many need
+you when agents are grouped by space), and pane headers
+show their folder's git branch.
+
+Under Settings > Look, Pane gaps sets the space between split panes
+(off, 4, 8 or 12), and Sidebar button chooses whether the button folds
+the sidebar to a rail or hides it. Space marks shows each space as a
+color dot or as a colored square with its first letter or leading emoji,
+also on the rail. Helpers sets whether an agent's helpers start shown or
+folded; a person's own fold per agent is kept across restarts, and a
+helper that needs you always shows. These choices are saved under
+`settings.json`'s `layouts.main` as `pane_gaps`, `sidebar_button`,
+`space_marks` and `helpers`. The sidebar remembers its size, and machine
+groups remember their folds. The Idle section remembers whether it is
+open. Other agent groups fold for the current session.
+
+Herdr also ships `terminals` ("Terminals", with tabs in the title bar and
+a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
+Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
 only when expanded. For either panel, put `bare` in the layout block's
@@ -243,6 +258,9 @@ only when expanded. For either panel, put `bare` in the layout block's
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface
 shows through. It uses a 32 pt header without a line beneath it.
+
+Personal layouts can also use the shipped `spaces`, `agents`, `tabs`,
+`pane`, `workspace-chrome`, and `workspace-status` mods.
 
 **Herdr's own layouts and mods are read-only.** They are replaced whole
 on every start. Use settings.json for look (fonts, sizes, theme, colors,
@@ -694,7 +712,7 @@ side, rows can run edge to edge. It reads `placement()`:
 `vertical` (left/right edges), horizontally otherwise; on the right edge,
 mirror rows so their edge side is on the right.
 
-The default window:
+A small layout using the retained sidebar and tab mods:
 
 ```json
 { "id": "root", "type": "row", "divider": { "width": 1, "color": "border" },
@@ -1046,7 +1064,9 @@ The main ones:
   `app.check_updates` (only a successful check reports Up to date; a failed check clears the checked time and can be retried), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset` (the whole app; a terminal pane's own text: `pane.zoom_text_*`),
-  `app.update` (restart into a downloaded update).
+  `app.update` (restart into a downloaded update),
+  `app.restart` (save layout documents and restart without requiring an update;
+  terminals keep running).
   Add machine lists all named ssh-config hosts in a scrollable list. Machines
   that need a password, a new host key or herdr-core installed show what to run
   in your own terminal; the picker updates once it is added. Other machines are
@@ -1193,6 +1213,10 @@ What's about the user, never a look:
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks
   (PATH, the login shell's PATH, `~/.local/bin`, Homebrew, mise, Nix,
   cargo). Read at start.
+- `wsl`: Windows only. Choose the distro for **This computer** in Settings → Machines,
+  then Restart (or run `app.restart`). The app and `appHome()` stay on Windows.
+  Setup can install `hc` in the distro or continue without WSL. Herdr keeps the
+  distro running after the window closes and releases it when you switch environments.
 - `worktrees`: `{ "directory": "~/Developer/worktrees" }` sets where the shipped
   New worktree dialog creates checkouts: `<directory>/<repo>/<branch>` (branch
   slashes become dashes). Default: `~/.herdr/worktrees`. Use an absolute path or
@@ -1494,11 +1518,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `image("mods/<name>/logo.svg")` (full color), `svg("mods/<name>/icon.svg")`
   (tinted with the text color). Saving an asset under `mods/` updates every
   mod showing it, including images that were missing or invalid on first load.
-- The defaults are mods too, read them as examples: `spaces`, `agents`,
-  `tabs` (the tab bar), `menu`, `prompt`, `confirm`, `help`, `toast`,
-  Terminals' `picker`, `peek`, and `pane` (an
-  example pane header, not used by the default layouts), and `worktree`
-  (git worktrees as spaces: the space menu's and the + menu's New worktree,
+- Read the default layout's `sheet-side`, `sheet-tabs` and `sheet-pane`
+  as examples of sidebar, tab and pane header mods.
+  The shipped `spaces`, `agents`, `tabs`, `pane`, `workspace-chrome`,
+  and `workspace-status` are available for personal layouts. Other examples
+  include `menu`, `prompt`, `confirm`, `help`, `toast`, Terminals'
+  `picker`, `peek`, and `worktree` (git worktrees as spaces: the space menu's and the + menu's New worktree,
   Open worktree (the repo's checkouts, filtered; one already shown is gone
   to) and Remove worktree open it as a dialog with props `{space, folder?,
   action: "new" | "open" | "remove"}` (the repo: folder, else where the
@@ -1506,7 +1531,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   that first tab; checkouts go to
   `<worktrees.directory>/<repo>/<branch>` on the space's machine (default
   `~/.herdr/worktrees`; see settings.json above); the
-  `spaces` sidebar nests worktree spaces under their repo's and shows each
+  default sidebar nests worktree spaces under their repo's and shows each
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
   are Herdr's; duplicate with `mod.clone` before editing.
 
@@ -1537,8 +1562,10 @@ set `link.line` to the first line. A column needs a valid line. Herdr keeps a
 verified literal filename intact and can report coordinates even when
 `link.path` is null.
 File URIs have no coordinates. Herdr can verify their local paths when the
-host is empty or `localhost`. A link handler starts without opening a view
-and shares `localStorage` with views of the same mod with null props.
+host is empty or `localhost`. With WSL active, verified guest files give the
+handler a Linux path, even if Windows opens the file. A link handler starts
+without opening a view and shares `localStorage` with views of the same mod
+with null props.
 Return `"handled"` when done or `"pass"` to try the next matching mod.
 If all pass, a local terminal uses the usual opener target. A matched file
 from a remote terminal has no opener target. A handler has 30 seconds to
@@ -1841,7 +1868,9 @@ All of it is in `herdr.d.ts`. In short:
 - Files: `readTextFile(path, { on })` (here, or on that machine),
   `writeTextFile(path, text, expected)` (here only), and
   `watchFolder(dir)` (here only; poll a remote space's folder): resolves with the changed paths the next time anything
-  under `dir` changes. On Linux, Git-ignored directories and Git objects are skipped,
+  under `dir` changes. In WSL, use Linux paths for guest files and watch results.
+  `appHome()` stays on Windows.
+  On Linux, Git-ignored directories and Git objects are skipped,
   and trees above 4096 non-ignored directories reject the watch; use a timer fallback.
   macOS and Windows watch recursively, including ignored directories.
   A returned root path means refresh everything (the pending paths are bounded).
