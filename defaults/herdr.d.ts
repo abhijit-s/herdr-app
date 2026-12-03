@@ -674,7 +674,8 @@ export function sendFeedback(body: import("gpui-kit").HostValue, images?: string
  *  them at each render. `line_height` is a multiple of the font's height (ascent plus descent),
  *  within 0.8..2, for sizing rows; `fallbacks` is `font_fallbacks`, for information. To draw text in
  *  the terminals' font and glyph rendering (family, weight, fallbacks, ligatures, thickening, contrast
- *  and smoothing), style it `terminal_text()` and give it `text_size(size)`. */
+ *  and smoothing), style it `terminal_text()` and give it `text_size(size)`. On Windows, `wsl` is
+ *  the active WSL distribution name when Herdr is using WSL. The field is omitted otherwise. */
 export function settings(): Record<string, unknown>;
 
 /** The toast previews the Settings window draws: `styles` is `{ standard, subtle, "high-contrast",
