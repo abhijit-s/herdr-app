@@ -2619,6 +2619,7 @@ dependencies = [
  "libc",
  "log",
  "mach2",
+ "memmap2",
  "objc2 0.6.4",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -2631,6 +2632,7 @@ dependencies = [
  "parking_lot",
  "pathfinder_geometry",
  "smallvec",
+ "swash",
  "thiserror 2.0.20",
  "zed-font-kit",
 ]
