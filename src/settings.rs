@@ -1498,6 +1498,8 @@ pub struct Person {
     /// The display's color subpixels left to right, for subpixel smoothing.
     #[serde(skip_serializing_if = "SubpixelOrder::is_rgb")]
     pub subpixel_order: SubpixelOrder,
+    /// Reorder right-to-left text in terminal panes.
+    pub terminal_rtl: bool,
     /// Cell width multiplier, 0.8..2.
     #[serde(skip_serializing_if = "is_one")]
     pub terminal_cell_width: f32,
@@ -2768,6 +2770,7 @@ impl Default for Person {
             text_rendering: TextRendering::Grayscale,
             ui_text_rendering: TextRendering::Grayscale,
             subpixel_order: SubpixelOrder::Rgb,
+            terminal_rtl: false,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
             ui_font: None,
@@ -2862,6 +2865,7 @@ pub struct Settings {
     /// The panels' text's smoothing.
     pub ui_text_rendering: TextRendering,
     pub subpixel_order: SubpixelOrder,
+    pub terminal_rtl: bool,
     /// Cell width multiplier, 0.8..2.
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
@@ -3028,6 +3032,7 @@ impl Default for Settings {
             text_rendering: TextRendering::Grayscale,
             ui_text_rendering: TextRendering::Grayscale,
             subpixel_order: SubpixelOrder::Rgb,
+            terminal_rtl: false,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
             ui_font_family: "Geist".into(),
@@ -3154,6 +3159,7 @@ impl Settings {
             ui_text_rendering: person.ui_text_rendering,
             subpixel_order: person.subpixel_order,
             terminal_cell_width: asked_cell_width(person, look).clamp(CELL_WIDTH_RANGE.0, CELL_WIDTH_RANGE.1),
+            terminal_rtl: person.terminal_rtl,
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
@@ -4145,6 +4151,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn terminal_rtl_defaults_off_and_can_be_enabled() {
+        let person: Person = serde_json::from_str("{}").unwrap();
+        assert!(!Settings::compose(&person, &crate::layout::Look::default(), true).terminal_rtl);
+        assert!(!Settings::default().terminal_rtl);
+        let person: Person = serde_json::from_str(r#"{"terminal_rtl":true}"#).unwrap();
+        let saved = serde_json::to_string(&person).unwrap();
+        let restored: Person = serde_json::from_str(&saved).unwrap();
+        assert!(Settings::compose(&restored, &crate::layout::Look::default(), true).terminal_rtl);
+        assert!(serde_json::from_str::<Person>(r#"{"terminal_rtl":"yes"}"#).is_err());
+    }
 
     #[test]
     fn retrying_a_settings_edit_preserves_an_intervening_change() {

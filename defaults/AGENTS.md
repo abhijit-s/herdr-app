@@ -572,9 +572,9 @@ layout's look and a block can differ:
   screen fill the padding with the terminal's default background unless one
   single color covers at least 80% of the visible cells. That color stays
   while it covers at least 70% of the visible cells or 80% of the perimeter.
-  A different color reaches the padding where it runs for four or more
-  consecutive cells along the edge or straight inward from it. A short colored
-  accent inside that band or at its end leaves the band continuous.
+  A different color reaches the padding when it forms a full-width top or
+  bottom bar or a full-height sidebar. A short colored accent can interrupt
+  that band. Tabs and pills that occupy only part of an edge stay in the grid.
   A terminal also displayed in an agent block keeps its existing padding colors.
 - `terminal_scroll_speed`: wheel and trackpad multiplier (default 1, clamped
   to 0.1..5), including mouse reports to programs. Small moves accumulate.
@@ -1289,6 +1289,10 @@ What's about the user, never a look:
   they have (the bundled Geist has only Regular). Changes apply live. The
   Settings window sets it on its Fonts page under Interface text:
   an "Interface font weight" stepper in steps of 25.
+- `terminal_rtl` reorders right-to-left text in terminal panes. Off by default.
+  Programs that already reorder RTL text, such as terminal Emacs, will show it
+  reversed. RTL columns separated by spaces can swap, and some Arabic letters
+  may stay disconnected.
 - `theme`: a theme name or `{light, dark}`; used where the layout sets none.
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
