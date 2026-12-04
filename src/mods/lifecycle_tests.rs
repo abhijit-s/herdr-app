@@ -1401,7 +1401,8 @@ export default class extends View {
         cursor_trail: crate::settings::CursorTrail::Panes,
         cursor_trail_style: crate::settings::TrailStyle::Warp,
         cursor_arrival: crate::settings::Arrival::Ripple,
-        cursor_trail_duration_ms: 60,
+        // Long enough that a slow CI runner, drawing a frame every ~30 ms, still sees several.
+        cursor_trail_duration_ms: 250,
         ..crate::settings::Settings::default()
     }));
     let runtime = ShellRuntime::new_isolated().unwrap();
