@@ -12,6 +12,24 @@ use uds_windows::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
+fn reply_timeout(cmd: &Value) -> Duration {
+    if cmd.get("shot").is_some() {
+        return Duration::from_secs(30);
+    }
+    if cmd.get("do").and_then(Value::as_str) == Some("terminal.popup") {
+        return POPUP_ANSWER_WITHIN;
+    }
+    if let Some(name) = cmd.get("do").and_then(Value::as_str) {
+        let name = crate::keys::current(name);
+        let action = name.split_once(':').map_or(name.as_str(), |(action, _)| action);
+        if matches!(action, "space.new" | "tab.new" | "pane.split" | "terminal.open") {
+            // Two folders, each with a possible shell fallback, at up to 10s per call.
+            return Duration::from_secs(45);
+        }
+    }
+    Duration::from_secs(5)
+}
+
 fn socket() -> PathBuf {
     mods::app_dir().join("herdr-app.sock")
 }
@@ -38,16 +56,6 @@ pub fn listen(tx: async_channel::Sender<Request>) {
 
 /// How long a request may take the window to answer. `terminal.popup` starts
 /// its terminal on the UI thread, and that call alone may take the core's 10 s.
-fn answer_within(cmd: &Value) -> Duration {
-    if cmd.get("shot").is_some() {
-        Duration::from_secs(30)
-    } else if cmd.get("do").and_then(Value::as_str) == Some("terminal.popup") {
-        POPUP_ANSWER_WITHIN
-    } else {
-        Duration::from_secs(5)
-    }
-}
-
 const POPUP_ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
 fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
@@ -58,7 +66,7 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
     let reply = match serde_json::from_str::<Value>(&line) {
         Ok(cmd) => {
             // `{"wait": terminal}` answers when that terminal ends, however long it runs.
-            let deadline = cmd.get("wait").is_none().then(|| std::time::Instant::now() + answer_within(&cmd));
+            let deadline = cmd.get("wait").is_none().then(|| std::time::Instant::now() + reply_timeout(&cmd));
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
             match await_reply(&stream, &reply_rx, deadline) {
@@ -186,7 +194,7 @@ pub fn client(args: &[String]) -> i32 {
         }
         Err(e) => return fail(&format!("no Herdr window at {}: {e}", socket().display())),
     };
-    let reply = match exchange(stream, &cmd, Some(Duration::from_secs(35))) {
+    let reply = match exchange(stream, &cmd, Some(reply_timeout(&cmd) + Duration::from_secs(5))) {
         Ok(reply) => reply,
         Err(e) => return fail(&e),
     };
@@ -499,8 +507,8 @@ mod tests {
 
     #[test]
     fn the_server_waits_longer_for_a_popup_than_the_core_may_take() {
-        assert!(answer_within(&json!({ "do": "terminal.popup", "args": {} })) > Duration::from_secs(10), "Core::call's limit");
-        assert_eq!(answer_within(&json!({ "do": "tab.new" })), Duration::from_secs(5));
+        assert!(reply_timeout(&json!({ "do": "terminal.popup", "args": {} })) > Duration::from_secs(10), "Core::call's limit");
+        assert_eq!(reply_timeout(&json!({ "do": "app.palette" })), Duration::from_secs(5));
     }
 
     #[test]

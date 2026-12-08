@@ -567,14 +567,24 @@ impl Model {
         self.split_with(target, axis, pane(new_pane, address))
     }
 
+    pub fn split_terminal_unfocused(&mut self, target: &str, axis: Axis, new_pane: &str, address: &str) -> bool {
+        self.insert_split(target, axis, pane(new_pane, address), false)
+    }
+
     /// Splits a pane with any block: a terminal, or a mod (a viewer beside the shell).
     pub fn split_with(&mut self, target: &str, axis: Axis, block: Node) -> bool {
+        self.insert_split(target, axis, block, true)
+    }
+
+    fn insert_split(&mut self, target: &str, axis: Axis, block: Node, focus: bool) -> bool {
         let new_pane = block.id.clone();
         let Some(root) = self.split_tree(target, axis, block) else { return false };
         let c = self.tab_of_mut(target).unwrap();
         c.root = root;
-        c.zoomed = None;
-        c.focus(&new_pane);
+        if focus {
+            c.zoomed = None;
+            c.focus(&new_pane);
+        }
         true
     }
 

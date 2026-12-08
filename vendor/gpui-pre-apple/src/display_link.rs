@@ -271,6 +271,10 @@ impl DisplayLinkFrames {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.demand.active.get()
+    }
+
     pub fn has_pending_wake(&self) -> bool {
         self.demand.woken.get()
     }
