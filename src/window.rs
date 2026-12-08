@@ -1357,6 +1357,7 @@ impl AppWindow {
             loop {
                 let Ok(core) = this.update(cx, |this, _| this.core.clone()) else { break };
                 core.closed().await;
+                crate::startup_timing::core_lost();
                 tracing::warn!("lost the core; reconnecting");
                 crate::telemetry::count("core_lost");
                 let mut failures = 0u32;
@@ -1372,6 +1373,7 @@ impl AppWindow {
                     }
                     cx.background_executor().timer(delay).await;
                     if let Ok(core) = cx.background_executor().spawn(async { Core::connect() }).await {
+                        crate::startup_timing::mark("-", "core-reconnected");
                         break core;
                     }
                     failures = failures.saturating_add(1);
