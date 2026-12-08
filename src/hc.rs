@@ -524,6 +524,11 @@ impl Core {
         Ok(core)
     }
 
+    /// Whether the connection to the core is gone.
+    pub fn is_closed(&self) -> bool {
+        self.routes.lock().unwrap().closed
+    }
+
     /// Resolves once the connection to the core is gone.
     pub async fn closed(&self) {
         let _ = self.lost.recv().await;
