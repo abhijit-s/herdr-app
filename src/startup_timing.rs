@@ -1,6 +1,7 @@
 //! With HERDR_APP_STARTUP_LOG set, each startup step's first occurrence goes to
 //! stderr as `[startup] <ms since main> <step> <terminal or ->`, so a slow start
-//! can be timed on the installed app without a special build.
+//! can be timed on the installed app without a special build. A lost core starts
+//! the steps over (`core_lost`), so each reconnect and its reattaches log too.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -35,4 +36,12 @@ pub fn mark(who: &str, step: &'static str) {
     if log.seen.lock().unwrap().insert((who.to_owned(), step)) {
         eprintln!("[startup] {:9.1}ms {step:16} {who}", log.start.elapsed().as_secs_f64() * 1000.0);
     }
+}
+
+/// The core connection closed: forget what was seen, so the reconnect and
+/// each terminal's reattach log their steps again.
+pub fn core_lost() {
+    let Some(log) = log() else { return };
+    log.seen.lock().unwrap().clear();
+    mark("-", "core-lost");
 }

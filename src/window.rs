@@ -901,6 +901,10 @@ pub struct AppWindow {
     reaped_orphans: bool,
     /// Connection epoch: ignore replies from an old connection.
     core_generation: u64,
+    /// The core connection closed and no new one is up yet.
+    core_lost: bool,
+    /// The reconnecting pill shows: the core has been lost for `RECONNECTING_PILL_DELAY`.
+    reconnecting_shown: bool,
     checking_closed: bool,
     checking_adoptions: HashSet<String>,
     documents_watching: bool,
@@ -1086,6 +1090,8 @@ impl AppWindow {
             keeping_popups: HashMap::new(),
             reaped_orphans: false,
             core_generation: 0,
+            core_lost: false,
+            reconnecting_shown: false,
             checking_closed: false,
             checking_adoptions: HashSet::new(),
             documents_watching: false,
@@ -1357,7 +1363,9 @@ impl AppWindow {
             loop {
                 let Ok(core) = this.update(cx, |this, _| this.core.clone()) else { break };
                 core.closed().await;
+                crate::startup_timing::core_lost();
                 tracing::warn!("lost the core; reconnecting");
+                if this.update(cx, |this, cx| this.lost_core(cx)).is_err() { break; }
                 crate::telemetry::count("core_lost");
                 let mut failures = 0u32;
                 let notice = crate::wsl::active().map(|_| mods::new_overlay_id());
@@ -1372,6 +1380,7 @@ impl AppWindow {
                     }
                     cx.background_executor().timer(delay).await;
                     if let Ok(core) = cx.background_executor().spawn(async { Core::connect() }).await {
+                        crate::startup_timing::mark("-", "core-reconnected");
                         break core;
                     }
                     failures = failures.saturating_add(1);
@@ -1462,8 +1471,27 @@ impl AppWindow {
         });
     }
 
+    /// The core connection closed. A restart's new core is usually up before
+    /// `RECONNECTING_PILL_DELAY`, and then nothing shows; a longer wait shows
+    /// the window's reconnecting pill until `reconnected`.
+    fn lost_core(&mut self, cx: &mut Context<Self>) {
+        self.core_lost = true;
+        let generation = self.core_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RECONNECTING_PILL_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.core_lost && this.core_generation == generation {
+                    this.reconnecting_shown = true;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn reconnected(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         tracing::info!("reconnected to the core");
+        self.core_lost = false;
+        self.reconnecting_shown = false;
         self.core_generation += 1;
         self.documents_watching = false;
         self.focus_history.reconnected();
@@ -7347,8 +7375,9 @@ impl AppWindow {
     fn render_overlays(&self, viewport: Size<Pixels>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = settings::get();
         let top = s.toast_position.top();
-        // Drawn last, so it stays clickable over an open dialog.
-        let pill = self.render_update_pill(cx);
+        // Drawn last, so it stays on top of an open dialog. While the core is
+        // lost the corner says so instead; the update pill comes back after.
+        let pill = self.render_reconnecting_pill().or_else(|| self.render_update_pill(cx));
         let chrome_px = self.top_chrome.get().1;
         let chrome = if top { chrome_px / settings::ui_scale() } else { 0.0 };
         // `top_chrome` is as the layout under the overlays placed its bars
@@ -7744,6 +7773,37 @@ impl AppWindow {
         }
     }
 
+    /// One pill for the whole window while the core is away (`lost_core`). The
+    /// ring turns as a sprite animation, so it presents without a render, and
+    /// once hidden nothing animates.
+    fn render_reconnecting_pill(&self) -> Option<AnyElement> {
+        if !self.reconnecting_shown { return None; }
+        let turn = TimedTransformation::rotation(Duration::from_millis(900), Transformation::default()).with_max_fps(10.);
+        let ring = svg().data(include_bytes!("../defaults/mods/workspace-chrome/spinner.svg"))
+            .size(settings::z(12.0))
+            .flex_none()
+            .text_color(c("dim"))
+            .with_timed_transformation(turn);
+        let pill = div()
+            .debug_selector(|| "core-reconnecting".into())
+            .flex_none()
+            .h(settings::z(UPDATE_PILL_HEIGHT))
+            .px(settings::z(14.0))
+            .flex()
+            .items_center()
+            .gap(settings::z(8.0))
+            .bg(c("popover"))
+            .border_1()
+            .border_color(c("border"))
+            .rounded_full()
+            .shadow_lg()
+            .occlude()
+            .text_size(settings::zt(13.0))
+            .child(ring)
+            .child(div().text_color(c("foreground")).child("Reconnecting to herdr-core…"));
+        Some(pill.into_any_element())
+    }
+
     fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let app_version = crate::update::ready();
         let app_ready = app_version.is_some();
@@ -7977,9 +8037,16 @@ fn reconnect_wait(distro: Option<&str>, failures: u32) -> (Duration, Option<Stri
             Duration::from_secs(u64::from(failures.saturating_add(1).min(5))),
             (failures >= 3).then(|| format!("Waiting for WSL ({distro})…")),
         ),
-        None => (Duration::from_secs(1), None),
+        // A restart's new core usually answers within tens of milliseconds:
+        // try again soon, then settle at once a second for a core that is down.
+        None => (RECONNECT_STEPS.get(failures as usize).copied().unwrap_or(Duration::from_secs(1)), None),
     }
 }
+
+/// How long the core is lost before the window says so: a quick restart shows nothing.
+const RECONNECTING_PILL_DELAY: Duration = Duration::from_millis(150);
+
+const RECONNECT_STEPS: [Duration; 4] = [Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(250), Duration::from_millis(500)];
 
 /// A failed implicit folder gets one retry in the machine's home, without local probes.
 fn run_following_folder(mut folder: String, follow: bool, on: Option<&str>, mut run: impl FnMut(Option<String>) -> anyhow::Result<String>) -> anyhow::Result<(String, String)> {
@@ -8716,7 +8783,60 @@ mod tests {
         assert_eq!(super::reconnect_wait(Some("Ubuntu"), 2), (Duration::from_secs(3), None));
         assert_eq!(super::reconnect_wait(Some("Ubuntu"), 3), (Duration::from_secs(4), Some("Waiting for WSL (Ubuntu)…".into())));
         assert_eq!(super::reconnect_wait(Some("Ubuntu"), u32::MAX).0, Duration::from_secs(5));
-        assert_eq!(super::reconnect_wait(None, 100), (Duration::from_secs(1), None));
+    }
+
+    #[test]
+    fn reconnect_wait_tries_soon_then_backs_off_to_a_second_without_a_message() {
+        use std::time::Duration;
+        let waits: Vec<_> = (0..6).map(|n| super::reconnect_wait(None, n)).collect();
+        let ms = |n| (Duration::from_millis(n), None);
+        assert_eq!(waits, [ms(50), ms(100), ms(250), ms(500), ms(1000), ms(1000)]);
+        assert_eq!(super::reconnect_wait(None, u32::MAX), ms(1000));
+    }
+
+    #[test]
+    fn the_reconnecting_pill_shows_only_while_the_core_stays_lost() {
+        in_own_process("reconnecting_pill");
+    }
+
+    /// Lost for under 150 ms: nothing shows. Lost longer: one pill for the
+    /// window, its ring the only animation, until the reconnect hides it and
+    /// nothing animates again.
+    #[gpui::test]
+    fn reconnecting_pill(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        use std::time::Duration;
+        if !running_alone("reconnecting_pill") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({ "id": "main", "type": "block", "content": { "tab": "active" } }));
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            let pill = cx.debug_bounds("core-reconnecting").is_some();
+            let animating = cx.update(|window, _| window.painted_animation_frame_interval());
+            assert_eq!(animating.is_some(), pill, "the ring animates exactly while the pill shows");
+            pill
+        };
+        let wait = |ms: u64, cx: &mut gpui::VisualTestContext| cx.executor().advance_clock(Duration::from_millis(ms));
+        assert!(!shown(cx), "connected");
+
+        view.update(cx, |this, cx| this.lost_core(cx));
+        wait(100, cx);
+        assert!(!shown(cx), "not yet");
+        view.update(cx, |this, cx| this.reconnected(crate::hc::offline(), cx));
+        wait(200, cx);
+        assert!(!shown(cx), "a quick restart shows nothing, even after the delay");
+
+        view.update(cx, |this, cx| this.lost_core(cx));
+        wait(149, cx);
+        assert!(!shown(cx), "149 ms");
+        wait(1, cx);
+        assert!(shown(cx), "150 ms lost");
+        wait(5000, cx);
+        assert!(shown(cx), "still lost");
+        view.update(cx, |this, cx| this.reconnected(crate::hc::offline(), cx));
+        assert!(!shown(cx), "hidden the moment the core is back");
     }
 
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};

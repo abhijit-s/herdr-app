@@ -611,6 +611,13 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The label over the pane: why its program ended, or that its own link
+    /// (a machine the core reaches) is being retried. A lost core connection
+    /// is the window's to show (`AppWindow::lost_core`), once for every pane.
+    pub(crate) fn badge(&self) -> Option<String> {
+        self.ended.clone().or_else(|| (self.lost && !self.grid.borrow().core.is_closed()).then(|| "reconnecting…".to_owned()))
+    }
+
     /// A kept terminal can restart without its core connection changing.
     pub fn reattach_if_needed(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         if self.lost || self.ended.is_some() { self.reattach(core, cx); }
@@ -4007,7 +4014,7 @@ impl Render for TerminalView {
         let fit_view = cx.entity().downgrade();
         let selection_view = fit_view.clone();
         let (input_focus, input_view) = (self.focus.clone(), cx.entity());
-        let ended = self.ended.clone().or_else(|| self.lost.then(|| "reconnecting to core…".to_owned()));
+        let ended = self.badge();
         let search_input = self.search_open.then(|| self.search_input.clone()).flatten();
         let search_progress = self.grid.borrow().vt.search_progress();
         let search_label = if self.search_query.is_empty() {
@@ -4397,6 +4404,7 @@ impl Render for TerminalView {
                         .bg(crate::settings::color("raised"))
                         .text_color(hsla(vt::theme().fg))
                         .text_size(crate::settings::text_rems(0.75))
+                        .debug_selector(|| "pane-badge".to_owned())
                         .child(format!("[{why}]")),
                 )
             })
@@ -4936,6 +4944,43 @@ mod tests {
             cx.simulate_event(MouseDownEvent { button: MouseButton::Left, position, modifiers: shift, click_count, first_mouse: false });
             cx.simulate_event(MouseUpEvent { button: MouseButton::Left, position, modifiers: shift, click_count });
             assert_eq!(selected(cx).as_deref(), expected, "Shift+click count {click_count} with mouse tracking");
+        }
+    }
+
+    /// A pane over a lost core connection draws no label (the window shows one
+    /// pill for every pane); a pane whose own machine link is being retried
+    /// says so, and an ended program keeps its reason.
+    #[gpui::test]
+    fn only_a_panes_own_loss_or_end_labels_the_pane(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(320.0)).h(px(150.0)).child(self.0.clone())
+            }
+        }
+        let (unreachable, _) = crate::hc::answering(|method, _| match method {
+            "terminal.attach" => Err(serde_json::json!({"message": "rohan is not connected", "data": {"kind": "unavailable"}})),
+            _ => Ok(serde_json::Value::Null),
+        });
+        cx.update(gpui_base::init);
+        for (core, label) in [(crate::hc::offline(), None), (unreachable, Some("reconnecting…"))] {
+            let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| super::TerminalView::attach(core, "rohan/t1".into(), (32, 6), cx))));
+            cx.run_until_parked();
+            let terminal = root.read_with(cx, |root, _| root.0.clone());
+            terminal.read_with(cx, |terminal, _| {
+                assert!(terminal.lost, "{label:?}: the attach failed as a connection problem");
+                assert_eq!(terminal.badge().as_deref(), label);
+            });
+            assert_eq!(cx.debug_bounds("pane-badge").is_some(), label.is_some(), "{label:?}");
+            terminal.update(cx, |terminal, cx| {
+                terminal.ended = Some("exited".into());
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(terminal.read_with(cx, |terminal, _| terminal.badge()).as_deref(), Some("exited"));
+            assert!(cx.debug_bounds("pane-badge").is_some(), "{label:?}: an ended program keeps its label");
         }
     }
 
