@@ -85,6 +85,8 @@ function delayNextWrite() {
 let unavailable: Record<string, unknown> = {};
 // What `wsl.exe --list --quiet` gives through exec(), or throws.
 let wslList: { code: number; stdout: string; stderr: string } | Error = { code: 0, stdout: "", stderr: "" };
+// While set, what every hc() call gets, in place of the `hc machine ls` stand-in.
+let herdHc: ((args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>) | undefined;
 const values: Record<string, any> = {
   exec: async () => {
     if (wslList instanceof Error) throw wslList;
@@ -112,7 +114,7 @@ const values: Record<string, any> = {
   settings: () => ({ theme_dark: "ayu-mirage", theme_light: "ayu-light", ...composed }), window: () => windowNow, props: () => propsNow,
   // Pages search reads besides Text and Look: a build from source that checks nothing.
   updates: () => ({ app: { version: "0.1.0", updates: false }, core: { version: "0.1.17" }, checks: false }), telemetry: () => null,
-  hc: async (args: string[]) => (args.join(" ") === "machine ls --json" ? { code: 0, stdout: JSON.stringify({ machines: machineDisk }) } : { code: 1, stderr: "no" }),
+  hc: async (args: string[]) => herdHc ? herdHc(args) : (args.join(" ") === "machine ls --json" ? { code: 0, stdout: JSON.stringify({ machines: machineDisk }) } : { code: 1, stderr: "no" }),
   // Herdr's preview of a pane_header_info template: here, the template as one segment (a test may swap it).
   headerInfoPreview: (template: string) => previewOf(template),
   // Herdr's preview of an agents_card_info template on the sample agent: here, each segment as written (a test may swap it).
@@ -188,6 +190,9 @@ function find(root: Element, id: string): Element {
   }
   return undefined as any;
 }
+
+// What clicking `id` under `root` runs, if it's drawn.
+const clickOf = (root: Element, id: string) => find(root, id)?.calls.on_click?.[0];
 
 /** Clicks `id` on the Text group's pages (or `page`) with `person` in settings.json; what gets written. */
 function click(person: Record<string, any>, shown: Record<string, any>, id: string, real: string[] = [], page: string | string[] = ["zoom", "fonts", "grid", "rendering"]) {
@@ -1474,6 +1479,24 @@ test("search finds machines and spacing that a page not yet opened reads in", as
   expect(shown("pane gap")).toContain("layout.spacing.|pane|_|gap");
 });
 
+test("Your herd: its status shows on the page, and search finds its members and SSH machines but not the status", () => {
+  machineDisk = [];
+  const { view, shown } = searchFrom("machines");
+  view.machineList = [{ name: "buildbox", target: "me@buildbox", state: "connected", version: "0.1.17" }];
+  view.herd = { joined: true, admin: true, sync_state: "connected", mode: "hosted", members: [{ key: "k1", name: "studio", inbound: "everyone", outbound: "everyone" }] };
+  const page = view.machines(t);
+  expect(texts(page)).toContain("Connected");
+  expect(texts(page)).toContain("studio");
+  expect(find(page, "st-m-add")).toBeDefined();
+  expect(texts(page)).toContain("+ Invite a device");
+  expect(shown("studio")).toContain("studio");
+  // "Connected" is the status row's title, but search leaves the status out.
+  expect(shown("connected")).not.toContain("+ Invite a device");
+  expect(shown("buildbox")).toContain("me@buildbox");
+  expect(shown("buildbox")).not.toContain("Leave this herd");
+  machineDisk = [];
+});
+
 test("the spacing rows are found once the layout file is read, with nothing else changing", async () => {
   machineDisk = [];
   Object.assign(layoutDisk, { name: "mine", raw: JSON.stringify(deck()), shown: deck(), readFail: undefined });
@@ -2116,4 +2139,78 @@ test("Settings saves Windows as no distro", async () => {
   await settled((cx) => view.selectWsl(null, cx));
   expect(view.person).toEqual({ font: "Geist" });
   expect(JSON.parse(disk.raw!)).toEqual({ font: "Geist" });
+});
+
+test("Your herd keeps the paused cloud link and gates setup and invites by core state", () => {
+  const view = new Settings();
+  const t = { dim: "#aaa", working: "#aa0", border: "#333", background: "#111" };
+  view.herd = { joined: true, admin: true, relay_state: "cut", sync_state: "connected" };
+  let tree = view.herdStatus(t);
+  expect(texts(tree)).toContain("Relay access paused");
+  expect(clickOf(tree, "st-herd-cloud")).toBeFunction();
+  expect(find(tree, "st-herd-invite")).toBeUndefined();
+
+  view.herd = { joined: true, admin: false, mode: "hosted", sync_state: "connected" };
+  tree = view.herdStatus(t);
+  expect(find(tree, "st-herd-invite")).toBeUndefined();
+  expect(texts(tree)).toContain("Limited access");
+
+  view.herd.admin = true;
+  expect(clickOf(view.herdStatus(t), "st-herd-invite")).toBeFunction();
+  view.herd = { joined: false };
+  expect(clickOf(view.herdStatus(t), "st-herd-setup")).toBeFunction();
+});
+
+test("limited and last-admin devices cannot change the admin toggle", () => {
+  const view = new Settings();
+  const desktop = { key: "desktop", name: "Desktop", inbound: "everyone", outbound: "everyone", admin: true };
+  const phone = { key: "phone", name: "Phone", inbound: "nobody", outbound: "desktop", expires_at: 4_000_000_000, admin: false };
+  const t = { muted: "#ccc", blocked: "#f00", border: "#333", background: "#111" };
+  view.herd = { admin: true, members: [desktop, phone] };
+  const limited = view.deviceDetail(t, phone);
+  expect(find(limited, "st-device-admin")).toBeUndefined();
+  expect(clickOf(limited, "st-device-scope-desktop")).toBeFunction();
+  expect(clickOf(limited, "st-device-extend")).toBeFunction();
+  expect(find(view.deviceDetail(t, desktop), "st-device-admin")).toBeUndefined();
+
+  phone.outbound = "everyone";
+  phone.expires_at = 0;
+  const calls: string[][] = [];
+  view.herdAction = (args: string[]) => calls.push(args);
+  clickOf(view.deviceDetail(t, phone), "st-device-admin")?.(null, null);
+  expect(calls).toEqual([["machine", "access", "phone", "--admin", "on"]]);
+
+  view.herd.admin = false;
+  const readOnly = view.deviceDetail(t, phone);
+  expect(find(readOnly, "st-device-admin")).toBeUndefined();
+  expect(find(readOnly, "st-herd-danger")).toBeUndefined();
+});
+
+test("legacy SSH remove stays compatible and switching requires a confirmed herd member", async () => {
+  const view = new Settings();
+  const t = { muted: "#ccc", accent: "#abc", border: "#333", background: "#111" };
+  const machine = { name: "lab", target: "user@lab", state: "connected", shadows_network: "lab-peer" };
+  const member = { name: "lab-peer", key: "peer" };
+  view.machineBusy = {};
+  view.machineResults = {};
+  view.handle = { focus() {} };
+  view.loadMachines = async () => {};
+  let task: Promise<void> | undefined;
+  const cx = { notify() {}, spawn(run: (cx: any) => Promise<void>) { task = run(cx); } };
+  const calls: string[][] = [];
+  herdHc = async (args) => { calls.push(args); return { code: 0, stdout: "{}", stderr: "" }; };
+  try {
+    view.herd = { joined: false };
+    expect(find(view.machineRow(t, machine), "st-switch-lab")).toBeUndefined();
+    view.machineAction("lab", "rm", cx);
+    await task;
+    expect(calls).toEqual([["machine", "rm", "lab"]]);
+
+    view.herd = { admin: true, joined: true, members: [member] };
+    const shadowed = view.machineRow(t, machine);
+    expect(find(shadowed, "st-m-rm-lab")).toBeUndefined();
+    clickOf(shadowed, "st-switch-lab")?.(null, cx);
+    await task;
+    expect(calls.at(-1)).toEqual(["--json", "machine", "rm", "--ssh", "lab"]);
+  } finally { herdHc = undefined; }
 });
