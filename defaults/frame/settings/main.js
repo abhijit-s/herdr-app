@@ -945,8 +945,10 @@ export default class Settings extends View {
   }
 
   // settings.json again: it may have changed while the window stayed open behind others.
+  // After any save in flight, so the read can't show the file from before it.
   reload(cx) {
     cx.spawn(async (cx) => {
+      await this.pendingSave;
       await this.load(true);
       cx.notify();
     });

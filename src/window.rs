@@ -3732,7 +3732,8 @@ impl AppWindow {
                 if let Some(addr) = &agent {
                     note["action"] = json!({ "name": "agent.focus", "args": { "terminal": addr } });
                 }
-                self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx);
+                // In-app on purpose: system_notifications chose a toast while Herdr is in front.
+                self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "in_app": true, "notification": note }), window, cx);
                 self.answer(Ok(json!({ "ok": true, "shown": "toast" })));
             }
             crate::alert::NotifyTo::System if !crate::alert::can_post(cx) => {
@@ -3800,6 +3801,9 @@ impl AppWindow {
         if alert.needs_you() && settings.dock_bounce && !self.window_active {
             window.request_attention();
         }
+        if self.notifications_mod_posts(settings.system_notifications) {
+            return;
+        }
         let agent = AlertedAgent { address: addr.to_owned(), name, place };
         if self.join_alert_toast(alert, agent.clone(), cx) {
             return;
@@ -3810,6 +3814,15 @@ impl AppWindow {
         if let Some(o) = self.overlays.iter_mut().find(|o| o.id == id) {
             o.alert = Some(toast);
         }
+    }
+
+    /// Fork: with system delivery, an alert's toast would become a plain system
+    /// notification beside the one the notifications mod posts for the same
+    /// alert (dressed, withdrawn when seen), so the mod's stands alone.
+    fn notifications_mod_posts(&self, policy: settings::SystemNotifications) -> bool {
+        self.person.notifications == settings::NotificationDelivery::System
+            && crate::alert::notify_to(policy, self.window_active, false) == crate::alert::NotifyTo::System
+            && !background_mods().is_empty()
     }
 
     /// Puts an alert in the toast of an alert of the same kind that came
@@ -6044,7 +6057,7 @@ impl AppWindow {
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
-        if kind == OverlayKind::Toast && self.person.notifications == settings::NotificationDelivery::System {
+        if kind == OverlayKind::Toast && self.person.notifications == settings::NotificationDelivery::System && spec["in_app"] != json!(true) {
             let note = &spec["notification"];
             let tag = format!("{}{id}", self.notification_prefix);
             self.take_notification_action(&id);
@@ -14633,6 +14646,58 @@ export default class Recent extends View {
         let shown = cx.shown_system_notifications();
         assert_eq!(shown.last().map(|n| n.title.to_string()), Some("Claude hit an error".into()));
         assert!(!shown.last().unwrap().body.contains("approve"), "an old message doesn't linger");
+    }
+
+    #[test]
+    fn system_delivery_posts_an_agent_alert_once() {
+        in_own_process("alert_once");
+    }
+
+    /// With `notifications: system`, an agent alert's toast would become a
+    /// system notification of its own beside the notifications mod's: only the
+    /// mod's is posted. A `system.notify` that its policy sends to a toast
+    /// stays a toast.
+    #[gpui::test]
+    fn alert_once(cx: &mut gpui::TestAppContext) {
+        use crate::settings::{NotificationDelivery, SystemNotifications};
+        use serde_json::json;
+        if !running_alone("alert_once") {
+            return;
+        }
+        cx.update(|cx| cx.set_app_identity("dev.herdr.test", "Herdr"));
+        super::TEST_BACKGROUND_MODS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (view, cx) = open_window(cx, "notifications", NOTIFICATIONS_MOD, json!({ "id": "pane", "type": "block", "content": { "terminal": "t1" } }));
+        view.update(cx, |this, _| this.model.add_space("p1", "api", "/src/api", crate::model::Tab::new("c1", "fix login", "x1", "t1")));
+        let list = |state: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.person.sounds.enabled = false;
+                this.person.system_notifications = SystemNotifications::Always;
+                this.person.notifications = NotificationDelivery::System;
+                this.apply_look(window, cx);
+                this.window_active = false;
+                if crate::mods::publish_window(this.window_json(window)) {
+                    this.refresh_snapshot_mods(cx);
+                }
+                this.terminals_listed(json!({ "terminals": [{ "address": "t1", "name": "Claude", "status": { "state": state, "app": "claude-code" } }] }), window, cx);
+            }));
+            cx.run_until_parked();
+        };
+        list("working", cx);
+        let before = cx.shown_system_notifications().len();
+        list("blocked", cx);
+        let posted: Vec<String> = cx.shown_system_notifications()[before..].iter().map(|n| n.tag.to_string()).collect();
+        assert_eq!(posted, ["herdr-mod/notifications/agent:t1"], "one notification, the mod's");
+
+        let before = cx.shown_system_notifications().len();
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.person.system_notifications = SystemNotifications::Background;
+            this.apply_look(window, cx);
+            this.window_active = true;
+            this.system_notify(&json!({ "title": "Build done" }), window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(cx.shown_system_notifications().len(), before, "a toast by policy stays in the window");
+        assert!(view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast)));
     }
 
     #[test]
