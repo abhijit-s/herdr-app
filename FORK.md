@@ -36,6 +36,23 @@ Where a change belongs (app Rust core, mods or herdr-core) and the order changes
 
 Each merge of `upstream/master` into `master`, with the conflict choices worth remembering.
 
+- 2026-12-11, `1007bca..97a21d5` (3 commits on `sync/upstream-2026-12-11b`: `p521` 0.14.1 `067e97b6` with its notices refresh `bfb8d10e`, and `97a21d50`, which handles an older core's usage errors, polls the sidebar's herd status every 60 s instead of 5 s, and no longer removes an SSH machine after adding it to the herd). One file conflicted. Choices:
+  - `THIRD-PARTY-NOTICES`: upstream's file, regenerated with `just notices`, so it lists the fork's extra crates with upstream's `p521` 0.14.1, `ecdsa` 0.17.1 and `elliptic-curve` 0.14.3, and its input hashes match the merged `Cargo.lock` and `Cargo.toml`.
+  - Auto-merged, checked: `defaults/frame/settings/main.js` (one line, beside the fork's search; the search index still rebuilds on `this.herd`), `defaults/mods/machine-add/herd.js`, `defaults/mods/sheet-side/main.js`, `Cargo.lock`. No fork code relies on the old sidebar cadence: the fork's menu runs its own `network status` when it opens (`menus.js`).
+  - Needs the core's `aa37143` (herdr-core 2026-12-11b sync): the core now hides the duplicate herd row that the app used to clean up with `machine rm --ssh`. Install the core with or before this app build.
+  - Gates (macOS, `mise exec -- just check`, then `cargo test -p herdr-shell --no-fail-fast` and `just docs-check`):
+
+    | Check | master `6718b279` | branch |
+    | --- | --- | --- |
+    | `bun run test:scripts` | 464 passed | 464 passed, 0 failed |
+    | `cargo test --locked -p herdr-app` (bin) | 1403 passed, 6 ignored | 1403 passed, 0 failed, 6 ignored |
+    | `cargo test --locked -p herdr-app` (other targets) | all pass | all pass |
+    | `cargo test --locked -p herdr-shell --no-fail-fast` | lib 749 passed, 1 failed, 1 ignored; others 8 passed | lib 749 passed, 1 failed, 1 ignored; others 8 passed |
+    | `bun test scripts/docs.test.ts`, `bun scripts/docs.ts check` | | 4 passed; pass |
+
+  - The herdr-shell failure is upstream's `a_readonly_script_editor_remains_selectable`, which also fails on plain `upstream/master` `97a21d50` here (see the 2026-11-26 entry). Master's column is the 2026-12-11 sync's branch run. No performance run: nothing touches rendering, PTY (pseudo-terminal) reads or Rust hot paths, and the sidebar now polls a twelfth as often.
+  - Open upstream PR branches against `upstream/master` (`97a21d5`): #547 (`feat/font-thicken-setting`) conflicted in `THIRD-PARTY-NOTICES` only; `upstream/master` merged in (`03cbf32d`), notices regenerated the same way, tests rerun (all herdr-app targets pass, including `thicken_ink`; herdr-shell has only the failure above) and pushed. The other thirteen (#1303, #1261, #1172, #721, #719, #716, #634, #546, #545, #333, and core's #265, #246, #184) merge cleanly and are left alone.
+
 - 2026-12-11, `3190cc0..1007bca` (2 commits on `sync/upstream-2026-12-11`: the Windows uninstaller and installed-apps entry `68723d07` (#1892), and Your herd onboarding, invite and settings flows `1007bca7`, which turn Settings' Machines page into Your herd and add `defaults/mods/machine-add/herd.js`). Two files conflicted, both from `1007bca7`. The rule for each: upstream's design is the base, the fork's work layers on top, and only what's needed changes. Choices:
   - `defaults/frame/settings/main.js` imports: the fork's plus upstream's `openOverlay`. Upstream's `openHerd`, `herdCommand` and `accessLabel` go before the fork's search helpers. Upstream renamed the Machines section to Your herd in its `SECTIONS`; the fork's `GROUPS` keeps its pages and renames System's `machines` page to "Your herd".
   - `machines()`: upstream's page (status card, the Machines card with this computer, herd members, network machines and SSH machines, Other devices, Leave this herd, the herd error, and a device's own page), with the fork's search layered on: the Machines and Other devices cards go through `cardGroup`, each SSH machine and Add an SSH machine through `block`, and the footer notes hide while searching, as before. The status card, Leave this herd, the herd error and the device page stay out of search (see Settings search). Upstream's local `hidden` set of temporary machines is named `temporary`, since `hidden` is the fork's search helper. The page keeps upstream's 8 px spacing.
