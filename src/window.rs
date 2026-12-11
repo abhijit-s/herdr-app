@@ -33,7 +33,7 @@ use herdr_shell::action::ShellAction;
 use herdr_shell::{ShellRoot, ShellRuntime, Watcher};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -726,16 +726,26 @@ struct Watched {
     programs: Option<SystemTime>,
 }
 
-/// A click on a mod's system notification brings Herdr forward, then goes to
-/// that mod (alert.rs). Set up before any window opens, so a click that
-/// started Herdr isn't lost. Fork: one a program posted (`system.notify`)
-/// goes to the agent it named.
+/// A system notification click brings Herdr forward and runs its action or
+/// reaches the mod that posted it. Install this before opening a window so
+/// a click that started Herdr can still reach the mod. Fork: one a program
+/// posted (`system.notify`) goes to the agent it named.
 pub fn follow_notification_clicks(cx: &mut App) {
     cx.on_system_notification_response(|response, cx| {
         cx.activate(true);
         let main = cx.windows().into_iter().find_map(|w| w.downcast::<AppWindow>());
         if let Some(main) = main {
-            let _ = main.update(cx, |_, window, _| window.activate_window());
+            let _ = main.update(cx, |this, window, cx| {
+                window.activate_window();
+                if let Some(id) = response.tag.strip_prefix(&this.notification_prefix)
+                    && let Some(action) = this.take_notification_action(id)
+                {
+                    cx.dismiss_system_notification(&response.tag).detach();
+                    if let Some(name) = action["name"].as_str() {
+                        this.run(name, action["args"].clone(), window, cx);
+                    }
+                }
+            });
         }
         if !crate::alert::clicked(&response.tag)
             && let Some(main) = main
@@ -884,8 +894,9 @@ pub struct AppWindow {
     /// missing): a broken one is never written over.
     layout_file_ok: bool,
     written_view: String,
-    /// settings.json: zoom and sounds.
     person: settings::Person,
+    notification_prefix: String,
+    notification_actions: VecDeque<(String, Value)>,
     /// What the last command made or why it didn't (for callers that wait for it).
     reply: Option<Value>,
     /// The `where` label last written per terminal address.
@@ -1096,6 +1107,8 @@ impl AppWindow {
             layout_file_ok: true,
             written_view: String::new(),
             person: settings::Person::default(),
+            notification_prefix: format!("herdr-app/{:x}/", SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
+            notification_actions: VecDeque::new(),
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
@@ -3753,10 +3766,10 @@ impl AppWindow {
         }
     }
 
-    /// Tells the person an agent needs them or finished: Herdr's sounds, and a
-    /// toast (drawn by the `toast` mod; click it to go there) unless they're
-    /// looking at that agent. System notifications are a mod's (the shipped
-    /// `notifications`).
+    /// Plays the attention sound and, unless the person is looking at that agent,
+    /// posts a notification they can click to go there (a toast, or a system
+    /// one when `notifications` is `system`). Fork: the shipped `notifications`
+    /// mod posts its own system notifications, as `system_notifications` says.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         let settings = settings::get();
         if settings.sounds.enabled {
@@ -5718,14 +5731,17 @@ impl AppWindow {
                 return;
             }
             "app.settings" => {
-                // Once: a second press doesn't stack another; asking for a section opens it there.
                 let section = Self::owned(a, "section");
-                let open = self.overlays.iter().any(|o| o.id == "settings");
-                if open && section.is_some() {
-                    self.close_overlay("settings", window, cx);
-                }
-                if !open || section.is_some() {
-                    let spec = json!({ "mod": "frame-settings", "kind": "dialog", "width": 880, "props": { "section": section } });
+                if self.overlays.iter().any(|o| o.id == "settings") {
+                    self.raise_window("settings", cx);
+                    if let Some(copy) = self.copies.get("overlay:settings") {
+                        let command = section.map_or_else(|| "focus".into(), |section| format!("section:{section}"));
+                        mods::send_command_to(copy.id, &command);
+                    }
+                } else {
+                    let width = (f32::from(window.viewport_size().width) / settings::zoom() - 24.0).clamp(1.0, 920.0);
+                    let spec = json!({ "mod": "frame-settings", "kind": "window", "key": "settings", "frame": true,
+                        "width": width, "props": { "section": section } });
                     self.open_overlay("settings".into(), spec, window, cx);
                 }
                 return;
@@ -6028,6 +6044,26 @@ impl AppWindow {
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
+        if kind == OverlayKind::Toast && self.person.notifications == settings::NotificationDelivery::System {
+            let note = &spec["notification"];
+            let tag = format!("{}{id}", self.notification_prefix);
+            self.take_notification_action(&id);
+            // The platform only reports clicks. Bound the history of alerts that can still run an action.
+            if self.notification_actions.len() == 256
+                && let Some((old_id, _)) = self.notification_actions.pop_front()
+            {
+                cx.dismiss_system_notification(&format!("{}{old_id}", self.notification_prefix)).detach();
+            }
+            self.notification_actions.push_back((id, note["action"].clone()));
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: tag.into(),
+                title: note["title"].as_str().unwrap_or_default().to_owned().into(),
+                body: note["body"].as_str().unwrap_or_default().to_owned().into(),
+                actions: Vec::new(),
+                ..Default::default()
+            });
+            return;
+        }
         let key = spec.get("key").and_then(Value::as_str).filter(|k| !k.is_empty() && kind == OverlayKind::Window).map(str::to_owned);
         // One window per name: opening it again replaces it, in its place.
         let mut place = key.as_deref().and_then(movable::place_of);
@@ -6083,7 +6119,7 @@ impl AppWindow {
         let slot = format!("overlay:{id}");
         // The frame takes the keyboard first, so a mod that focuses itself while loading wins.
         let focus = cx.focus_handle();
-        if kind.modal_keys() {
+        if kind.modal_keys() || id == "settings" {
             focus.focus(window, cx);
         }
         if layout.is_none() {
@@ -6477,10 +6513,19 @@ impl AppWindow {
         }
     }
 
+    fn take_notification_action(&mut self, id: &str) -> Option<Value> {
+        let index = self.notification_actions.iter().position(|(key, _)| key == id)?;
+        self.notification_actions.remove(index).map(|(_, action)| action)
+    }
+
     /// Closes an overlay; a kept window stays closed on the next start too.
     /// The peek overlay closing (✕, Esc, the backdrop) ends the last popup's
     /// program, shown or hidden under it: nothing would show it again.
     fn close_overlay(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_notification_action(id).is_some() {
+            cx.dismiss_system_notification(&format!("{}{id}", self.notification_prefix)).detach();
+            return;
+        }
         if id == "core-update-error" {
             self.core_update_error_dismissed = crate::update::core().error;
             cx.notify();
@@ -14846,9 +14891,10 @@ export default class Recent extends View {
         let click = |tag: &str| SystemNotificationResponse { tag: tag.to_owned().into(), action_id: None };
         let main_js = r#"
 import { View, div } from "gpui-kit";
-import { systemNotify, withdrawSystemNotification, nextSystemNotificationClick, shared, setShared } from "herdr";
+import { systemNotify, withdrawSystemNotification, nextSystemNotificationClick, props, shared, setShared } from "herdr";
 export default class extends View {
   init(_props, cx) {
+    if (!props()?.listens) return;
     systemNotify({ tag: "t1", title: "Claude finished" });
     systemNotify({ tag: "t1", title: "Claude needs you", body: "approve Bash: make" });
     systemNotify({ tag: "t2", title: "Codex finished" });
@@ -14873,7 +14919,12 @@ export default class extends View {
         let (view, cx) = open_window(cx, "notes", main_js, json!({ "id": "notes", "type": "block", "content": { "mod": "notes" } }));
         cx.run_until_parked();
         let clicks = || crate::mods::shared("clicks").unwrap_or(json!([]));
-        assert_eq!(clicks(), json!(["t0"]), "the held click reaches its mod once it loads");
+        assert_eq!(clicks(), json!([]));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.open_overlay("listener".into(), json!({"kind": "window", "mod": "notes", "props": {"listens": true}}), window, cx);
+        }));
+        cx.run_until_parked();
+        assert_eq!(clicks(), json!(["t0"]), "only the listening copy takes the held click");
 
         let delivered: Vec<(String, String, String)> = cx.delivered_system_notifications().iter().map(|n| (n.tag.to_string(), n.title.to_string(), n.body.to_string())).collect();
         assert_eq!(delivered, [("herdr-mod/notes/t1".to_owned(), "Claude needs you".to_owned(), "approve Bash: make".to_owned())], "the same tag replaces, a withdrawn one goes");
@@ -14889,6 +14940,22 @@ export default class extends View {
         cx.simulate_system_notification_response(click("herdr-test"));
         cx.run_until_parked();
         assert_eq!(clicks(), json!(["t0", "t1"]));
+
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            let note = json!({"kind": "toast", "notification": {
+                "title": "Saved", "action": {"name": "app.settings", "args": {"section": "alerts"}},
+            }});
+            this.open_overlay("in-app".into(), note.clone(), window, cx);
+            assert!(this.overlays.iter().any(|o| o.id == "in-app"));
+            this.person.notifications = crate::settings::NotificationDelivery::System;
+            this.open_overlay("system".into(), note, window, cx);
+            assert!(!this.overlays.iter().any(|o| o.id == "system"));
+        }));
+        let sent = cx.shown_system_notifications().last().unwrap().clone();
+        assert_eq!(sent.title.as_ref(), "Saved");
+        cx.simulate_system_notification_response(click(&sent.tag));
+        assert!(cx.dismissed_system_notifications().contains(&sent.tag));
+        cx.update(|_, cx| assert!(view.read(cx).overlays.iter().any(|o| o.id == "settings")));
     }
 
     #[test]

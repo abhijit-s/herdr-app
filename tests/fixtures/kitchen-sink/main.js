@@ -120,6 +120,9 @@ import {
   window as herdrWindow,
   setWindowTitle,
   setBadge,
+  systemNotify,
+  withdrawSystemNotification,
+  nextSystemNotificationClick,
   placement,
   theme as herdrTheme,
   themes,
@@ -149,9 +152,6 @@ import {
   layoutSpacing,
   modActions,
   menuItems,
-  systemNotify,
-  withdrawSystemNotification,
-  nextSystemNotificationClick,
   toastLooks,
   gitStatus,
   nextGitStatus,
@@ -479,13 +479,13 @@ export default class KitchenSink extends View {
     void cardInfoPreview(null);
     void fitHeaderInfo([{ sep: "", text: "main", ask: false }], 200, 12);
     void headerTextWidth("main", 12);
-    systemNotify({ tag: "ks", title: "Kitchen Sink" });
-    withdrawSystemNotification("ks");
     void layouts();
     void commands();
     void herdrWindow();
     setWindowTitle("Kitchen Sink");
     setBadge("1");
+    systemNotify({ tag: "ks", title: "Kitchen Sink", body: "Loaded" });
+    withdrawSystemNotification("ks");
     void placement();
     void herdrTheme();
     void themes();

@@ -544,17 +544,17 @@ export function setBadge(text: string | null): null;
 /** Posts a native notification (Notification Center on macOS) as Herdr. A newer one from this mod
  *  with the same `tag` replaces the older one; another mod's tags never clash with yours. Nothing
  *  decides for you when to post: check `window().active` yourself if it should only show while
- *  the person is away. Builds not run from an app bundle post nothing. Fork: `agent` makes it an
- *  agent's notification, which plays the person's `notification_sounds` sound for that state and
- *  takes their `notification_marks` and `notification_icons` (`app`: the agent's `app`, for its
- *  glyph and program icon). */
+ *  the person is away. On macOS this requires an app bundle and notification permission. Fork:
+ *  `agent` makes it an agent's notification, which plays the person's `notification_sounds` sound
+ *  for that state and takes their `notification_marks` and `notification_icons` (`app`: the
+ *  agent's `app`, for its glyph and program icon). */
 export function systemNotify(notification: { tag: string; title: string; body?: string; agent?: { app: string | null; state: "blocked" | "error" | "done" } }): null;
 
 /** Takes down this mod's notification with `tag`, if it is still up. */
 export function withdrawSystemNotification(tag: string): null;
 
 /** Waits for a click on a notification this mod posted, after Herdr comes forward. A click on one
- *  from an earlier run (it can start Herdr) waits until this mod loads.
+ *  from an earlier run waits for a listening copy if the OS opens Herdr.
  *   cx.spawn(async () => { for (;;) { const { tag } = await nextSystemNotificationClick(); ... } }); */
 export function nextSystemNotificationClick(): Promise<{ tag: string }>;
 
@@ -734,8 +734,8 @@ export function openOverlay(spec: OverlaySpec): string;
  *  dialog or popup. A kept window closed this way stays closed. */
 export function closeOverlay(id: string): null;
 
-/** Posts a notification. Shown by the `toast` mod (replaceable), which runs `action` when clicked.
- *  Herdr posts one itself when an agent needs you or finished while you weren't looking. Returns its id. */
+/** Posts a notification using the delivery selected in Settings > Alerts. Clicking runs `action`
+ *  in the session that posted it. Returns its id. */
 export function notify(n: {
   title: string;
   body?: string;

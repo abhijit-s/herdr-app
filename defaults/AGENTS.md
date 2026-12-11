@@ -394,12 +394,10 @@ Properties any node can have:
   handle Ctrl-clicks (Cmd-clicks on macOS) in terminals, in order. Clone a
   shipped layout before adding link handlers.
 - Root only: `"toast": "my-toast"` chooses the mod that shows notifications
-  (Herdr's own and every `notify()`), in place of the shipped `toast`; an
-  unknown mod logs a warning and falls back to `toast`. It gets the same
-  `props()`: `{title, body, level, icon, action, timeout, overlay}` (`timeout`
-  is optional). A mod that hands them to the system instead
-  (`exec("notify-send", ...)`) closes itself at once
-  with `closeOverlay(props().overlay)`.
+  in In-app mode, including Herdr's own alerts and every `notify()` call.
+  An unknown mod logs a warning and falls back to the shipped `toast`.
+  The mod gets `props()` with `{title, body, level, icon, action, timeout, overlay}`
+  (`timeout` is optional).
 - Colors are theme names (`border`, `accent`, `surface`, ...) or `#rrggbb[aa]`.
 
 A personal terminal menu replaces the whole menu; it doesn't merge items.
@@ -1061,7 +1059,7 @@ The main ones:
   column holding the tab block, `terminal_padding` `[x, y]` the root's; `reset` lists
   names to put back as the file has them),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
-- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name, props?}` (as the overlay its mod.json describes, `props` being what its `props()` holds; again: closes it, or opens it afresh with other props), `overlay.close {id?}`, `toast.dismiss_all` (closes every toast without running its action; the palette's Dismiss notifications), `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (a Settings page: `themes`, `layout`, `window`, `panes`, `zoom`, `fonts`, `grid`, `rendering`, `keyboard` (macOS), `mouse`, `activity`, `alerts`, `machines`, `updates`, `privacy`, or `mod:<name>` for a mod's own settings; `look` and `text` are aliases for Themes and Zoom)
+- App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name, props?}` (as the overlay its mod.json describes, `props` being what its `props()` holds; again: closes it, or opens it afresh with other props), `overlay.close {id?}`, `toast.dismiss_all` (closes every toast without running its action; the palette's Dismiss notifications), `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}` (open or raise the movable Settings window, on a page when given: `themes`, `layout`, `window`, `panes`, `zoom`, `fonts`, `grid`, `rendering`, `keyboard` (macOS), `mouse`, `activity`, `alerts`, `machines`, `updates`, `privacy`, or `mod:<name>` for a mod's own settings; `look` and `text` are aliases for Themes and Zoom)
   (Machines lists, updates, renames and removes ssh machines; settings edit the same files you do; its search field, focused by cmd-f or ctrl-f or by typing, finds a setting by its name, description or settings.json key, such as `cell_rounding`, and shows each page's matches with their controls).
   `app.check_updates` (check on demand, including when automatic checks are off), `app.download_update` (stage a release reported by `updates().app.available`), `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
@@ -1133,12 +1131,14 @@ What's about the user, never a look:
 - `ui_text_scale` (0.8 to 1.3, default 1): the panels' text only, on top of their zoom: mods' `text_size(...)` (px or `"1rem"`), px and rem `line_height`s, editor `font_size`, and Herdr's own panel text. The window's rem leaves it out, so rem spacing, icons, row heights and terminals keep their size, and a big scale can crowd a fixed-height row.
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
-  it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. Alerts of one kind within 3 seconds of the last
+  it, Herdr plays a sound and (unless they're looking) posts a notification
+  that goes there when clicked. Alerts of one kind within 3 seconds of the last
   share one toast ("3 agents finished", names newest first; a click goes to
   the newest). `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
+- `notifications`: `"in_app"` (default) shows app and agent notifications as
+  toasts. `"system"` sends them to the OS. Change this live in Settings > Alerts.
 - `resume_agents`: `"ask"` (default), `"auto"` or `"off"`: what happens after Herdr starts or reconnects to the core when recorded agents (see `resume` in Programs) are in terminals back to a bare shell, as after a reboot. `ask`: one toast, "Resume N sessions", whose click runs `session.resume`; `auto`: resumes them at once; `off`: leaves the shells (records are still kept, and `session.resume` still works). Settings > Agents > Activity has it under After a restart, as "Resume agents after restart".
 - `system_notifications`: `"background"` (default), `"always"` or `"off"`.
   The same alerts also go to the system's notification center, posted by
@@ -1680,8 +1680,11 @@ Rules:
   an icon once every 900 ms: a ring spinner, e.g.
   `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
-  `.transition(...)` for changes: they run without your script and stop
-  when not shown. Timers are for data (a clock, a fetch), and only as often
+  `.transition(...)` for changes. These animations run without your script
+  and stop when hidden. An SVG spin or an opacity loop on a plain SVG can
+  reuse the window's rendered scene. Other loops and active transitions can
+  rebuild the native view every frame, so keep those animated views small.
+  Timers are for data (a clock, a fetch), and only as often
   as what they show changes. Mod timers keep running while the window is
   hidden. To pause a stream or poll, check `window()?.visible` in the timer
   and stop when it turns false. Read it in `render` and restart when true.
@@ -1843,8 +1846,8 @@ All of it is in `herdr.d.ts`. In short:
   returns an id; the mod gets `props().overlay` and closes itself with
   `closeOverlay(id)`; Esc closes the top dialog or popup. `frame: "none"`
   drops Herdr's border, corners and shadow so the mod draws its own.
-  `notify({ title, body, level, icon, timeout })` posts a notification, drawn by the layout-chosen mod
-  (default: `toast`) in an overlay as wide as its content (200 to 340 px) and at least 40 px high, 72 with a body (blank text is none),
+  `notify({ title, body, level, icon, timeout })` posts a notification using the
+  delivery selected in Settings > Alerts. In-app delivery uses the layout's toast mod (default: `toast`), in an overlay as wide as its content (200 to 340 px) and at least 40 px high, 72 with a body (blank text is none),
   growing to show the whole text, wrapped (`props().fitHeight`, from `props().toast_height` up), unless a `height`
   is set or the design is a pill or banner (one line). Toasts past the window's far edge scroll.
   It goes after `timeout` ms when given (the person's `toast_duration` doesn't change it), else after
@@ -1913,16 +1916,17 @@ All of it is in `herdr.d.ts`. In short:
   replaces the older one; other mods' tags never clash with yours. `withdrawSystemNotification(tag)`
   takes it down. `nextSystemNotificationClick()` resolves with `{ tag }` when the person clicks
   one this mod posted, after Herdr comes forward; the mod decides what a click does
-  (e.g. `run("agent.focus", { terminal })`). A click on one from an earlier run (it can start
-  Herdr) waits until this mod loads. Herdr posts none on its own, and decides nothing about when:
-  check `window().active` if one should only show while the person is away. macOS asks permission
-  the first time; Send a test notification in Settings > Alerts (`app.test_notification`) asks
-  while the person is there. A build not run from an app bundle posts none.
+  (e.g. `run("agent.focus", { terminal })`). If the OS launches Herdr from a notification,
+  the click waits until a copy of the mod calls `nextSystemNotificationClick()`.
+  Check `window().active` if a mod's notification should only show while the person is away.
+  On macOS, run Herdr from an app bundle and use Send a test notification in Settings > Alerts
+  (`app.test_notification`) to request permission the first time.
   Fork: `agent: { app, state }` (state `blocked`, `error` or `done`) gives it the person's
   `notification_sounds`, `notification_marks` and `notification_icons` for that agent. The
   shipped `notifications` mod posts the agent alerts this way; Herdr runs it in every layout
   without drawing it (a background mod).
-- `notify({ ..., action: { name, args } })`: the toast runs the command when clicked.
+- `notify({ ..., action: { name, args } })` runs the command when clicked. System
+  notification actions for `notify()` are available in the session that posted them.
 - This copy: `props()`, `shared(key)` / `setShared(key, value)` (every mod
   sees it; setting re-renders the copies that read that key), `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).

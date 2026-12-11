@@ -310,8 +310,6 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         ("cardInfoPreview", Value::Null),
         ("fitHeaderInfo", json!([{ "sep": "", "text": "main", "ask": false }])),
         ("headerTextWidth", json!(24)),
-        ("systemNotify", Value::Null),
-        ("withdrawSystemNotification", Value::Null),
     ];
 
     let mut module = HostModule::new("herdr").declarations(declarations);
@@ -363,6 +361,8 @@ fn build_herdr_stub(state: Rc<RefCell<StubState>>) -> HostModule {
         "setAgentOrder",
         "setWindowTitle",
         "setBadge",
+        "systemNotify",
+        "withdrawSystemNotification",
         "presentUpdateNotes",
         "openOverlay",
         "closeOverlay",

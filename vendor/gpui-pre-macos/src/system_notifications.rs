@@ -263,8 +263,7 @@ impl NotificationCenter {
         });
         self.center
             .requestAuthorizationWithOptions_completionHandler(
-                // HERDR: without Badge, macOS hides the Dock badge that mods
-                // set with setBadge.
+                // Without Badge, macOS hides the Dock badge that mods set with setBadge.
                 UNAuthorizationOptions::Alert
                     | UNAuthorizationOptions::Sound
                     | UNAuthorizationOptions::Badge,
