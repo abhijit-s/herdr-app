@@ -2394,10 +2394,16 @@ test("app.settings on the open window shows the section it names, and reads sett
   expect(view.person).toEqual({ telemetry: false });
 });
 
-test("Show notifications writes notifications: system, and In-app leaves the key out", () => {
-  const pick = (person: Record<string, any>, label: string) => click(person, {}, `st-notifications-${label}`, ["choicePicker"], "alerts");
-  expect(pick({}, "System")).toEqual({ notifications: "system" });
-  expect(pick({ notifications: "system", dock_badge: false }, "In-app")).toEqual({ dock_badge: false });
+test("Show notifications is the one notifications row, and it writes system_notifications", () => {
+  const pick = (person: Record<string, any>, label: string) => click(person, {}, `st-sn-${label}`, ["choicePicker"], "alerts");
+  expect(pick({}, "Always")).toEqual({ system_notifications: "always" });
+  expect(pick({ dock_badge: false }, "In-app only")).toEqual({ dock_badge: false, system_notifications: "off" });
+  expect(pick({ system_notifications: "off" }, "When away")).toEqual({});
+  const view = new Settings();
+  view.person = {};
+  const shown = textsOf(view.page("alerts", new Proxy({}, { get: () => "#000000" }), {}));
+  expect(shown.filter((s) => s === "Show notifications")).toHaveLength(1);
+  expect(shown).not.toContain("System notifications");
 });
 
 test("a second change waits for the first one's write, then writes over it", async () => {
