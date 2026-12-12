@@ -498,15 +498,11 @@ const RESUME_AGENTS = [
   ["auto", "Auto"],
   ["off", "Off"],
 ];
-// notifications: where the app shows its alerts (absent is in_app).
-const NOTIFICATION_DELIVERY = [
-  ["in_app", "In-app"],
-  ["system", "System"],
-];
+// system_notifications: where app and agent alerts show (absent is background).
 const SYSTEM_NOTIFICATIONS = [
   ["background", "When away"],
   ["always", "Always"],
-  ["off", "Off"],
+  ["off", "In-app only"],
 ];
 
 // notification_sounds: silent, the system's sound, or one per state (Glass, Purr, Basso).
@@ -3371,14 +3367,7 @@ export default class Settings extends View {
         this.row(
           t,
           "Show notifications",
-          "Choose where Herdr shows app and agent alerts.",
-          this.choicePicker(t, "st-notifications", "notifications", NOTIFICATION_DELIVERY),
-          "notifications",
-        ),
-        this.row(
-          t,
-          "System notifications",
-          "When away: only while Herdr isn't the app in front. Never for the agent you're looking at. Posted by the notifications mod.",
+          "Where app and agent alerts show. When away: toasts, and agent alerts also in the system's notification center while Herdr isn't the app in front. Always: the notification center only. In-app only: toasts. Never for the agent you're looking at.",
           this.choicePicker(t, "st-sn", "system_notifications", SYSTEM_NOTIFICATIONS),
           "system_notifications",
         ),

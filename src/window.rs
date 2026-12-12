@@ -3768,9 +3768,9 @@ impl AppWindow {
     }
 
     /// Plays the attention sound and, unless the person is looking at that agent,
-    /// posts a notification they can click to go there (a toast, or a system
-    /// one when `notifications` is `system`). Fork: the shipped `notifications`
-    /// mod posts its own system notifications, as `system_notifications` says.
+    /// posts a notification they can click to go there: a toast, or, with
+    /// `system_notifications: always`, only the one the shipped
+    /// `notifications` mod posts.
     fn alert(&mut self, addr: &str, alert: model::Alert, looking: bool, window: &mut Window, cx: &mut Context<Self>) {
         let settings = settings::get();
         if settings.sounds.enabled {
@@ -3801,7 +3801,7 @@ impl AppWindow {
         if alert.needs_you() && settings.dock_bounce && !self.window_active {
             window.request_attention();
         }
-        if self.notifications_mod_posts(settings.system_notifications) {
+        if self.delivers_to_system() && !background_mods().is_empty() {
             return;
         }
         let agent = AlertedAgent { address: addr.to_owned(), name, place };
@@ -3816,13 +3816,13 @@ impl AppWindow {
         }
     }
 
-    /// Fork: with system delivery, an alert's toast would become a plain system
-    /// notification beside the one the notifications mod posts for the same
-    /// alert (dressed, withdrawn when seen), so the mod's stands alone.
-    fn notifications_mod_posts(&self, policy: settings::SystemNotifications) -> bool {
-        self.person.notifications == settings::NotificationDelivery::System
-            && crate::alert::notify_to(policy, self.window_active, false) == crate::alert::NotifyTo::System
-            && !background_mods().is_empty()
+    /// Fork: `system_notifications` alone decides where alerts show (upstream's
+    /// `notifications` key is not read). `always` sends every toast to the
+    /// system's notification center, an agent alert's as the notifications
+    /// mod's (dressed, withdrawn when seen); `background` keeps toasts in the
+    /// window beside the mod's notifications while Herdr isn't in front.
+    fn delivers_to_system(&self) -> bool {
+        self.person.system_notifications == settings::SystemNotifications::Always
     }
 
     /// Puts an alert in the toast of an alert of the same kind that came
@@ -6057,7 +6057,7 @@ impl AppWindow {
             Some("window") => OverlayKind::Window,
             _ => OverlayKind::Dialog,
         };
-        if kind == OverlayKind::Toast && self.person.notifications == settings::NotificationDelivery::System && spec["in_app"] != json!(true) {
+        if kind == OverlayKind::Toast && self.delivers_to_system() && spec["in_app"] != json!(true) {
             let note = &spec["notification"];
             let tag = format!("{}{id}", self.notification_prefix);
             self.take_notification_action(&id);
@@ -14653,13 +14653,13 @@ export default class Recent extends View {
         in_own_process("alert_once");
     }
 
-    /// With `notifications: system`, an agent alert's toast would become a
-    /// system notification of its own beside the notifications mod's: only the
-    /// mod's is posted. A `system.notify` that its policy sends to a toast
-    /// stays a toast.
+    /// With `system_notifications: always`, an agent alert's toast would become
+    /// a system notification of its own beside the notifications mod's: only
+    /// the mod's is posted. A `system.notify` that
+    /// its policy sends to a toast stays a toast.
     #[gpui::test]
     fn alert_once(cx: &mut gpui::TestAppContext) {
-        use crate::settings::{NotificationDelivery, SystemNotifications};
+        use crate::settings::SystemNotifications;
         use serde_json::json;
         if !running_alone("alert_once") {
             return;
@@ -14672,7 +14672,6 @@ export default class Recent extends View {
             cx.update(|window, cx| view.update(cx, |this, cx| {
                 this.person.sounds.enabled = false;
                 this.person.system_notifications = SystemNotifications::Always;
-                this.person.notifications = NotificationDelivery::System;
                 this.apply_look(window, cx);
                 this.window_active = false;
                 if crate::mods::publish_window(this.window_json(window)) {
@@ -14687,6 +14686,27 @@ export default class Recent extends View {
         list("blocked", cx);
         let posted: Vec<String> = cx.shown_system_notifications()[before..].iter().map(|n| n.tag.to_string()).collect();
         assert_eq!(posted, ["herdr-mod/notifications/agent:t1"], "one notification, the mod's");
+        assert!(!view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast)), "always: no toast beside the mod's");
+
+        // When away, with Herdr away: the mod's notification and the toast both.
+        let away = |state: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| view.update(cx, |this, cx| {
+                this.person.system_notifications = SystemNotifications::Background;
+                this.apply_look(window, cx);
+                this.window_active = false;
+                if crate::mods::publish_window(this.window_json(window)) {
+                    this.refresh_snapshot_mods(cx);
+                }
+                this.terminals_listed(json!({ "terminals": [{ "address": "t1", "name": "Claude", "status": { "state": state, "app": "claude-code" } }] }), window, cx);
+            }));
+            cx.run_until_parked();
+        };
+        away("working", cx);
+        let before = cx.shown_system_notifications().len();
+        away("blocked", cx);
+        let posted: Vec<String> = cx.shown_system_notifications()[before..].iter().map(|n| n.tag.to_string()).collect();
+        assert_eq!(posted, ["herdr-mod/notifications/agent:t1"], "when away: the mod's notification, once");
+        assert!(view.read_with(cx, |this, _| this.overlays.iter().any(|o| o.kind == super::OverlayKind::Toast)), "when away: the toast shows too");
 
         let before = cx.shown_system_notifications().len();
         cx.update(|window, cx| view.update(cx, |this, cx| {
@@ -15010,9 +15030,15 @@ export default class extends View {
             let note = json!({"kind": "toast", "notification": {
                 "title": "Saved", "action": {"name": "app.settings", "args": {"section": "alerts"}},
             }});
+            this.person.system_notifications = crate::settings::SystemNotifications::Off;
             this.open_overlay("in-app".into(), note.clone(), window, cx);
             assert!(this.overlays.iter().any(|o| o.id == "in-app"));
-            this.person.notifications = crate::settings::NotificationDelivery::System;
+            // When away keeps every toast in the window, Herdr in front or not.
+            this.person.system_notifications = crate::settings::SystemNotifications::Background;
+            this.window_active = false;
+            this.open_overlay("away".into(), note.clone(), window, cx);
+            assert!(this.overlays.iter().any(|o| o.id == "away"), "a toast stays in the window when away");
+            this.person.system_notifications = crate::settings::SystemNotifications::Always;
             this.open_overlay("system".into(), note, window, cx);
             assert!(!this.overlays.iter().any(|o| o.id == "system"));
         }));
