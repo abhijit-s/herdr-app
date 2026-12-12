@@ -1,13 +1,14 @@
 //! System notifications mods post (`systemNotify`). Each carries the posting
 //! mod's name in its tag, so a click goes back to that mod, also a click on one
 //! from an earlier run (it can start Herdr): that one is held until a mod with
-//! that name loads.
+//! that name listens.
 //!
 //! Fork: an agent notification's look (`systemNotify({ agent })`: the person's
 //! notification sounds, marks and program icons), the toast titles, and
 //! `system.notify` for programs.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use gpui::{App, SystemNotification, SystemNotificationSound};
@@ -42,7 +43,7 @@ pub fn test_notification() -> SystemNotification {
     SystemNotification {
         tag: "herdr-test".into(),
         title: "Herdr can reach you here".into(),
-        body: "Mods that post system notifications show like this.".into(),
+        body: "System notifications from Herdr look like this.".into(),
         actions: Vec::new(),
         ..Default::default()
     }
@@ -51,11 +52,11 @@ pub fn test_notification() -> SystemNotification {
 thread_local! {
     /// Where each loaded copy's clicks go: (mod, sender).
     static LISTENERS: RefCell<Vec<(String, async_channel::Sender<String>)>> = const { RefCell::new(Vec::new()) };
-    /// Clicks for a mod not loaded yet: (mod, tag).
-    static HELD: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Clicks for a mod without a listener yet: (mod, tag).
+    static HELD: RefCell<VecDeque<(String, String)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-/// Clicks on the notifications `mod_name` posted, for one loaded copy. Clicks
+/// Clicks on the notifications `mod_name` posted, for one listening copy. Clicks
 /// held for that mod go to it now.
 pub fn listen(mod_name: &str) -> async_channel::Receiver<String> {
     let (tx, rx) = async_channel::unbounded();
@@ -69,8 +70,8 @@ pub fn listen(mod_name: &str) -> async_channel::Receiver<String> {
     rx
 }
 
-/// Delivers a click to every loaded copy of the mod that posted it, or holds
-/// it until one loads. Returns whether a mod posted it.
+/// Delivers a click to every listening copy of the mod that posted it, or
+/// holds it until a copy listens. Returns whether a mod posted it.
 pub fn clicked(system_tag: &str) -> bool {
     let Some((name, tag)) = parse(system_tag) else { return false };
     let delivered = LISTENERS.with_borrow_mut(|listeners| {
@@ -84,7 +85,12 @@ pub fn clicked(system_tag: &str) -> bool {
         any
     });
     if !delivered {
-        HELD.with_borrow_mut(|held| held.push((name.to_owned(), tag.to_owned())));
+        HELD.with_borrow_mut(|held| {
+            if held.len() == 64 {
+                held.pop_front();
+            }
+            held.push_back((name.to_owned(), tag.to_owned()));
+        });
     }
     true
 }
@@ -420,7 +426,7 @@ pub fn notify_to(mode: SystemNotifications, app_active: bool, urgent: bool) -> N
 
 /// Which agent a `system.notify` click focuses, by tag: the newest few.
 #[derive(Debug, Default)]
-pub struct NotifyClicks(std::collections::VecDeque<(String, String)>);
+pub struct NotifyClicks(VecDeque<(String, String)>);
 
 /// How many clickable `system.notify` notifications are remembered.
 const NOTIFY_CLICKS_KEPT: usize = 64;

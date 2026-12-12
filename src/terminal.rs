@@ -3139,7 +3139,7 @@ enum RowOp {
 struct PaintedRow {
     cells: Rc<Vec<vt::Cell>>,
     cursor: Option<usize>,
-    ops: Rc<Vec<RowOp>>,
+    ops: Vec<RowOp>,
 }
 
 /// This frame's row drawings: a row that is the same `Rc` as one painted last
@@ -3152,16 +3152,13 @@ fn keep_rows(
     cursor: Option<(u16, u16)>,
     mut build: impl FnMut(&[vt::Cell], Option<usize>) -> Vec<RowOp>,
 ) -> Vec<PaintedRow> {
-    let kept: HashMap<(*const Vec<vt::Cell>, Option<usize>), &Rc<Vec<RowOp>>> =
-        last.iter().map(|p| ((Rc::as_ptr(&p.cells), p.cursor), &p.ops)).collect();
+    let mut kept: HashMap<_, _> =
+        last.into_iter().map(|p| ((Rc::as_ptr(&p.cells), p.cursor), p.ops)).collect();
     rows.iter()
         .enumerate()
         .map(|(y, row)| {
             let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-            let ops = match kept.get(&(Rc::as_ptr(row), column)) {
-                Some(ops) => Rc::clone(ops),
-                None => Rc::new(build(row, column)),
-            };
+            let ops = kept.remove(&(Rc::as_ptr(row), column)).unwrap_or_else(|| build(row, column));
             PaintedRow { cells: row.clone(), cursor: column, ops }
         })
         .collect()

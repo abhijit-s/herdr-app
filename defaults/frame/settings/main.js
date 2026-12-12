@@ -2,13 +2,12 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layoutSpacing, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, notify, window, headerInfoPreview, cardInfoPreview, modSchemas, modSettings, setModSetting, toastLooks, CursorPreview } from "herdr";
+import { hc, exec, run, theme, themes, fonts, updates, telemetry, settings, layout, layoutOptions, unavailableLayoutOptions, layoutSpacing, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, openOverlay, nextCommand, notify, window, headerInfoPreview, cardInfoPreview, modSchemas, modSettings, setModSetting, toastLooks, CursorPreview } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
-function openHerd(tab, herdSsh) {
-  return openOverlay({ mod: "machine-add", kind: "dialog", width: 620, modal: true, props: { tab, herdSsh } });
-}
+// Your herd (network status, members, devices) only with HERDR_HERD=1; else the page lists SSH machines.
+const herdEnabled = () => Boolean(shared("herd.enabled"));
 
 async function herdCommand(args) {
   const r = await hc(["--json", ...args]);
@@ -176,7 +175,7 @@ const GROUPS = [
   { id: "input", title: "Input", icon: "keyboard", pages: [...(window()?.platform === "macos" ? [["keyboard", "Keyboard"]] : []), ["mouse", "Mouse"]] },
   { id: "agents", title: "Agents", icon: "bell", pages: [["activity", "Activity"], ["alerts", "Alerts"]] },
   ...(MOD_SCHEMAS.length ? [{ id: "mods", title: "Mods", icon: "puzzle", pages: MOD_SCHEMAS.map((m) => [`mod:${m.mod}`, m.title]) }] : []),
-  { id: "system", title: "System", icon: "server", pages: [["machines", "Your herd"], ["updates", "Updates"], ["privacy", "Privacy"]] },
+  { id: "system", title: "System", icon: "server", pages: [["machines", herdEnabled() ? "Your herd" : "Machines"], ["updates", "Updates"], ["privacy", "Privacy"]] },
 ];
 const PAGES = GROUPS.flatMap((g) => g.pages.map(([id, title]) => ({ id, title, group: g.id })));
 // Sections named before the pages were grouped.
@@ -499,6 +498,11 @@ const RESUME_AGENTS = [
   ["auto", "Auto"],
   ["off", "Off"],
 ];
+// notifications: where the app shows its alerts (absent is in_app).
+const NOTIFICATION_DELIVERY = [
+  ["in_app", "In-app"],
+  ["system", "System"],
+];
 const SYSTEM_NOTIFICATIONS = [
   ["background", "When away"],
   ["always", "Always"],
@@ -750,6 +754,11 @@ export default class Settings extends View {
       if (this.section === "machines") await this.loadMachines();
       cx.notify();
     });
+    // Settings is a window that stays open: app.settings raises it and says "focus", or
+    // "section:<id>" to show that page.
+    cx.spawn(async (cx) => {
+      for (let command; (command = await nextCommand()); ) this.command(command, cx);
+    });
     // After "Check now": follow the look (the answer comes from the app), then
     // "Up to date" for a moment.
     cx.timer.every(300, (cx) => {
@@ -766,7 +775,7 @@ export default class Settings extends View {
         });
         return;
       }
-      if (this.section !== "machines") return;
+      if (this.section !== "machines" || window()?.visible === false || this.herdBusy || Object.keys(this.machineBusy).length) return;
       cx.spawn(async (cx) => {
         await this.loadMachines();
         cx.notify();
@@ -850,10 +859,14 @@ export default class Settings extends View {
 
   // Changes settings.json the way an agent would: read, change, write back
   // only if nobody changed it meanwhile (else read again and redo). Says so
-  // when it couldn't.
+  // when it couldn't. One save at a time, in click order: each reads what the
+  // one before it wrote.
   change(edit, cx) {
     cx.spawn(async (cx) => {
-      const failed = await this.save(edit);
+      const pending = (this.pendingSave ?? Promise.resolve()).then(() => this.save(edit));
+      this.pendingSave = pending;
+      const failed = await pending;
+      if (this.pendingSave === pending) this.pendingSave = null;
       if (failed) notify({ ...failed, level: "error" });
       cx.notify();
     });
@@ -921,6 +934,49 @@ export default class Settings extends View {
 
   close() {
     closeOverlay(props().overlay);
+  }
+
+  // What app.settings sends the open window: "focus", or "section:<id>" (an app.settings section).
+  command(command, cx) {
+    if (command.startsWith("section:")) this.go(pageFor(command.slice("section:".length)), cx);
+    else if (command === "focus") this.handle.focus();
+    else return;
+    this.reload(cx);
+  }
+
+  // settings.json again: it may have changed while the window stayed open behind others.
+  // After any save in flight, so the read can't show the file from before it.
+  reload(cx) {
+    cx.spawn(async (cx) => {
+      await this.pendingSave;
+      await this.load(true);
+      cx.notify();
+    });
+  }
+
+  // Esc backs out one step: a picker, a rename or a confirmation, a device's page, then the window.
+  dismiss(cx) {
+    if (this.picking) this.picking = null;
+    else if (this.machineEdit || this.herdConfirm) {
+      this.machineEdit = null;
+      this.herdConfirm = null;
+    } else if (this.herdDevice) {
+      this.herdDevice = null;
+      this.herdError = null;
+    } else return this.close();
+    this.handle.focus();
+    cx.notify();
+  }
+
+  // Add a machine is a dialog of its own: Settings closes, and its back button opens Your herd again.
+  openMachineAdd(tab, herdSsh) {
+    const { width } = globalThis.window.viewport_size();
+    this.close();
+    openOverlay({
+      mod: "machine-add", kind: "dialog", modal: true,
+      width: Math.min(920, Math.max(1, width / settings().zoom - 24)),
+      props: { from: "settings", tab, herdSsh },
+    });
   }
 
   // Search ---------------------------------------------------------------
@@ -1035,7 +1091,7 @@ export default class Settings extends View {
     this.themeScrolledFor = null;
     this.picking = null;
     this.machineEdit = null;
-    this.herdConfirm = false;
+    this.herdConfirm = null;
     this.herdDevice = null;
     this.handle.focus();
     if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
@@ -2795,10 +2851,21 @@ export default class Settings extends View {
 
   // Machines -------------------------------------------------------------
 
-  async loadMachines() {
-    if (this.machineLoading) return;
+  // One read at a time: a caller while one runs gets that one.
+  loadMachines() {
+    this.machineLoad ??= this.readMachines().finally(() => { this.machineLoad = null; });
+    return this.machineLoad;
+  }
+
+  // After a change: a read already running may have started before it, so read once more.
+  async refreshMachines() {
+    await this.machineLoad;
+    await this.loadMachines();
+  }
+
+  async readMachines() {
     this.machineLoading = true;
-    const herd = herdCommand(["network", "status"]).catch(error => ({ error }));
+    const herd = herdEnabled() ? herdCommand(["network", "status"]).catch(error => ({ error })) : Promise.resolve(null);
     if (window()?.platform === "windows") {
       try {
         const w = await exec("wsl.exe", ["--list", "--quiet"]);
@@ -2849,10 +2916,11 @@ export default class Settings extends View {
       } catch (e) {
         this.machineResults[machine] = { message: String(e), ok: false };
       } finally {
+        // Busy until the list shows the change, so the row doesn't flash its old state.
+        await this.refreshMachines();
         delete this.machineBusy[machine];
+        cx.notify();
       }
-      await this.loadMachines();
-      cx.notify();
     });
   }
 
@@ -2880,7 +2948,7 @@ export default class Settings extends View {
     const state = String(m.state ?? "unknown").replace(/[_-]/g, " ");
     const color = ["connected", "online"].includes(m.state) ? t.ansi2 : ["connecting", "reconnecting"].includes(m.state) ? t.working : t.blocked;
     const result = this.machineResults[m.name];
-    const members = this.herd?.members ?? [];
+    const members = herdEnabled() ? this.herd?.members ?? [] : [];
     const shadow = m.shadows_network && members.find(member => member.name === m.shadows_network);
     const controls = h_flex().max_w_full().flex_wrap().gap(6).items_center();
     if (busy) controls.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child(busy === "update" ? "Updating…" : busy === "rename" ? "Renaming…" : "Removing…"));
@@ -2889,14 +2957,15 @@ export default class Settings extends View {
         if (!this.herdBusy) controls.child(this.button(t, `st-switch-${m.name}`, "Switch to herd", (_e, cx) => {
           this.herdAction(["machine", "rm", "--ssh", m.name], cx);
         }));
-      } else if (this.herd?.admin && !members.some(member => member.name === m.name)) {
-        controls.child(this.button(t, `st-add-herd-${m.name}`, "Add to herd", () => openHerd("invite", {
+      } else if (herdEnabled() && this.herd?.admin && !members.some(member => member.name === m.name)) {
+        controls.child(this.button(t, `st-add-herd-${m.name}`, "Add to herd", () => this.openMachineAdd("invite", {
           name: m.name, target: m.target, existing: true,
         })));
       }
       if (this.olderCore(m.version, localVersion)) controls.child(this.button(t, `st-m-update-${m.name}`, "Update", (_e, cx) => this.machineAction(m.name, "update", cx)));
       for (const [action, label] of [["rename", "Rename"], ["rm", "Remove"]]) {
-        if (action === "rm" && shadow) continue;
+        // While its confirmation shows, Remove is the confirmation's button, not this one.
+        if (action === "rm" && (shadow || edit?.action === "rm")) continue;
         controls.child(this.button(t, `st-m-${action}-${m.name}`, label, (_e, cx) => {
           this.machineEdit = { machine: m.name, action, name: m.name };
           if (action === "rename") {
@@ -2917,7 +2986,7 @@ export default class Settings extends View {
           .child(div().text_size(12).line_height("17px").text_color(t.muted).child(`SSH · ${m.target ?? ""}${shadow ? " · Also in your herd" : ""} · ${state} · ${m.version ? `hc ${m.version}` : "hc version unknown"}`)))
         .when(m.keeps_running_after_logout === false, el => el.child(div().id(`st-m-logout-${m.name}`)
           .text_color(t.blocked).cursor_pointer().tooltip("Agents stop when you disconnect. Click for the fix.")
-          .on_click(() => openHerd("ssh")).child("⚠")))
+          .on_click(() => this.openMachineAdd("ssh")).child("⚠")))
         .child(controls.flex_none()));
     if (m.state === "needs_login") {
       const command = `hc machine login ${m.name}`;
@@ -2997,6 +3066,7 @@ export default class Settings extends View {
     const choices = [[null, "Windows"], ...distros.map((d) => [d, `${d} (WSL)`])];
     return v_flex()
       .id("st-wsl-list")
+      .on_mouse_down_out((_e, cx) => { this.picking = null; cx.notify(); })
       .min_w(140)
       .mt(4)
       .p(4)
@@ -3076,8 +3146,8 @@ export default class Settings extends View {
 
     const controls = h_flex().gap(7).flex_wrap().items_center();
     if (cloud) controls.child(this.button(t, "st-herd-cloud", "cloud.herdr.dev ↗", (_e, cx) => cx.open_url("https://cloud.herdr.dev")));
-    if (canInvite) controls.child(this.button(t, "st-herd-invite", "+ Invite a device", () => openHerd("invite")));
-    if (canSetup) controls.child(this.button(t, "st-herd-setup", "Set up", () => openHerd()));
+    if (canInvite) controls.child(this.button(t, "st-herd-invite", "+ Invite a device", () => this.openMachineAdd("invite")));
+    if (canSetup) controls.child(this.button(t, "st-herd-setup", "Set up", () => this.openMachineAdd()));
     return v_flex().gap(5).mb(14).rounded(9).border_1().border_color(paused ? t.working + "60" : t.border)
       .bg(paused ? t.working + "12" : t.background)
       .child(this.row(t, title, subtitle, h_flex().gap(8).items_center()
@@ -3094,8 +3164,8 @@ export default class Settings extends View {
       try {
         await herdCommand(args);
         if (args[0] === "network" || args[1] === "rm" && !args.includes("--ssh")) this.herdDevice = null;
-        this.herdConfirm = false;
-        await this.loadMachines();
+        this.herdConfirm = null;
+        await this.refreshMachines();
       } catch (error) {
         this.herdError = error.message;
       } finally {
@@ -3114,7 +3184,7 @@ export default class Settings extends View {
       .child(div().size(7).rounded_full().bg(online && !member.blocked ? t.ansi2 : t.dim))
       .child(this.button(t, "st-device-" + member.key, "›", (_e, cx) => {
         this.herdDevice = member.key;
-        this.herdConfirm = false;
+        this.herdConfirm = null;
         this.herdError = null;
         cx.notify();
       })));
@@ -3125,11 +3195,12 @@ export default class Settings extends View {
     const all = member.outbound === "everyone";
     const limited = !all || Boolean(member.expires_at);
     const scope = new Set((member.outbound ?? "").split(","));
-    const selected = machine => all || scope.has(machine.name);
+    // A scope click writes keys; older scopes may name the machines.
+    const selected = machine => all || scope.has(machine.name) || scope.has(machine.key);
     const canChange = this.herd.admin && !this.herdBusy;
     const lastAdmin = member.admin && this.herd.members.filter(m => m.admin && !m.expires_at).length <= 1;
     const back = this.button(t, "st-device-back", "← Back", (_e, cx) => {
-      this.herdDevice = null; this.herdConfirm = false; this.herdError = null; cx.notify();
+      this.herdDevice = null; this.herdConfirm = null; this.herdError = null; cx.notify();
     });
     const key = member.fingerprint ?? member.key;
     const admin = !canChange || lastAdmin || limited ? div().text_size(12).text_color(t.muted).child(member.admin ? "On" : "Off")
@@ -3140,19 +3211,23 @@ export default class Settings extends View {
       this.row(t, limited ? "Limited access" : "Full access", limited ? "" : "Every machine, no end", div()),
       this.row(t, "Manage the herd", lastAdmin ? "At least one admin is required." : limited ? "Admins need full access with no expiry." : "", admin),
     ];
-    if (limited) {
+    // Any device but an admin (who needs every machine) can be limited to some, full access included.
+    const scoped = canChange && !member.admin;
+    if (machines.length) {
       accessRows.push(v_flex().gap(8).px(16).py(12)
         .child(div().text_size(12).text_color(t.muted).child("Can reach these machines"))
         .child(h_flex().gap(5).flex_wrap().children(machines.map(machine => {
           const on = selected(machine);
           const label = (on ? "✓ " : "") + machine.name;
-          if (!canChange) return div().px(6).text_size(12).text_color(on ? t.foreground : t.dim).child(label);
+          if (!scoped) return div().px(6).text_size(12).text_color(on ? t.foreground : t.dim).child(label);
           return this.button(t, "st-device-scope-" + machine.key, label, (_e, cx) => {
             const keys = machines.filter(other => other.key === machine.key ? !on : selected(other)).map(other => other.key);
             const outbound = keys.length === machines.length ? "everyone" : keys.join(",") || "off";
             this.herdAction(["machine", "access", member.key, "--outbound", outbound], cx);
           });
         }))));
+    }
+    if (limited) {
       if (member.expires_at) {
         const days = Math.max(0, Math.ceil((member.expires_at - Date.now() / 1000) / 86400));
         const expiry = h_flex().gap(6).flex_wrap();
@@ -3179,20 +3254,25 @@ export default class Settings extends View {
         ["machine", "rm", member.key])));
   }
 
+  // A button that arms a confirmation, which has its own button: a double click on the
+  // first can't do it. The confirmation is this action's (`args`) alone.
   herdDanger(t, title, about, args) {
+    const key = args.join(":");
+    const confirming = this.herdConfirm === key;
     const buttons = h_flex().gap(6).flex_wrap();
-    if (this.herdConfirm) {
-      buttons.child(this.button(t, "st-herd-cancel", "Cancel", (_e, cx) => { this.herdConfirm = false; cx.notify(); }));
-    }
-    if (!this.herdBusy) {
-      buttons.child(this.button(t, "st-herd-danger", title, (_e, cx) => {
-        if (this.herdConfirm) this.herdAction(args, cx);
-        else { this.herdConfirm = true; cx.notify(); }
+    if (confirming) {
+      buttons.child(this.button(t, "st-herd-cancel", "Cancel", (_e, cx) => { this.herdConfirm = null; cx.notify(); }));
+      if (!this.herdBusy) buttons.child(this.button(t, "st-herd-confirm", title, (_e, cx) => {
+        if (this.herdConfirm !== key) return;
+        this.herdConfirm = null;
+        this.herdAction(args, cx);
       }).text_color(t.blocked));
+    } else if (!this.herdBusy) {
+      buttons.child(this.button(t, "st-herd-danger", title, (_e, cx) => { this.herdConfirm = key; cx.notify(); }).text_color(t.blocked));
     }
-    return v_flex().mt(9).rounded(8).border_1().border_color(this.herdConfirm ? t.blocked + "66" : t.border)
-      .bg(this.herdConfirm ? t.blocked + "12" : t.background)
-      .child(this.row(t, title, this.herdConfirm ? about : "", buttons));
+    return v_flex().mt(9).rounded(8).border_1().border_color(confirming ? t.blocked + "66" : t.border)
+      .bg(confirming ? t.blocked + "12" : t.background)
+      .child(this.row(t, title, confirming ? about : "", buttons));
   }
 
   machines(t) {
@@ -3225,9 +3305,10 @@ export default class Settings extends View {
           .when(pendingRestart, (el) => el.child(restartBtn))
           .when(connected, (el) => el.child(statusDot))
       : statusDot;
-    const members = this.herd?.members ?? [];
+    const herd = herdEnabled();
+    const members = herd ? this.herd?.members ?? [] : [];
     const allMachines = this.machineList ?? [];
-    const remote = allMachines.filter(m => !m.temporary);
+    const remote = allMachines.filter(m => !m.temporary && (herd || !m.network));
     const temporary = new Set(allMachines.filter(m => m.temporary).map(m => m.key));
     const ssh = remote.filter(m => !m.network);
     const detail = members.find(m => m.key === this.herdDevice);
@@ -3238,7 +3319,7 @@ export default class Settings extends View {
     if (detail && !searching) return v_flex().gap(8).child(this.deviceDetail(t, detail))
       .when(Boolean(this.herdError), el => el.child(error));
     const machines = this.cardGroup(t, "Machines", () => {
-      const add = this.block("Add an SSH machine", "Another computer, reached over ssh.", null, h_flex().child(this.button(t, "st-m-add", "+ Add SSH machine", () => openHerd("ssh"))));
+      const add = this.block("Add an SSH machine", "Another computer, reached over ssh.", null, h_flex().child(this.button(t, "st-m-add", "+ Add SSH machine", () => this.openMachineAdd("ssh"))));
       const quiet = !this.filtering();
       const footer = v_flex().w_full().min_h(52).px(16).py(12).gap(8).justify_center()
         .when(this.machineList === null && !this.machineError && quiet, (el) => el.child(h_flex().gap(8).items_center().child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)).child(div().text_size(12).text_color(t.muted).child("Reading machines…"))))
@@ -3246,7 +3327,7 @@ export default class Settings extends View {
         .when(Boolean(this.machineError) && quiet, (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.machineError)))
         .when(Boolean(this.machineNotice) && quiet, (el) => el.child(div().text_size(12).text_color(t.ansi2).child(this.machineNotice)));
       return [
-        this.row(t, this.herd?.own_name ?? "This computer", this.herd?.own_name ? "This computer · " + localAbout : localAbout, localControl).id("st-local-machine"),
+        this.row(t, (herd && this.herd?.own_name) || "This computer", herd && this.herd?.own_name ? "This computer · " + localAbout : localAbout, localControl).id("st-local-machine"),
         ...(hasWsl && this.wslListError ? [this.row(t, "WSL", this.wslListError, div())] : []),
         ...remote.filter(m => m.network && !members.some(member => member.key === m.key)).map(m => this.row(t, m.name, "Your herd", div())),
         ...members.filter(m => !m.is_self && m.inbound !== "nobody" && !m.blocked && !temporary.has(m.key)
@@ -3258,11 +3339,11 @@ export default class Settings extends View {
     const devices = members.filter(m => !m.is_self && m.inbound === "nobody");
     // Upstream's spacing for this page, not stack()'s.
     return v_flex().w_full().gap(8).children([
-      searching ? hidden() : this.herdStatus(t),
+      searching || !herd ? hidden() : this.herdStatus(t),
       machines,
       devices.length > 0 ? this.cardGroup(t, "Other devices", () =>
         devices.map(m => this.memberRow(t, m, allMachines, true)), "Phones & outbound-only peers · not shown in sidebar") : hidden(),
-      this.herd?.joined && !searching ? this.herdDanger(t, "Leave this herd",
+      herd && this.herd?.joined && !searching ? this.herdDanger(t, "Leave this herd",
         "This computer will lose access to your herd and need a new invite to rejoin.", ["network", "leave"]) : hidden(),
       this.herdError && !searching ? error : hidden(),
     ].filter(shows));
@@ -3287,6 +3368,13 @@ export default class Settings extends View {
         this.row(t, "An agent finished", file(sounds.done), this.button(t, "st-play-done", "Play", () => playSound("done")), "sounds.done"),
       ], "Want your own sounds? Ask your agent to set sounds.done and sounds.blocked in settings.json to an MP3."),
       this.cardGroup(t, "Notifications", () => [
+        this.row(
+          t,
+          "Show notifications",
+          "Choose where Herdr shows app and agent alerts.",
+          this.choicePicker(t, "st-notifications", "notifications", NOTIFICATION_DELIVERY),
+          "notifications",
+        ),
         this.row(
           t,
           "System notifications",
@@ -3447,7 +3535,7 @@ export default class Settings extends View {
       ]),
       this.cardGroup(t, "Herdr", () => [
         this.row(t, `Herdr ${a.version}${forkTag(a.build)}`, [app[0], staged].filter(Boolean).join(" "), h_flex().max_w_full().flex_wrap().gap(8)
-          .child(this.button(t, "st-whats-new", "What's new", () => { closeOverlay(props()?.overlay); run("app.whats_new"); }))
+          .child(this.button(t, "st-whats-new", "What's new", () => run("app.whats_new")))
           .when(Boolean(app[1]), (el) => el.child(app[1]))
           .when(Boolean(ready), (el) => el.child(primary("st-app-update", "Restart to update", () => run("app.update")))), "update"),
       ]),
@@ -3592,21 +3680,9 @@ export default class Settings extends View {
       cx.notify();
       return;
     }
-    if (this.machineEdit) {
-      if (k === "escape") this.machineEdit = null;
-      else return;
-      this.handle.focus();
-      cx.stop_propagation();
-      cx.notify();
-      return;
-    }
-    if (k === "escape") {
-      if (this.picking) this.picking = null;
-      else return this.close();
-      this.handle.focus();
-    } else return;
+    if (k !== "escape") return;
+    this.dismiss(cx);
     cx.stop_propagation();
-    cx.notify();
   }
 
   // ----------------------------------------------------------------------
@@ -3672,6 +3748,17 @@ export default class Settings extends View {
     const viewport = globalThis.window.viewport_size();
     const zoom = settings().zoom;
     const compact = viewport.width / zoom < 700;
+    // Back to the front (or opened again by app.settings): settings.json may have changed meanwhile.
+    const active = Boolean(window()?.active && this.handle.is_focused());
+    if (active && !this.active) this.reload(cx);
+    this.active = active;
+    // Settings is a window: a press on its title moves it, so the rest keeps its presses.
+    const own = (el) => el.on_mouse_down("left", (_e, cx) => cx.stop_propagation());
+    const closeButton = own(div().id("st-close").size(26).flex_none().rounded(6).flex().items_center().justify_center()
+      .cursor_pointer().text_color(t.dim).hover((s) => s.bg(hoverFill(t)).text_color(t.foreground))
+      .tooltip("Close Settings")
+      .on_click(() => this.close())
+      .child(svg("mods/workspace-chrome/x.svg").size(14)));
     const nav = v_flex()
       .flex_none()
       .w(compact ? 160 : 200)
@@ -3680,9 +3767,13 @@ export default class Settings extends View {
       .gap(2)
       .border_r(1)
       .border_color(t.border)
-      .child(div().px(10).pt(6).pb(12).text_size(16).font_semibold().text_color(t.foreground).child("Settings"))
+      .child(h_flex().id("st-title").pl(10).pt(2).pb(8).items_center().justify_between()
+        // Takes the keyboard back for Settings' keys, and still moves the window.
+        .on_mouse_down("left", () => { if (!this.picking && !this.handle.is_focused()) this.handle.focus(); })
+        .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Settings"))
+        .child(closeButton))
       .child(
-        h_flex()
+        own(h_flex())
           .id("st-search")
           .mb(8)
           .h(30)
@@ -3696,7 +3787,7 @@ export default class Settings extends View {
           .child(svg("mods/workspace-chrome/search.svg").size(13).flex_none().text_color(t.dim))
           .child(Input.new(this.searchInput).flex_1().min_w(0).h(28).text_size(13).text_color(t.foreground)),
       )
-      .child(this.sidebar(t, waiting));
+      .child(own(this.sidebar(t, waiting)));
     return h_flex()
       .id("settings")
       .track_focus(this.handle)
@@ -3711,11 +3802,11 @@ export default class Settings extends View {
       .min_h(0)
       .items_start()
       .on_key_down((e, cx) => this.onKey(e, cx))
-      .child(nav.h_full().child(this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }).whitespace_nowrap()))
+      .child(nav.h_full().child(own(this.button(t, "st-feedback", "Send feedback", () => run("app.feedback"))).whitespace_nowrap()))
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.
-        div()
+        own(div())
           .relative()
           .flex_1()
           .min_w(0)

@@ -29,6 +29,11 @@ let looksNow: Record<string, any> = {};
 // What themes() lists, and shared.json apart from the layout's name.
 let themeList: any[] = [];
 const sharedDisk: Record<string, any> = {};
+// shared("herd.enabled"): HERDR_HERD=1 where Herdr started.
+let herdOn = true;
+// Overlays closed and opened, and what nextCommand() gives next (null: no more).
+const overlayChanges: unknown[][] = [];
+const commandQueue: string[] = [];
 // What `hc machine ls` lists.
 let machineDisk: any[] = [];
 // An input field: its text, whether it was focused, and the range last selected.
@@ -108,6 +113,9 @@ const values: Record<string, any> = {
   v_virtual_list: (...args: any[]) => { const list = element(); list.calls.v_virtual_list = args; return list; },
   VirtualListScrollHandle: { new: () => { const handle = { scrolls: [] as any[], scroll_to_item(i: number, how: string) { handle.scrolls.push([i, how]); } }; return handle; } },
   toastLooks: () => looksNow,
+  closeOverlay: (id: string) => overlayChanges.push(["close", id]),
+  openOverlay: (spec: unknown) => overlayChanges.push(["open", spec]),
+  nextCommand: async () => commandQueue.shift() ?? null,
   // Herdr's cursor effect preview: an element that remembers its id and props.
   CursorPreview: { new: (id: string, props: any) => { const el = element(); el.calls.cursorPreview = [id, props]; return el; } },
   themes: () => themeList, layouts: () => layoutList, layoutOptions: () => ({}), unavailableLayoutOptions: () => unavailable, setShared: (key: string, value: any) => { sharedDisk[key] = value; },
@@ -120,7 +128,7 @@ const values: Record<string, any> = {
   // Herdr's preview of an agents_card_info template on the sample agent: here, each segment as written (a test may swap it).
   cardInfoPreview: (template: string | null) => cardPreviewOf(template),
   appHome: () => "/home", notify: (n: any) => { disk.toasts.push(n); },
-  shared: (key: string) => (key === "layout" ? layoutDisk.name : sharedDisk[key]), run: (name: string, args: any) => { layoutDisk.runs.push([name, args]); },
+  shared: (key: string) => (key === "layout" ? layoutDisk.name : key === "herd.enabled" ? herdOn : sharedDisk[key]), run: (name: string, args: any) => { layoutDisk.runs.push([name, args]); },
   layout: () => { layoutDisk.layoutReads++; return layoutDisk.shown; },
   layoutSpacing: () => fieldsOf(layoutDisk.shown),
   readTextFile: async (path: string) => {
@@ -2213,4 +2221,197 @@ test("legacy SSH remove stays compatible and switching requires a confirmed herd
     await task;
     expect(calls.at(-1)).toEqual(["--json", "machine", "rm", "--ssh", "lab"]);
   } finally { herdHc = undefined; }
+});
+
+test("Your herd keeps SSH add available whatever the herd's state", () => {
+  const view = new Settings();
+  view.person = {};
+  view.machineList = [];
+  const tabs: (string | undefined)[] = [];
+  view.openMachineAdd = (tab: string) => tabs.push(tab);
+  const statuses = [
+    undefined,
+    { error: { kind: "usage" } },
+    { joined: false },
+    { joined: true, admin: false, sync_state: "connected" },
+    { joined: true, admin: true, sync_state: "offline" },
+    { joined: true, admin: true, sync_state: "connected", relay_state: "cut" },
+    { joined: true, admin: true, sync_state: "removed" },
+    { joined: true, admin: true, sync_state: "connected", equivocated: true },
+    { joined: true, admin: true, sync_state: "connected" },
+  ];
+  for (const status of statuses) {
+    view.herd = status;
+    clickOf(view.machines(t), "st-m-add")(null, {});
+  }
+  expect(tabs).toEqual(Array(statuses.length).fill("ssh"));
+});
+
+test("without HERDR_HERD the page lists SSH machines only and never asks the herd", async () => {
+  herdOn = false;
+  const calls: string[][] = [];
+  herdHc = async (args) => {
+    calls.push(args);
+    return args.join(" ") === "machine ls --json"
+      ? { code: 0, stdout: JSON.stringify({ machines: [{ name: "lab", target: "me@lab", state: "connected" }, { name: "peer", network: true, key: "k2" }] }), stderr: "" }
+      : { code: 0, stdout: "{}", stderr: "" };
+  };
+  try {
+    const view = new Settings();
+    view.person = {};
+    view.machineBusy = {};
+    view.machineResults = {};
+    view.wslDistros = [];
+    await view.loadMachines();
+    expect(calls).toEqual([["machine", "ls", "--json"]]);
+    expect(view.herd).toBeNull();
+    // A herd status left from elsewhere still shows nothing of the herd.
+    view.herd = { joined: true, admin: true, sync_state: "connected", own_name: "studio", members: [{ key: "k3", name: "phone", inbound: "nobody" }] };
+    const page = view.machines(t);
+    const shown = texts(page);
+    expect(shown).toContain("lab");
+    expect(shown).toContain("This computer");
+    for (const gone of ["peer", "studio", "phone", "Connected", "Leave this herd", "Other devices"]) expect(shown).not.toContain(gone);
+    expect(find(page, "st-add-herd-lab")).toBeUndefined();
+  } finally {
+    herdOn = true;
+    herdHc = undefined;
+  }
+});
+
+test("a device's scope shows the machines it names by key", () => {
+  const view = new Settings();
+  const desktop = { key: "k1", name: "Desktop", inbound: "everyone", outbound: "everyone", admin: true };
+  const laptop = { key: "k2", name: "Laptop", inbound: "everyone", outbound: "everyone", admin: false };
+  const phone = { key: "phone", name: "Phone", inbound: "nobody", outbound: "k2", admin: false };
+  view.herd = { admin: true, members: [desktop, laptop, phone] };
+  const detail = view.deviceDetail(t, phone);
+  expect(texts(find(detail, "st-device-scope-k2"))).toContain("✓ Laptop");
+  expect(texts(find(detail, "st-device-scope-k1"))).toContain("Desktop");
+  // Full access can be limited too; an admin's can't.
+  expect(clickOf(view.deviceDetail(t, laptop), "st-device-scope-k1")).toBeFunction();
+  expect(find(view.deviceDetail(t, desktop), "st-device-scope-k2")).toBeUndefined();
+});
+
+test("leaving the herd requires a separate confirmation control", () => {
+  const view = new Settings();
+  const cx = { notify() {} };
+  const actions: string[][] = [];
+  const args = ["network", "leave"];
+  view.herdAction = (args: string[]) => actions.push(args);
+  const render = () => view.herdDanger(t, "Leave this herd", "Requires a new invite.", args);
+  const first = render();
+  expect(find(first, "st-herd-confirm")).toBeUndefined();
+  const trigger = clickOf(first, "st-herd-danger");
+  trigger(null, cx);
+  trigger(null, cx);
+  const armed = render();
+  expect(find(armed, "st-herd-danger")).toBeUndefined();
+  expect(actions).toEqual([]);
+  const confirm = clickOf(armed, "st-herd-confirm");
+  clickOf(armed, "st-herd-cancel")(null, cx);
+  confirm(null, cx);
+  expect(actions).toEqual([]);
+  trigger(null, cx);
+  // Another action's confirmation isn't this one's.
+  expect(find(view.herdDanger(t, "Remove from herd", "", ["machine", "rm", "phone"]), "st-herd-confirm")).toBeUndefined();
+  clickOf(render(), "st-herd-confirm")(null, cx);
+  expect(actions).toEqual([args]);
+});
+
+test("Escape backs out of the picker, the confirmation and the device page before closing Settings", () => {
+  const view = new Settings();
+  let stopped = 0;
+  const cx = { notify() {}, stop_propagation: () => stopped++ };
+  const esc = () => view.onKey({ key: "escape", modifiers: {} }, cx);
+  propsNow = { overlay: "settings" };
+  view.handle = { focus() {} };
+  view.query = "";
+  view.section = "machines";
+  view.herdDevice = "desktop";
+  view.picking = "wsl";
+  view.herdConfirm = "machine:rm:desktop";
+  overlayChanges.length = 0;
+  try {
+    esc();
+    expect(view.picking).toBeNull();
+    expect(view.herdConfirm).toBeTruthy();
+    esc();
+    expect(view.herdConfirm).toBeNull();
+    expect(view.herdDevice).toBe("desktop");
+    esc();
+    expect(view.herdDevice).toBeNull();
+    expect(overlayChanges).toEqual([]);
+    esc();
+    expect(overlayChanges).toEqual([["close", "settings"]]);
+    expect(stopped).toBe(4);
+  } finally { propsNow = {}; }
+});
+
+test("Add a machine closes Settings before opening the settings hand-off", () => {
+  const view = new Settings();
+  const previous = globalThis.window;
+  Object.assign(globalThis, { window: { viewport_size: () => ({ width: 1280, height: 820 }) } });
+  composed = { zoom: 1 };
+  propsNow = { overlay: "settings" };
+  overlayChanges.length = 0;
+  try {
+    view.openMachineAdd("invite", { name: "lab" });
+    expect(overlayChanges).toEqual([
+      ["close", "settings"],
+      ["open", { mod: "machine-add", kind: "dialog", modal: true, width: 920, props: { from: "settings", tab: "invite", herdSsh: { name: "lab" } } }],
+    ]);
+  } finally {
+    Object.assign(globalThis, { window: previous });
+    propsNow = {};
+  }
+});
+
+test("app.settings on the open window shows the section it names, and reads settings.json again", async () => {
+  resetDisk('{"sounds":{"enabled":false}}');
+  const pending: Promise<void>[] = [];
+  let focused = 0;
+  const cx = { ...searchCx, spawn: (f: (cx: any) => Promise<void>) => pending.push(f(cx)), focus_handle: () => ({ focus: () => focused++ }), timer: { every() {}, after() {} } };
+  const settle = async () => { while (pending.length) await pending.shift(); };
+  commandQueue.push("section:alerts");
+  const view = new Settings();
+  view.init({}, cx);
+  await settle();
+  expect(view.section).toBe("alerts");
+  expect(view.person).toEqual({ sounds: { enabled: false } });
+  // An older section name, then a plain raise.
+  disk.raw = "{}";
+  view.command("section:look", cx);
+  await settle();
+  expect(view.section).toBe("themes");
+  expect(view.person).toEqual({});
+  const before = focused;
+  disk.raw = '{"telemetry":false}';
+  view.command("focus", cx);
+  await settle();
+  expect(focused).toBe(before + 1);
+  expect(view.section).toBe("themes");
+  expect(view.person).toEqual({ telemetry: false });
+});
+
+test("Show notifications writes notifications: system, and In-app leaves the key out", () => {
+  const pick = (person: Record<string, any>, label: string) => click(person, {}, `st-notifications-${label}`, ["choicePicker"], "alerts");
+  expect(pick({}, "System")).toEqual({ notifications: "system" });
+  expect(pick({ notifications: "system", dock_badge: false }, "In-app")).toEqual({ dock_badge: false });
+});
+
+test("a second change waits for the first one's write, then writes over it", async () => {
+  resetDisk("{}");
+  const view = new Settings();
+  const write = delayNextWrite();
+  const first = settled((cx) => view.change((p: any) => { p.a = 1; }, cx));
+  await write.started;
+  const second = settled((cx) => view.change((p: any) => { p.b = 2; }, cx));
+  await Promise.resolve();
+  expect(disk.writes).toBe(1);
+  write.release();
+  await Promise.all([first, second]);
+  expect(disk.writes).toBe(2);
+  expect(JSON.parse(disk.raw!)).toEqual({ a: 1, b: 2 });
+  expect(disk.toasts).toEqual([]);
 });

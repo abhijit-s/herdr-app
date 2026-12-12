@@ -1772,7 +1772,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         commands.retain(|(_, _, tx)| !tx.is_closed());
         commands.push((copy, inst.name.clone(), cmd_tx));
     });
-    let clicks = crate::alert::listen(&inst.name);
+    let clicks = std::cell::OnceCell::new();
+    let click_mod = inst.name.clone();
     let (notify_as, withdraw_as) = (inst.name.clone(), inst.name.clone());
     let module = HostModule::new("herdr")
         .component("CursorPreview", |args, window, cx| crate::window::cursor_preview::element(args.id(), window, cx))
@@ -2074,6 +2075,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let reads = reads.clone();
             move |a| {
                 let k = a.string(0)?;
+                if k == "herd.enabled" {
+                    return Ok(HostValue::Bool(std::env::var_os("HERDR_HERD").is_some_and(|v| v == "1")));
+                }
                 record(&reads, &shared_key(k));
                 Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
             }
@@ -2131,7 +2135,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("herdr-app is shutting down")) })
         })
         .async_function("nextSystemNotificationClick", move |_| {
-            let rx = clicks.clone();
+            let rx = clicks.get_or_init(|| crate::alert::listen(&click_mod)).clone();
             Ok(async move {
                 let tag = rx.recv().await.map_err(|_| HostError::new("herdr-app is shutting down"))?;
                 Ok(HostObject::new().field("tag", tag).into())
@@ -2664,6 +2668,38 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_value_redraws_only_the_copies_that_read_it() {
+        let root = if cfg!(target_os = "linux") { crate::test_tmp() } else { std::env::temp_dir() };
+        let dir = root.join(format!("herdr-shared-reads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("shared.json"));
+        let shared_path = dir.join("shared.json");
+        std::thread::spawn(move || {
+            SHARED.with_borrow_mut(|s| *s = Some(SharedStore::load(shared_path)));
+            let (theme, list) = (Rc::new(RefCell::new(LiveReads::default())), Rc::new(RefCell::new(LiveReads::default())));
+            LIVE_READS.with_borrow_mut(|copies| {
+                copies.insert(1, Rc::downgrade(&theme));
+                copies.insert(2, Rc::downgrade(&list));
+            });
+            record(&theme, &shared_key("test.theme"));
+            record(&list, &shared_key("test.sort"));
+            set_shared("test.theme".into(), json!("light"));
+            set_shared("test.sort".into(), json!("size"));
+            assert!(snapshot_changed(1) && snapshot_changed(2));
+            set_shared("test.sort".into(), json!("name"));
+            assert!(!snapshot_changed(1), "a key it never read");
+            assert!(snapshot_changed(2));
+            set_shared("test.sort".into(), json!("name"));
+            assert!(!snapshot_changed(2), "the same value is no change");
+            set_shared("test.theme".into(), json!("dark"));
+            assert!(snapshot_changed(1));
+            assert!(!snapshot_changed(2));
+            finish_shared();
+        }).join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn selection_snapshots_survive_core_refresh() {
         std::thread::spawn(|| {
             let list = json!([{"address":"t1"}, {"address":"t2"}]);
@@ -2824,32 +2860,6 @@ mod tests {
         assert_eq!(read(cx).0, json!(0), "its own again once the swapped-in one is gone");
         untrack_pane_view("p1");
         assert_eq!(read(cx).0, Value::Null, "a pane whose view left the window is forgotten");
-    }
-
-    #[test]
-    fn a_shared_value_redraws_only_the_copies_that_read_it() {
-        std::thread::spawn(|| {
-            let (theme, list) = (Rc::new(RefCell::new(LiveReads::default())), Rc::new(RefCell::new(LiveReads::default())));
-            LIVE_READS.with_borrow_mut(|copies| {
-                copies.insert(1, Rc::downgrade(&theme));
-                copies.insert(2, Rc::downgrade(&list));
-            });
-            record(&theme, &shared_key("test.theme"));
-            record(&list, &shared_key("test.sort"));
-            // shared.json outlives a test run: start from values no earlier run left.
-            let run = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos().to_string());
-            set_shared("test.theme".into(), run.clone());
-            set_shared("test.sort".into(), run);
-            assert!(snapshot_changed(1) && snapshot_changed(2));
-            set_shared("test.sort".into(), json!("name"));
-            assert!(!snapshot_changed(1), "a key it never read");
-            assert!(snapshot_changed(2));
-            set_shared("test.sort".into(), json!("name"));
-            assert!(!snapshot_changed(2), "the same value is no change");
-            set_shared("test.theme".into(), json!("dark"));
-            assert!(snapshot_changed(1));
-            assert!(!snapshot_changed(2));
-        }).join().unwrap();
     }
 
     #[test]
