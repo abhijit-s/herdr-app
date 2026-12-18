@@ -522,8 +522,13 @@ fn track_mouse_button(buttons: &mut Vec<MouseButton>, action: GhosttyMouseAction
 }
 
 impl TerminalView {
+    #[cfg(test)]
+    fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
+        Self::attach_with_mode(core, address, size_hint, true, cx)
+    }
+
     /// Waits for pane layout before replay, bounded so an unpainted view still attaches.
-    pub fn attach(core: Arc<Core>, address: String, size_hint: (u16, u16), cx: &mut Context<Self>) -> Self {
+    pub fn attach_with_mode(core: Arc<Core>, address: String, size_hint: (u16, u16), resumed: bool, cx: &mut Context<Self>) -> Self {
         let attach_deadline = cx.background_executor().now() + Duration::from_millis(100);
         let mut view = TerminalView {
             address: address.clone(),
@@ -601,7 +606,7 @@ impl TerminalView {
             _render_hold: None,
             _reader: None,
         };
-        view.connect(core, cx);
+        view.connect(core, resumed, cx);
         view
     }
 
@@ -612,7 +617,7 @@ impl TerminalView {
         }
         self.ended = None;
         self.lost = false;
-        self.connect(core, cx);
+        self.connect(core, true, cx);
         cx.notify();
     }
 
@@ -630,7 +635,7 @@ impl TerminalView {
 
     /// Attaches off the UI thread: a terminal on a machine still dialing can
     /// take seconds, and the window must keep drawing meanwhile.
-    fn connect(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
+    fn connect(&mut self, core: Arc<Core>, resumed: bool, cx: &mut Context<Self>) {
         self._render_hold = None;
         let fit_ready = {
             let mut g = self.grid.borrow_mut();
@@ -691,7 +696,7 @@ impl TerminalView {
             crate::startup_timing::mark(&address, "attach-sent");
             let sent = address.clone();
             let attached = cx.background_executor().spawn(async move {
-                let attached = core.attach(&sent, cols, rows, facts, true);
+                let attached = core.attach(&sent, cols, rows, facts, resumed);
                 crate::startup_timing::mark(&sent, "attach-reply");
                 attached
             }).await;
@@ -739,7 +744,7 @@ impl TerminalView {
                     g.core.detach(attached.channel);
                     let core = g.core.clone();
                     drop(g);
-                    self.connect(core, cx);
+                    self.connect(core, true, cx);
                     return None;
                 }
                 g.channel = Some(attached.channel);
@@ -1090,6 +1095,14 @@ impl TerminalView {
 
     pub fn set_frozen(&self, frozen: bool) {
         self.grid.borrow_mut().frozen = frozen;
+    }
+
+    /// `fit` in cells: sizes the screen to `cols` x `rows` of `cell` at `scale`.
+    #[cfg(test)]
+    pub(crate) fn fit_cells(&self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
+        let mut g = self.grid.borrow_mut();
+        let font = g.font;
+        g.fit(cols, rows, cell, font, scale);
     }
 
     #[cfg(test)]
@@ -4279,7 +4292,7 @@ impl Render for TerminalView {
                                 .text_color(color("foreground"))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .child(div().flex_none().size(px(6.0)).rounded_full().bg(color("accent")))
-                                .child(div().min_w_0().truncate().child("Another client is controlling this pane"))
+                                .child(div().min_w_0().truncate().child("Terminal size differs from this pane"))
                                 .child(
                                     div()
                                         .id("fit-terminal")

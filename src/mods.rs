@@ -2832,7 +2832,7 @@ mod tests {
         use crate::terminal::{ScrollTarget, TerminalView};
         // Two terminals with 100 lines of history: `own` at the end, `swapped` 10 rows up.
         let view = |address: &str, up: isize, cx: &mut gpui::TestAppContext| {
-            let view = cx.new(|cx| TerminalView::attach(crate::hc::offline(), address.into(), (40, 5), cx));
+            let view = cx.new(|cx| TerminalView::attach_with_mode(crate::hc::offline(), address.into(), (40, 5), true, cx));
             view.update(cx, |view, cx| {
                 view.fit_for_test(40, 5, size(px(8.), px(18.)));
                 view.write_for_test((0..100).map(|i| format!("line {i}\r\n")).collect::<String>().as_bytes());
