@@ -4948,12 +4948,25 @@ impl AppWindow {
     }
 
     /// Asks the person for a new name (space.rename, tab.rename, pane.rename), then runs it with it.
-    /// The prompt starts with the name someone gave, empty for an automatic one,
+    fn ask_name(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+        // Once: a second rename press closes the open prompt instead of stacking another.
+        if self.overlays.iter().any(|o| o.id == "rename") {
+            self.close_overlay("rename", window, cx);
+            return;
+        }
+        let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 380, "props": self.name_prompt(name, args) });
+        self.open_overlay("rename".into(), spec, window, cx);
+    }
+
+    /// The rename prompt's props. It starts with the name someone gave, empty for an automatic one,
     /// except a pane's `pane_auto_names` name, which Enter keeps as its own.
-    fn ask_name(&mut self, name: &str, mut args: Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// Fork: an unnamed pane shows what it is called now (its title, session or program) as
+    /// placeholder text, never as the value: those change by themselves, and Enter would freeze one.
+    fn name_prompt(&self, name: &str, mut args: Value) -> Value {
         if !args.is_object() {
             args = json!({});
         }
+        let mut placeholder = None;
         let (title, hint, current) = match name {
             "space.rename" => {
                 let id = Self::owned(&args, "id").or_else(|| self.model.active.clone());
@@ -4968,6 +4981,9 @@ impl AppWindow {
                 let auto = id.as_deref().and_then(|i| self.auto_names.get(i)).filter(|_| given.is_none());
                 let hint = if auto.is_some() { "empty: its automatic name" } else { "empty: unnamed" };
                 let current = given.or(auto.map(String::as_str)).map(str::to_owned);
+                if current.is_none() {
+                    placeholder = id.as_deref().and_then(|i| self.labels.get(i)).cloned();
+                }
                 args["pane"] = json!(id);
                 ("rename pane", hint, current)
             }
@@ -4978,14 +4994,7 @@ impl AppWindow {
                 ("rename tab", "empty: its number", current)
             }
         };
-        // Once: a second rename press closes the open prompt instead of stacking another.
-        if self.overlays.iter().any(|o| o.id == "rename") {
-            self.close_overlay("rename", window, cx);
-            return;
-        }
-        let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 380,
-            "props": { "title": title, "value": current.as_deref().unwrap_or(""), "hint": hint, "command": { "name": name, "args": args } } });
-        self.open_overlay("rename".into(), spec, window, cx);
+        json!({ "title": title, "value": current.as_deref().unwrap_or(""), "placeholder": placeholder, "hint": hint, "command": { "name": name, "args": args } })
     }
 
     fn dispatch(&mut self, name: &str, a: &Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -16031,6 +16040,36 @@ export default class Keeper extends View {
             assert!(this.run_as("pane.rename", json!({ "pane": "p1" }), false, window, cx).get("error").is_some(), "scripts get no prompt");
             this.run("pane.rename", json!({}), window, cx);
             assert_eq!(this.overlays.iter().filter(|o| o.id == "rename").count(), 1, "a person is asked");
+        }));
+    }
+
+    #[test]
+    fn an_unnamed_pane_shows_its_label_as_the_prompts_placeholder() {
+        in_own_process("rename_prompt_placeholder");
+    }
+
+    #[gpui::test]
+    fn rename_prompt_placeholder(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        if !running_alone("rename_prompt_placeholder") {
+            return;
+        }
+        let (view, cx) = open_window(cx, "unused", "", json!({
+            "id": "root", "type": "block", "content": { "tab": "active" }
+        }));
+        cx.update(|window, cx| view.update(cx, |this, cx| {
+            this.model.add_space("sp1", "", "/tmp", crate::model::Tab::new("tb1", "", "p1", "t1"));
+            this.documents.entry(String::new()).or_default().available = true;
+            this.sync(window, cx);
+            this.labels.insert("p1".into(), "✳ Fix the cache".into());
+            let props = this.name_prompt("pane.rename", json!({ "pane": "p1" }));
+            assert_eq!(props["value"], "", "a title is never the value: Enter would freeze it");
+            assert_eq!(props["placeholder"], "✳ Fix the cache");
+            assert!(this.run_as("pane.rename", json!({ "pane": "p1", "name": "server" }), false, window, cx).get("error").is_none());
+            this.labels.insert("p1".into(), "server".into());
+            let props = this.name_prompt("pane.rename", json!({ "pane": "p1" }));
+            assert_eq!(props["value"], "server");
+            assert!(props["placeholder"].is_null(), "a named pane starts from its name");
         }));
     }
 
