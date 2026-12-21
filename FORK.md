@@ -1100,14 +1100,14 @@ The height is upstream's (#782, `a833e0b`): the shipped toast mod, with no `heig
 `perf/offscreen-no-redraw` (branched from `master`, fork only): a test, `output_off_screen_keeps_the_screen_and_redraws_nothing`, holding what `TerminalView::ingest` already does: output in a terminal not drawn in the window's current frame (another tab or space, a parked terminal, a hidden overlay) feeds its screen and still reports titles, but doesn't notify the window. The working agents' spinners in the tabs, pane header and agents mods (`spin(900)`) don't draw either (see Spinners turn without a draw), so the bench's `idle-busy-bg` shows no window draws (0.0 a second).
 
 - Files: `src/terminal.rs` (tests)
-- Upstream: in pull request #721 (`up/changed-rows-only`), with "Rows kept while output scrolls", awaiting review
+- Upstream: landed with "Rows kept while output scrolls" in pull request #721, upstream `b95c7de5`
 
 ### Rows kept while output scrolls
 
 `perf/changed-rows-only` (branched from `master`, fork only): a terminal row's drawing (backgrounds, shaped text, icons and sprites) is built again only when the row changed, also while output scrolls the screen. libghostty marks every row dirty when the screen scrolls (see "Row Identity" in its `render.h`), so `Vt::frame` read each one as a new row and `paint_grid`, which kept drawings by position, rebuilt the whole screen every frame an agent streamed output (the bench's `agent` scenario: ~1000 rows a second, ~56 a frame). `Vt::frame` keeps a dirty row's `Rc` when it reads the same as the row with that id last frame, and `keep_rows` finds a row's drawing by its `Rc` wherever it moved. Selection, colors and width are in the cells, so a row selected, recolored or resized reads differently and is built again; the cell, font, fonts and ligature setting still clear every drawing, and with ligatures the cursor's column is part of the key.
 
 - Files: `src/vt.rs` (`Frame`, `Vt::frame`, test `a_row_stays_the_same_rc_only_while_it_reads_the_same`), `src/terminal.rs` (`PaintedRow`, `keep_rows`, `paint_grid`, test `only_rows_that_changed_are_built_again`)
-- Upstream: pull request #721 (`up/changed-rows-only`), awaiting review
+- Upstream: pull request #721 (`up/changed-rows-only`), rebased and landed as upstream `b95c7de5`
 
 ### Fonts mapped, scrollback at core's cap
 
@@ -1138,7 +1138,7 @@ The height is upstream's (#782, `a833e0b`): the shipped toast mod, with no `heig
 - Gates (master `977f856` against `bc49186`, separate worktrees and target folders): `cargo test --locked --no-fail-fast` bin 1044 passed, 1 failed, 6 ignored on master and 1050 passed, 1 failed, 6 ignored here (the failure on both is `terminal::tests::other_drops_are_left_alone`, `PermissionDenied` in the agent's sandbox), other targets pass on both; `just test` scripts 299/299; clippy `--all-targets` 28 / 37 warnings on both, none in the new code; `underline_pixels` (`HERDR_UNDERLINE_DUMP` set to the person's settings.json, read only) prints the same 467 lines on both.
 - Files: `src/vt.rs` (`on_render_hold`, `Shared::shown_blank`, `Vt::new`, `frame`, `expire_hold`, `blank_frame`, `placements`, `release_frame_caches`), `src/terminal.rs` (`connect`, `watch_hidden`), `src/window.rs` (test `hidden_hold`)
 - Three questions: (1) Does the app act on it? Yes: what a terminal draws is the app's. (2) Can only the app see it? Yes: the render state and synchronized output live in `Vt`. (3) Can a mod not do it? A mod can't change how a terminal is drawn. Verdict: A (as is), as a commit on #546's branch, which it corrects.
-- Upstream: on `perf/release-hidden-terminal-caches` (#546) after merging `upstream/master` `b67715e`, not yet pushed
+- Upstream: on `perf/release-hidden-terminal-caches` (#546) as `f61b7df4` and `604bf12c`, awaiting review
 
 ### Spinners turn without a draw
 
