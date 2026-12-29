@@ -584,6 +584,15 @@ struct Behavior {
 }
 
 impl Behavior {
+    /// Whether a left press here is a control's: something clicks, presses,
+    /// changes or drags from it.
+    fn claims_press(&self) -> bool {
+        self.on_click.is_some()
+            || self.on_change.is_some()
+            || self.drag_paths.is_some()
+            || self.on_mouse_down.iter().any(|(button, _)| *button == MouseButton::Left)
+    }
+
     /// Whether anything asked for a pointer listener, and so for the box every
     /// pointer position is reported against.
     fn wants_pointer_geometry(&self) -> bool {
@@ -2242,6 +2251,18 @@ where
         element = element.on_modifiers_changed(move |event, window, cx| {
             if let Some(runtime) = runtime.upgrade() {
                 runtime.dispatch_modifiers_changed(callback, event, window, cx);
+            }
+        });
+    }
+    // HERDR: a control tells the host it owns this press (`crate::press`),
+    // without stopping it: its ancestors and the selection layer hear it as before.
+    if behavior.claims_press() {
+        let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let writer = Rc::clone(&bounds);
+        element = element.on_prepaint(move |value, _, _| writer.set(Some(value)));
+        element = element.on_mouse_down(MouseButton::Left, move |_, _, _| {
+            if let Some(b) = bounds.get() {
+                crate::press::claim_press(b);
             }
         });
     }

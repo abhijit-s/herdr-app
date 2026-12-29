@@ -79,6 +79,9 @@ pub mod metrics;
 pub(crate) mod path;
 pub mod plugin;
 pub mod policy;
+// HERDR: which mod control a press landed on, for hosts that drag from a surface.
+mod press;
+pub use press::{press_claim, reset_press_claim};
 pub(crate) mod process;
 pub mod root;
 pub(crate) mod runtime;
