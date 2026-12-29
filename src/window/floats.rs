@@ -14,7 +14,7 @@ use crate::layout::{Align, Edge, Float, snap};
 const MARGIN: f32 = 12.0;
 /// How far the pointer moves before a press becomes a drag.
 const DRAG_START: f32 = 4.0;
-const SNAP_MS: f32 = 360.0;
+pub(super) const SNAP_MS: f32 = 360.0;
 
 /// Space above and below the content inside a floating block's frame.
 const FRAME_PAD: f32 = 5.0;
@@ -74,7 +74,7 @@ pub struct FloatAnim {
 }
 
 /// Ease out with a small overshoot, so the snap feels like a spring.
-fn spring(t: f32) -> f32 {
+pub(super) fn spring(t: f32) -> f32 {
     let (c1, t) = (1.25, t.clamp(0.0, 1.0) - 1.0);
     1.0 + (c1 + 1.0) * t * t * t + c1 * t * t
 }

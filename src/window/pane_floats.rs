@@ -2,8 +2,7 @@
 //! front, and the `pane.float*` commands. What floats and how a pane docks
 //! back is the model's (`crate::float_pane`, `Model::float_pane`).
 //!
-//! Mouse move and resize (phase 2) start from `render_float_pane`'s frame and
-//! go through `float_bounds`; until then a press on a float focuses and raises it.
+//! Mouse move and resize are `float_mouse.rs`'s, around each float drawn here.
 
 use super::*;
 use crate::float_pane::{DEFAULT_RECT, FloatPane, MIN_COLS, MIN_ROWS, Rect};
@@ -72,32 +71,37 @@ impl AppWindow {
 
     fn render_float_pane(&self, f: &FloatPane, rect: Rect, area: Option<Size<Pixels>>, focused: &HashSet<String>, rendered_dividers: &mut HashSet<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let frame = self.float_frame();
-        let mut el = div().absolute().flex().occlude();
-        el = match area {
-            Some(area) => {
-                let b = self.float_bounds(rect, area, frame);
-                el.left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height)
-            }
-            // Not measured yet (its first frame): fractions, unsnapped.
-            None => el.left(relative(rect[0] as f32)).top(relative(rect[1] as f32)).w(relative(rect[2] as f32)).h(relative(rect[3] as f32)),
-        };
         // Opaque, so the tiled panes never show through a translucent terminal.
-        el = el.rounded(settings::z(frame.and_then(|f| f.radius).unwrap_or(RADIUS))).bg(c("background")).shadow_lg();
+        let mut el = div().flex().rounded(settings::z(frame.and_then(|f| f.radius).unwrap_or(RADIUS))).bg(c("background")).shadow_lg();
         if frame.is_none() {
             let on = focused.contains(&f.pane.id);
             el = el.overflow_hidden().border_1().border_color(c(if on { "accent" } else { "border" }));
         }
-        el.child(self.render_node(&f.pane, focused, frame.map(pane_size::TabFrame::float), corners::Scope::Disabled, rendered_dividers, cx)).into_any_element()
+        let el = el.child(self.render_node(&f.pane, focused, frame.map(pane_size::TabFrame::float), corners::Scope::Disabled, rendered_dividers, cx));
+        match area {
+            Some(area) => {
+                let b = self.float_drawn(&f.pane.id, rect, area, frame, cx.background_executor().now());
+                self.float_with_handles(&f.pane.id, b, el, frame, cx)
+            }
+            // Not measured yet (its first frame): fractions, unsnapped, no handles.
+            None => el.absolute().occlude().left(relative(rect[0] as f32)).top(relative(rect[1] as f32)).w(relative(rect[2] as f32)).h(relative(rect[3] as f32)).into_any_element(),
+        }
+    }
+
+    /// The px a float's frame and padding take around its terminal: across, down.
+    pub(super) fn float_chrome(&self, frame: Option<&PaneFrame>) -> (f32, f32) {
+        let zoom = settings::ui_scale();
+        let inset = frame.map_or(1.0, pane_size::frame_inset) * zoom;
+        let head = frame.and_then(|f| f.header.as_ref()).filter(|h| !h.hover()).map_or(0.0, pane_size::header_height) * zoom;
+        let (pad_x, pad_y) = settings::get().terminal_padding_px();
+        (2.0 * (inset + pad_x), 2.0 * (inset + pad_y) + head)
     }
 
     /// A float's rect in px inside the tab area: at least `MIN_COLS` × `MIN_ROWS`
     /// cells (or the whole area), its terminal a whole number of cells, inside the area.
     pub(super) fn float_bounds(&self, rect: Rect, area: Size<Pixels>, frame: Option<&PaneFrame>) -> Bounds<Pixels> {
         let cell = self.float_cell.get();
-        let zoom = settings::ui_scale();
-        let inset = frame.map_or(1.0, pane_size::frame_inset) * zoom;
-        let head = frame.and_then(|f| f.header.as_ref()).filter(|h| !h.hover()).map_or(0.0, pane_size::header_height) * zoom;
-        let (pad_x, pad_y) = settings::get().terminal_padding_px();
+        let (chrome_w, chrome_h) = self.float_chrome(frame);
         let fit = |len: f32, chrome: f32, cell: f32, min: f64, max: f32| {
             // The whole area (`to: "full"`, a zoomed float) is the area, as for a lone tiled pane.
             if len >= max {
@@ -109,8 +113,8 @@ impl AppWindow {
             if snapped > chrome { snapped } else { len }
         };
         let (aw, ah) = (f32::from(area.width), f32::from(area.height));
-        let w = fit(rect[2] as f32 * aw, 2.0 * (inset + pad_x), f32::from(cell.width), MIN_COLS, aw);
-        let h = fit(rect[3] as f32 * ah, 2.0 * (inset + pad_y) + head, f32::from(cell.height), MIN_ROWS, ah);
+        let w = fit(rect[2] as f32 * aw, chrome_w, f32::from(cell.width), MIN_COLS, aw);
+        let h = fit(rect[3] as f32 * ah, chrome_h, f32::from(cell.height), MIN_ROWS, ah);
         let x = (rect[0] as f32 * aw).round().min(aw - w).max(0.0);
         let y = (rect[1] as f32 * ah).round().min(ah - h).max(0.0);
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
