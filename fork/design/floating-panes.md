@@ -227,7 +227,12 @@ flowchart TD
 - **Resize:** 6 px lanes on all four edges and corners, straddling the frame line, with resize cursors. tuios leaves its top row as the move handle. Herdr keeps a top-edge resize lane above the header, because the header lives inside the frame.
 - **Text selection:** a press in the terminal content behaves exactly as in a tiled pane: a selection, or the program's own mouse reporting. Only the handle, the lanes and Alt start a float gesture. So selecting text in a float never moves it.
 - **Right-click:** unchanged. The layout's `terminal_menu` opens with the float's pane as `target`, and `terminal.right_click` routing applies. Shift+right-click stays Herdr's menu. The menu gains the float items from "Commands".
-- **Drop to dock (phase 3):** dragging a float's handle with Shift held shows `pane_drag.rs`'s drop zones over tiled panes. Releasing on one docks there at that edge.
+- **Drop to dock (phase 3, built):** moving a float with Shift held shows `pane_drag.rs`'s drop zones over tiled panes. Releasing on a pane's middle swaps the float with it (`pane.swap {target}`); releasing on an edge docks the float on that side of the pane (`pane.dock {target, edge}`).
+  - **Shift is tracked live**, from mouse moves and modifier changes: pressed mid-drag it shows the target at once, let go the target goes and the gesture is a move again.
+  - **No target** (the pointer over no tiled pane, or a zoomed tab): the release is a plain move.
+  - **The float keeps following the pointer** while Shift is held, with the target outlined over it, so a release with no target lands where it was dropped.
+  - **A swap** floats the tiled pane at the float's rect from before the drag, since a move's rect is written only on release.
+  - **A dock or swap is one command** through `run_as`, so it writes once and slides through `slide_before` / `slide_after` as a grip drop does (`pane_motion`, Reduce motion). Esc cancels as for a move.
 - **During a drag:**
   - The rect lives in a transient `FloatPaneDrag`, as `FloatDrag` does, not in the model.
   - The terminal is not resized per mouse move. The content draws clipped at its old size, top-left anchored, and the frame shows the new size.
@@ -374,7 +379,7 @@ Axis units are working days, rough.
   - Remember the last float rect per pane, so a re-float returns to it.
   - `pane.float_hide` / `pane.float_show` (screen-private), with a hidden-floats count for mods (the `minimize` mod can list them).
   - Drag-to-edge snapping to halves, quarters and full, with an outline preview.
-  - Shift+drag to dock, using `pane_drag.rs` drop zones.
+  - Shift+drag to dock, using `pane_drag.rs` drop zones (built: `feat/float-dock`, see "Mouse (phase 2)").
   - `pane.split {direction: "float"}`, and `terminal.open` / `terminal.keep {place: "float"}`.
   - Port the user's `scratch` and `float-space` mods to real floats where that's simpler. They then survive layout switches.
   - Settings: `float_step`, `float_alt_drag`, and the default float size.

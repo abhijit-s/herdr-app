@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::float_pane::{MIN_COLS, MIN_ROWS, Rect};
+use crate::layout::Edge;
 use crate::terminal::TerminalView;
 
 /// The resize lanes' width, straddling the frame line, and the move grip's height, px at zoom 1.
@@ -76,6 +77,9 @@ pub(super) struct FloatGesture {
     frozen: Option<Entity<TerminalView>>,
     /// Bumped on every move, so a stillness timer knows it's still current.
     moves: u64,
+    /// With Shift held, the tiled pane (and edge) a move would dock at, as
+    /// pane drag's drop targets.
+    dock: Option<(String, Option<Edge>)>,
 }
 
 /// A cancelled gesture easing back to where the float is.
@@ -312,12 +316,12 @@ impl AppWindow {
         let from = self.float_bounds(rect, area, frame);
         let min = self.float_min(frame);
         let frozen = if sides.moves() { None } else { self.pane_term(pane).map(|t| t.view.clone()) };
-        self.float_gesture = Some(FloatGesture { pane: pane.to_owned(), tab, sides, down: at, pointer: at, from, area, min, moving: false, frozen, moves: 0 });
+        self.float_gesture = Some(FloatGesture { pane: pane.to_owned(), tab, sides, down: at, pointer: at, from, area, min, moving: false, frozen, moves: 0, dock: None });
         self.focus_float(pane, window, cx);
         true
     }
 
-    fn float_gesture_move(&mut self, at: Point<Pixels>, pressed: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn float_gesture_move(&mut self, at: Point<Pixels>, pressed: bool, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !pressed {
             // The release happened outside the window.
             return self.cancel_float_gesture(false, cx);
@@ -331,6 +335,7 @@ impl AppWindow {
         g.moving = true;
         g.moves += 1;
         if g.sides.moves() {
+            self.aim_float_dock(shift, cx);
             cx.notify();
             return;
         }
@@ -358,6 +363,19 @@ impl AppWindow {
         cx.notify();
         if !g.moving {
             return false;
+        }
+        if let Some((target, edge)) = g.dock {
+            // One model edit through the command, so it slides as a grip drop does.
+            let (name, args) = match edge {
+                None => ("pane.swap", json!({ "pane": g.pane, "target": target })),
+                Some(edge) => ("pane.dock", json!({ "pane": g.pane, "target": target, "edge": edge })),
+            };
+            let reply = self.run_as(name, args, false, window, cx);
+            if let Some(e) = reply.get("error") {
+                tracing::warn!("float drop of {} on {target}: {e}", g.pane);
+            }
+            cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
+            return true;
         }
         let drawn = g.bounds();
         let mut snapped = self.float_bounds(rect_of(drawn, g.area), g.area, self.float_frame());
@@ -393,6 +411,22 @@ impl AppWindow {
         } else {
             set_frozen(&g.frozen, false, cx);
         }
+    }
+
+    /// Shift held: a moving float aims at the tiled pane under the pointer,
+    /// as a pane grip does; let go, it is a plain move again.
+    pub(super) fn aim_float_dock(&mut self, shift: bool, cx: &mut Context<Self>) {
+        let Some(g) = self.float_gesture.as_ref().filter(|g| g.moving && g.sides.moves()) else { return };
+        let dock = if shift { self.drop_target(&g.tab, &g.pane, g.pointer) } else { None };
+        let g = self.float_gesture.as_mut().unwrap();
+        if g.dock != dock {
+            g.dock = dock;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn float_dock_target(&self) -> Option<&(String, Option<Edge>)> {
+        self.float_gesture.as_ref()?.dock.as_ref()
     }
 
     pub(super) fn float_gesture_active(&self) -> bool {
@@ -439,7 +473,7 @@ impl AppWindow {
                             let t = this.clone();
                             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                                 if phase == DispatchPhase::Capture {
-                                    let _ = t.update(cx, |this, cx| this.float_gesture_move(ev.position, ev.pressed_button == Some(MouseButton::Left), window, cx));
+                                    let _ = t.update(cx, |this, cx| this.float_gesture_move(ev.position, ev.pressed_button == Some(MouseButton::Left), ev.modifiers.shift, window, cx));
                                 }
                             });
                             let t = this.clone();

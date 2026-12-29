@@ -102,9 +102,16 @@ impl AppWindow {
 
     fn pane_target(&self, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
         let d = self.pane_drag.as_ref()?;
-        let tab = self.model.active_tab().filter(|t| t.id == d.tab && t.zoomed.is_none())?;
+        self.drop_target(&d.tab, &d.pane, at)
+    }
+
+    /// The tiled pane of the shown tab `tab` under `at`, other than `pane`,
+    /// and the edge of it to drop beside (none: its middle, a swap). A
+    /// zoomed tab has none. Pane drag and Shift+drag of a float share it.
+    pub(super) fn drop_target(&self, tab: &str, pane: &str, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
+        let tab = self.model.active_tab().filter(|t| t.id == tab && t.zoomed.is_none())?;
         let bounds = self.bounds.borrow();
-        tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != d.pane)
+        tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != pane)
             .find_map(|n| Some((n.id.clone(), drop_zone(*bounds.get(&n.id)?, at)?)))
     }
 
@@ -153,7 +160,8 @@ impl AppWindow {
     }
 
     pub(super) fn pane_drag_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let preview = self.pane_drag.as_ref().and_then(|d| d.target.as_ref()).and_then(|(id, edge)| {
+        let target = self.pane_drag.as_ref().and_then(|d| d.target.as_ref()).or_else(|| self.float_dock_target());
+        let preview = target.and_then(|(id, edge)| {
             let mut b = *self.bounds.borrow().get(id)?;
             match edge {
                 Some(Edge::Left) => b.size.width /= 2.,
