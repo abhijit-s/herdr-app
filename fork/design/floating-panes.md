@@ -229,7 +229,8 @@ flowchart TD
 - **Right-click:** unchanged. The layout's `terminal_menu` opens with the float's pane as `target`, and `terminal.right_click` routing applies. Shift+right-click stays Herdr's menu. The menu gains the float items from "Commands".
 - **Drop to dock (phase 3, built):** moving a float with Shift held shows `pane_drag.rs`'s drop zones over tiled panes. Releasing on a pane's middle swaps the float with it (`pane.swap {target}`); releasing on an edge docks the float on that side of the pane (`pane.dock {target, edge}`).
   - **Shift is tracked live**, from mouse moves and modifier changes: pressed mid-drag it shows the target at once, let go the target goes and the gesture is a move again.
-  - **No target** (the pointer over no tiled pane, or a zoomed tab): the release is a plain move.
+  - **No target** (the pointer over no tiled pane, a zoomed tab, or a pane whose layout sets `movable: false`, as for the grip): the release is a plain move. The target is aimed again at the release, so one closed meanwhile leaves a move too.
+  - **An arranged tab** (a mode that lays it out again): an edge chooses before or after the target in reading order, as `pane.dock {target, edge}` does, and the mode lays the tab out; the outlined half is exact only without such a mode.
   - **The float keeps following the pointer** while Shift is held, with the target outlined over it, so a release with no target lands where it was dropped.
   - **A swap** floats the tiled pane at the float's rect from before the drag, since a move's rect is written only on release.
   - **A dock or swap is one command** through `run_as`, so it writes once and slides through `slide_before` / `slide_after` as a grip drop does (`pane_motion`, Reduce motion). Esc cancels as for a move.

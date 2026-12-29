@@ -22,6 +22,9 @@ fn drop_zone(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Option<Edge>> 
     Some((distance < 0.25).then_some(edge))
 }
 
+/// Where the drop target's outline was drawn, in the bounds map.
+pub(super) const PREVIEW: &str = "pane-drop-preview";
+
 /// The top row of a pane without a top header.
 const STRIP: f32 = 18.;
 
@@ -40,10 +43,23 @@ impl AppWindow {
         if tab.zoomed.is_some() || tab.tiled_count() < 2 || tab.tiled_pane(pane).is_none() {
             return false;
         }
+        self.tiled_movable(&tab.root, pane)
+    }
+
+    /// Whether the layout lets the tiled pane `pane` of `root` move: its
+    /// nearest explicit `movable`, else the tab block's, else yes.
+    fn tiled_movable(&self, root: &Node, pane: &str) -> bool {
         let owner = self.shown_chrome().visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Context { .. })));
-        inherited_movable(&tab.root, pane)
+        inherited_movable(root, pane)
             .or_else(|| owner.and_then(|n| inherited_movable(self.shown_chrome(), &n.id)))
             .unwrap_or(true)
+    }
+
+    /// Where a float moved with Shift held would dock: `drop_target`, on a
+    /// tiled pane the layout lets move (a swap or a dock rearranges it).
+    pub(super) fn float_dock_at(&self, tab: &str, pane: &str, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
+        let root = &self.model.tab(tab)?.root;
+        self.drop_target(tab, pane, at).filter(|(target, _)| self.tiled_movable(root, target))
     }
 
     pub(super) fn pane_grip(&self, pane: &str, header: Option<f32>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -170,9 +186,15 @@ impl AppWindow {
                 Some(Edge::Bottom) => { b.size.height /= 2.; b.origin.y += b.size.height; }
                 None => {}
             }
+            let (bounds, key) = (self.bounds.clone(), PREVIEW.to_owned());
             Some(div().absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height)
-                .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent")).into_any_element())
+                .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent"))
+                .child(canvas(move |b, _, _| { bounds.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full())
+                .into_any_element())
         });
+        if preview.is_none() {
+            self.bounds.borrow_mut().remove(PREVIEW);
+        }
         let this = cx.entity().downgrade();
         div().id("pane-drag-layer").absolute().inset_0()
             .when(self.pane_drag.is_some(), |d| d.occlude().cursor(CursorStyle::ClosedHand))

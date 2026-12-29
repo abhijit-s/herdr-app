@@ -364,7 +364,8 @@ impl AppWindow {
         if !g.moving {
             return false;
         }
-        if let Some((target, edge)) = g.dock {
+        // Aimed again where it is let go: a target closed meanwhile leaves a plain move.
+        if let Some((target, edge)) = g.dock.as_ref().and_then(|_| self.float_dock_at(&g.tab, &g.pane, g.pointer)) {
             // One model edit through the command, so it slides as a grip drop does.
             let (name, args) = match edge {
                 None => ("pane.swap", json!({ "pane": g.pane, "target": target })),
@@ -417,7 +418,7 @@ impl AppWindow {
     /// as a pane grip does; let go, it is a plain move again.
     pub(super) fn aim_float_dock(&mut self, shift: bool, cx: &mut Context<Self>) {
         let Some(g) = self.float_gesture.as_ref().filter(|g| g.moving && g.sides.moves()) else { return };
-        let dock = if shift { self.drop_target(&g.tab, &g.pane, g.pointer) } else { None };
+        let dock = if shift { self.float_dock_at(&g.tab, &g.pane, g.pointer) } else { None };
         let g = self.float_gesture.as_mut().unwrap();
         if g.dock != dock {
             g.dock = dock;

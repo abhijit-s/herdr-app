@@ -14580,6 +14580,9 @@ export default class Recent extends View {
         let tiled = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| crate::arrange::reading_order(&this.model.tab("t").unwrap().root).iter().map(|n| n.id.clone()).collect::<Vec<_>>());
         let aim = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_dock_target().cloned());
         let gesture = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_gesture.is_some());
+        let preview = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.bounds.borrow().get(super::pane_drag::PREVIEW).copied());
+        // The outline is measured inside its 2 px border.
+        let near = |o: Bounds<Pixels>, [l, t, r, b]: [Pixels; 4]| [(o.left(), l), (o.top(), t), (o.right(), r), (o.bottom(), b)].iter().all(|(x, y)| (*x - *y).abs() <= px(3.0));
         let none = Modifiers::none();
         let shift = Modifiers { shift: true, ..Modifiers::none() };
         let lane = f32::from(crate::settings::z(super::float_mouse::LANE));
@@ -14631,9 +14634,11 @@ export default class Recent extends View {
         cx.simulate_modifiers_change(shift);
         draw(cx);
         assert_eq!(aim(cx), Some(("a".to_owned(), None)), "Shift pressed: a's middle");
+        let a = bounds(cx, "a");
+        assert!(preview(cx).is_some_and(|o| near(o, [a.left(), a.top(), a.right(), a.bottom()])), "the grip's outline, over all of a: {:?} {a:?}", preview(cx));
         cx.simulate_modifiers_change(none);
         draw(cx);
-        assert_eq!(aim(cx), None, "Shift let go");
+        assert_eq!((aim(cx), preview(cx)), (None, None), "Shift let go");
         release(cx, to);
         assert!(floats(cx, "b").is_some(), "still floats");
         assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
@@ -14658,7 +14663,7 @@ export default class Recent extends View {
         assert_eq!(aim(cx), Some(("a".to_owned(), None)));
         cx.simulate_keystrokes("escape");
         draw(cx);
-        assert!(!gesture(cx) && aim(cx).is_none(), "Esc ends it");
+        assert!(!gesture(cx) && aim(cx).is_none() && preview(cx).is_none(), "Esc ends it and its outline");
         release(cx, to);
         assert_eq!((floats(cx, "b"), tiled(cx), doc_sets()), (Some(was), vec!["a".to_owned(), "d".to_owned()], 0));
 
@@ -14680,6 +14685,14 @@ export default class Recent extends View {
             let to = near_edge(bounds(cx, "d"), edge);
             drag(cx, to, shift);
             assert_eq!(aim(cx), Some(("d".to_owned(), Some(edge))), "{edge:?}");
+            let (d, outline) = (bounds(cx, "d"), preview(cx).expect("outlined"));
+            let half = match edge {
+                Edge::Left => [d.left(), d.top(), d.center().x, d.bottom()],
+                Edge::Right => [d.center().x, d.top(), d.right(), d.bottom()],
+                Edge::Top => [d.left(), d.top(), d.right(), d.center().y],
+                Edge::Bottom => [d.left(), d.center().y, d.right(), d.bottom()],
+            };
+            assert!(near(outline, half), "{edge:?}: the outline is d's {edge:?} half: {outline:?} {d:?}");
             release(cx, to);
             assert_eq!((floats(cx, "b"), doc_sets()), (None, 1), "{edge:?}: docked with one write");
             let (b, d, a) = (bounds(cx, "b"), bounds(cx, "d"), bounds(cx, "a"));
@@ -14692,6 +14705,32 @@ export default class Recent extends View {
             assert!(beside, "{edge:?}: b {b:?} d {d:?} a {a:?}");
             float_b(cx);
         }
+
+        // A layout that keeps its panes in place (`movable: false`) offers no targets: a plain move.
+        view.update(cx, |this, _| this.model.tab_mut("t").unwrap().root.movable = Some(false));
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, shift);
+        assert_eq!((aim(cx), preview(cx)), (None, None), "not movable");
+        release(cx, to);
+        assert!(floats(cx, "b").is_some());
+        assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
+        view.update(cx, |this, _| this.model.tab_mut("t").unwrap().root.movable = None);
+        float_b(cx);
+
+        // An arranged tab: an edge places b before or after d in reading order, and the mode lays the tab out.
+        run(cx, "pane.arrange", json!({ "mode": "columns" }));
+        draw(cx);
+        doc_sets();
+        let to = near_edge(bounds(cx, "d"), Edge::Bottom);
+        drag(cx, to, shift);
+        assert_eq!(aim(cx), Some(("d".to_owned(), Some(Edge::Bottom))));
+        release(cx, to);
+        assert_eq!((floats(cx, "b"), tiled(cx), doc_sets()), (None, vec!["a".to_owned(), "d".to_owned(), "b".to_owned()], 1));
+        assert_eq!(view.update(cx, |this, _| this.model.tab("t").unwrap().arrange), Some(crate::arrange::Mode::Columns), "still arranged");
+        let (b, d) = (bounds(cx, "b"), bounds(cx, "d"));
+        assert!(b.left() >= d.right() - px(1.0), "columns: b after d, {b:?} {d:?}");
+        run(cx, "pane.arrange", json!({ "mode": "off" }));
+        float_b(cx);
 
         // Pane motion slides a dock as it slides a grip drop; Reduce motion doesn't.
         set(&|s| s.pane_motion = PaneMotion::Basic);
