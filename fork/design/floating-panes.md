@@ -237,9 +237,9 @@ flowchart TD
 - **Focus follows mouse:** a float counts as a pane for `focus_follows_mouse`. Hovering over a float focuses it without raising. Raising needs a press or a keyboard focus, so floats don't reshuffle while the pointer passes.
 - **As built (`src/window/float_mouse.rs`), where it differs:**
   - Corner lanes are 12 px along each edge (twice the edge lanes), so a corner is easy to catch.
-  - The grip sits just under the top resize lane, not on it. A header with `reveal: "hover"` is no move handle: at the top it covers where the grip would be, so those floats move with Alt only; at the bottom the grip stays. A bottom header is a move handle too. A zoomed float draws no lanes or grip.
+  - The grip sits just under the top resize lane, not on it. A header with `reveal: "hover"` is a move handle like an always-shown one: it shows while the pointer is over its pane. At the top it takes the grip's place, so no grip is drawn; at the bottom the grip stays. Over the terminal it keeps its presses from the terminal under it. A bottom header is a move handle too, and so is the frame beside a header. A zoomed float draws no lanes or grip.
   - The spring on Esc runs only when `pane_motion` is not `"none"` and macOS Reduce motion is off, the gates Pane slide uses. Dragging itself has no motion, and keyboard steps don't glide.
-  - A header button stops propagation on click, not on press, so a press on one that moves 4 px or more drags the float.
+  - Header buttons stop propagation on click, not on press, so the mod bridge marks the press instead: an element with a click, left-press or change handler, or a drag source, claims it (`herdr_shell::press_claim`) without stopping it. A press a control narrower than the header claimed never moves the float, however far the pointer goes, focuses and raises it, and clicks on release over the control, as in a tiled pane's header. The header mod's own root spans the header, so its claim (the shipped `pane` header's click to focus) leaves the empty area a handle.
 
 ## Keyboard
 

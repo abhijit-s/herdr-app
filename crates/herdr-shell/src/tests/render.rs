@@ -313,6 +313,42 @@ export default class RichText extends View {{
     }
 }
 
+// HERDR: a control claims its left press for the host (`crate::press`) and stops nothing.
+#[gpui::test]
+fn a_controls_press_is_claimed_without_stopping_it(cx: &mut TestAppContext) {
+    use crate::{press_claim, reset_press_claim};
+    use gpui::MouseButton;
+
+    let source = r#"
+import { View, div } from "gpui-kit";
+export default class Claims extends View {
+  render() {
+    return div().size_full().flex().flex_col()
+      .on_mouse_down("left", (_e, cx) => { this.downs = (this.downs || 0) + 1; cx.notify(); })
+      .child(div().id("button").w(40).h(20).on_click((_e, cx) => { this.clicks = (this.clicks || 0) + 1; cx.notify(); }))
+      .child(div().w(40).h(20))
+      .child(`downs:${this.downs || 0} clicks:${this.clicks || 0}`);
+  }
+}
+"#;
+    let (view, mut context) = mount_text_view_link(cx, source);
+    let press = |context: &mut VisualTestContext, y: f32| {
+        reset_press_claim();
+        context.simulate_mouse_down(point(px(10.), px(y)), MouseButton::Left, Modifiers::default());
+        context.simulate_mouse_up(point(px(10.), px(y)), MouseButton::Left, Modifiers::default());
+        context.run_until_parked();
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        press_claim()
+    };
+    let button = press(&mut context, 10.).expect("the button claimed its press");
+    assert_eq!((button.size.width, button.size.height), (px(40.), px(20.)), "the innermost control: {button:?}");
+    let root = press(&mut context, 30.).expect("the root claimed a press on its plain child");
+    assert!(root.size.width > px(40.), "{root:?}");
+    let tree = context.update(|_, cx| view.read(cx).snapshot().expect("snapshot").debug_tree());
+    assert!(tree.contains("downs:2 clicks:1"), "the root heard both presses, the button clicked: {tree}");
+    reset_press_claim();
+}
+
 #[gpui::test]
 fn text_view_link_callback_still_replaces_default_opening(cx: &mut TestAppContext) {
     use gpui::MouseButton;
