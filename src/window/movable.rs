@@ -12,6 +12,7 @@ use super::*;
 pub(super) fn prepare_drag(ev: &MouseDownEvent, _: &mut Window, cx: &mut App) {
     if ev.button == MouseButton::Left {
         gpui_base::GlobalState::reset_text_selection_suppression(cx);
+        herdr_shell::reset_press_claim();
     }
 }
 

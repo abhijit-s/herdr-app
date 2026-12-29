@@ -1,6 +1,7 @@
 //! Moving and resizing floating panes with the mouse (phase 2 of
-//! `fork/design/floating-panes.md`): the header's empty area (else a top
-//! grip) or Alt anywhere moves a float, lanes on its edges and corners resize
+//! `fork/design/floating-panes.md`): the header's empty area, shown always or
+//! on hover (else a top grip), or Alt anywhere moves a float; its controls keep
+//! their presses (`herdr_shell::press_claim`). Lanes on its edges and corners resize
 //! it. While a gesture runs its rect lives here, not in the model, and its
 //! terminal keeps its size; the release makes one model edit (`pane.float_move`),
 //! so the document is written and `panes()` published once per gesture.
@@ -190,9 +191,9 @@ impl AppWindow {
                     cx.stop_propagation();
                 }
             }))
-            // A press the header's buttons and the terminal leave: the header's empty area moves it.
+            // A press the terminal leaves and no header control claimed: the header's empty area moves it.
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                if this.on_float_header(&head_pane, ev.position) && movable::claim_drag(ev.position, window, cx) && this.float_pane_press(&head_pane, Sides::MOVE, ev.position, window, cx) {
+                if this.float_header_down(&head_pane, ev.position, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -203,7 +204,7 @@ impl AppWindow {
                 }
             }))
             .child(inner.absolute().left(half).top(half).w(b.size.width).h(b.size.height));
-        // The grip, where no header is: a hover header at the top is drawn there, so Alt moves those.
+        // The grip, where no header is: a hover header at the top is drawn there and moves the float itself.
         if header.is_none_or(|h| h.hover() && h.bottom()) {
             let p = pane.to_owned();
             outer = outer.child(
@@ -245,18 +246,54 @@ impl AppWindow {
         outer.into_any_element()
     }
 
-    /// Whether `at` (window coordinates) is on `pane`'s header, a float's move handle.
-    fn on_float_header(&self, pane: &str, at: Point<Pixels>) -> bool {
+    /// A left press on `pane`'s header: starts a move unless one of its
+    /// controls or its text took the press, and then still focuses and raises
+    /// the float, as a click does. True when it started a move.
+    pub(super) fn float_header_down(&mut self, pane: &str, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(free) = self.on_float_header(pane, at) else { return false };
+        if free && movable::claim_drag(at, window, cx) && self.float_pane_press(pane, Sides::MOVE, at, window, cx) {
+            return true;
+        }
+        if self.float_gesture.is_none() {
+            self.focus_float(pane, window, cx);
+        }
+        false
+    }
+
+    /// Whether a press at `at` (window coordinates) is on `pane`'s header
+    /// (the header and the frame around it), and then whether none of its
+    /// controls claimed it: such a press moves a float. A header shown on
+    /// hover counts too: the pointer over it shows it.
+    fn on_float_header(&self, pane: &str, at: Point<Pixels>) -> Option<bool> {
         let frame = self.float_frame();
-        let Some(h) = frame.and_then(|f| f.header.as_ref()).filter(|h| !h.hover()) else { return false };
-        let Some(outer) = self.bounds.borrow().get(&slot(pane)).copied() else { return false };
+        let h = frame.and_then(|f| f.header.as_ref())?;
+        let outer = self.bounds.borrow().get(&slot(pane)).copied()?;
         let zoom = settings::ui_scale();
         let half = settings::z(LANE) / 2.0;
         let inset = px(frame.map_or(1.0, pane_size::frame_inset) * zoom);
         let head = px(pane_size::header_height(h) * zoom);
-        let inner = Bounds::from_corners(point(outer.left() + half + inset, outer.top() + half + inset), point(outer.right() - half - inset, outer.bottom() - half - inset));
-        let band = if h.bottom() { Bounds::new(point(inner.left(), inner.bottom() - head), size(inner.size.width, head)) } else { Bounds::new(inner.origin, size(inner.size.width, head)) };
-        band.contains(&at)
+        let float = Bounds::from_corners(point(outer.left() + half, outer.top() + half), point(outer.right() - half, outer.bottom() - half));
+        let inner = Bounds::from_corners(point(float.left() + inset, float.top() + inset), point(float.right() - inset, float.bottom() - inset));
+        let (header, handle) = if h.bottom() {
+            let top = inner.bottom() - head;
+            (Bounds::from_corners(point(inner.left(), top), point(inner.right(), inner.bottom())), Bounds::from_corners(point(float.left(), top), float.bottom_right()))
+        } else {
+            let bottom = inner.top() + head;
+            (Bounds::from_corners(inner.origin, point(inner.right(), bottom)), Bounds::from_corners(float.origin, point(float.right(), bottom)))
+        };
+        // The header mod's own root spans the header; a control narrower than it keeps its press.
+        // Measured inside its border (`on_prepaint`), so the slack allows a zoomed border on each side.
+        let spans = |c: Bounds<Pixels>| c.size.width >= header.size.width - px(2.0 * zoom + 1.0);
+        handle.contains(&at).then(|| herdr_shell::press_claim().is_none_or(spans))
+    }
+
+    /// Focuses and raises `pane`, as a click does.
+    fn focus_float(&mut self, pane: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.focus_pane(pane);
+        self.focused_block = None;
+        self.focused_pane = None;
+        cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
+        cx.notify();
     }
 
     /// A press on a float's handle or lane: focuses and raises it, as a click
@@ -276,11 +313,7 @@ impl AppWindow {
         let min = self.float_min(frame);
         let frozen = if sides.moves() { None } else { self.pane_term(pane).map(|t| t.view.clone()) };
         self.float_gesture = Some(FloatGesture { pane: pane.to_owned(), tab, sides, down: at, pointer: at, from, area, min, moving: false, frozen, moves: 0 });
-        self.model.focus_pane(pane);
-        self.focused_block = None;
-        self.focused_pane = None;
-        cx.defer_in(window, |this, window, cx| this.restore_focus(window, cx));
-        cx.notify();
+        self.focus_float(pane, window, cx);
         true
     }
 

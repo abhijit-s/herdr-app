@@ -7271,6 +7271,18 @@ impl AppWindow {
             // Absolute children sit against the padding box: inset by the pad so the header stays put as the focus moves.
             let at = settings::z(pad.max(0.0));
             let head = head.absolute().left(at).right(at).opacity(0.).group_hover(group, |s| s.opacity(1.));
+            // Drawn over a float's terminal (not zoomed: that one fills the tab and takes no gestures), its header moves it, and a press on the header is
+            // never the terminal's: a selection it started would swallow the release, and with
+            // it the header button's click. Not occluded: that would end the pane's hover and hide it.
+            let head = if self.model.tab_of(&n.id).is_some_and(|t| t.float(&n.id).is_some() && t.zoomed.as_deref() != Some(n.id.as_str())) {
+                let pane = n.id.clone();
+                head.on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.float_header_down(&pane, ev.position, window, cx);
+                    cx.stop_propagation();
+                }))
+            } else {
+                head
+            };
             let head = if h.bottom() { head.bottom(at) } else { head.top(at) };
             return finish(el.child(body).child(head));
         }
@@ -14491,40 +14503,79 @@ export default class Recent extends View {
         in_own_process("float_mouse_header");
     }
 
-    /// A framed layout whose pane header is a mod with one button: a drag on
-    /// the header's empty area moves the float, a click on the button runs
-    /// the button and moves nothing.
+    /// A framed layout whose pane header, always shown, is a mod with one button.
     #[gpui::test]
     fn float_mouse_header(cx: &mut gpui::TestAppContext) {
+        if running_alone("float_mouse_header") {
+            float_header_case(cx, false);
+        }
+    }
+
+    #[test]
+    fn a_floating_panes_hover_header_moves_it_too() {
+        in_own_process("float_mouse_hover_header");
+    }
+
+    /// The same with the header shown on hover, at the top, over the terminal.
+    #[gpui::test]
+    fn float_mouse_hover_header(cx: &mut gpui::TestAppContext) {
+        if running_alone("float_mouse_hover_header") {
+            float_header_case(cx, true);
+        }
+    }
+
+    /// A drag on the header's empty area moves the float; a press on the
+    /// header's button, however far it then moves, never does, and clicks when
+    /// released on the button; a drag in the content selects and moves
+    /// nothing; the top lane above the header still resizes.
+    fn float_header_case(cx: &mut gpui::TestAppContext, hover: bool) {
         use crate::layout::{Axis, Node};
         use crate::model::{Tab, pane};
-        use gpui::{Modifiers, MouseButton, point, px};
+        use gpui::{Modifiers, MouseButton, Pixels, Point, point, px};
         use serde_json::json;
-        if !running_alone("float_mouse_header") {
-            return;
-        }
+        use std::sync::atomic::{AtomicU64, Ordering};
         let header = r##"
 import { View, div } from "gpui-kit";
 import { shared, setShared } from "herdr";
 export default class Head extends View {
   render() {
-    return div().id("head").size_full().flex()
+    // As the shipped pane header: its root clicks too, and has a border.
+    return div().id("head").size_full().flex().border_b(1).border_color("#00ff00")
+      .on_click(() => setShared("probe.root", (shared("probe.root") || 0) + 1))
       .child(div().id("probe-button").w(40).h(20).bg("#ff0000")
         .on_click((_e, cx) => { cx.stop_propagation(); setShared("probe.clicks", (shared("probe.clicks") || 0) + 1); }))
       .child(div().flex_1());
   }
 }
 "##;
-        let (view, cx) = open_window(cx, "probe", header, json!({
-            "id": "main", "type": "block", "content": { "tab": "active", "pane": { "header": { "content": { "mod": "probe" } } } }
+        let version = std::sync::Arc::new(AtomicU64::new(1));
+        let next = version.clone();
+        let (core, calls) = crate::hc::answering(move |method, _| match method {
+            "doc.set" => Ok(json!({ "version": next.fetch_add(1, Ordering::SeqCst) + 1 })),
+            _ => Err(json!({ "message": "not in this test" })),
+        });
+        let mut frame_header = json!({ "content": { "mod": "probe" } });
+        if hover {
+            frame_header["reveal"] = json!("hover");
+        }
+        let (view, cx) = open_window_on(core, cx, "probe", header, json!({
+            "id": "main", "type": "block", "content": { "tab": "active", "pane": { "header": frame_header } }
         }));
         let draw = |cx: &mut gpui::VisualTestContext| {
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.run_until_parked();
         };
+        let doc_sets = || {
+            let mut calls = calls.lock().unwrap();
+            let before = calls.len();
+            calls.retain(|(m, _)| m != "doc.set");
+            before - calls.len()
+        };
         view.update_in(cx, |this, window, cx| {
-            this.documents.entry(String::new()).or_default().available = true;
+            let slot = this.documents.entry(String::new()).or_default();
+            (slot.connected, slot.available, slot.dirty, slot.version) = (true, true, false, 1);
+            this.documents_watching = true;
             for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
                 this.close_overlay(&id, window, cx);
             }
@@ -14539,31 +14590,84 @@ export default class Head extends View {
         });
         draw(cx);
         draw(cx);
+        view.update(cx, |this, cx| {
+            let lines: String = (0..60).map(|i| format!("line {i} with some text to select across\r\n")).collect();
+            this.terms["b"].view.update(cx, |v, cx| v.ingest(vec![crate::hc::Stream::Data(lines.into_bytes())], cx));
+        });
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        draw(cx);
+        doc_sets();
+        let none = Modifiers::none();
         let rect = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.tab("t").unwrap().float("b").unwrap().rect);
+        let clicks = || crate::mods::shared("probe.clicks").and_then(|v| v.as_u64()).unwrap_or(0);
+        let gesture = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_gesture.is_some());
+        let selected = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| this.terms["b"].view.read(cx).has_selection());
+        // Press at `from`, move by `dx` (and half that down) in steps, release there.
+        let drag = |cx: &mut gpui::VisualTestContext, from: Point<Pixels>, dx: f32, moving: &mut bool| {
+            cx.simulate_mouse_move(from, None, none);
+            draw(cx);
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.run_until_parked();
+            for t in [0.25, 0.5, 1.0] {
+                cx.simulate_mouse_move(point(from.x + px(dx * t), from.y + px(dx * t / 2.0)), Some(MouseButton::Left), none);
+                draw(cx);
+                *moving |= gesture(cx);
+            }
+            cx.simulate_mouse_up(point(from.x + px(dx), from.y + px(dx / 2.0)), MouseButton::Left, none);
+            draw(cx);
+        };
         let pane_b = view.update(cx, |this, _| this.bounds.borrow()["b"]);
         let was = rect(cx);
-        // The button: the header's first 40 px, under the frame's inset.
-        let button = point(pane_b.left() + px(20.0), pane_b.top() + px(8.0));
-        cx.simulate_click(button, Modifiers::none());
+        // The button: the header's first 40 × 20 px, under the frame's inset.
+        let button = point(pane_b.left() + px(16.0), pane_b.top() + px(8.0));
+        view.update(cx, |this, _| this.model.focus_pane("a"));
+        cx.simulate_mouse_move(button, None, none);
         draw(cx);
-        assert_eq!(crate::mods::shared("probe.clicks"), Some(json!(1)), "the header's button still clicks");
+        cx.simulate_click(button, none);
+        draw(cx);
+        assert_eq!(clicks(), 1, "the header's button still clicks");
         assert_eq!(rect(cx), was, "and moves nothing");
-        // The header's empty area moves it.
+        assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"), "the button's press focuses its float, as a click does");
+        // Pressed on the button and moved well past the drag threshold: never a move. As in a
+        // tiled pane's header, GPUI clicks on release over the pressed element and not elsewhere.
+        let mut moving = false;
+        drag(cx, button, 16.0, &mut moving);
+        assert_eq!((moving, clicks(), rect(cx), doc_sets()), (false, 2, was, 0), "released on the button: a click, no move");
+        drag(cx, button, 120.0, &mut moving);
+        assert_eq!((moving, clicks(), rect(cx), doc_sets()), (false, 2, was, 0), "released off it: no click, no move");
+        assert!(!selected(cx), "the button's press selected nothing");
+        // The header's empty area moves it, without Alt.
         let empty = point(pane_b.center().x, pane_b.top() + px(8.0));
-        cx.simulate_mouse_move(empty, None, Modifiers::none());
-        cx.simulate_mouse_down(empty, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(empty, None, none);
+        draw(cx);
+        cx.simulate_mouse_down(empty, MouseButton::Left, none);
         for dx in [10.0, 30.0, 60.0] {
-            cx.simulate_mouse_move(point(empty.x + px(dx), empty.y + px(dx / 2.0)), Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_move(point(empty.x + px(dx), empty.y + px(dx / 2.0)), Some(MouseButton::Left), none);
             draw(cx);
         }
         let moved = view.update(cx, |this, _| this.bounds.borrow()["b"]);
         assert!((f32::from(moved.left() - pane_b.left()) - 60.0).abs() <= 0.5, "it follows the pointer: {pane_b:?} -> {moved:?}");
-        cx.simulate_mouse_up(point(empty.x + px(60.0), empty.y + px(30.0)), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(point(empty.x + px(60.0), empty.y + px(30.0)), MouseButton::Left, none);
         draw(cx);
         assert!(rect(cx)[0] > was[0] && rect(cx)[1] > was[1], "{was:?} -> {:?}", rect(cx));
-        assert_eq!(crate::mods::shared("probe.clicks"), Some(json!(1)), "the drag clicked nothing");
+        assert_eq!((clicks(), doc_sets()), (2, 1), "the drag clicked nothing and wrote once");
+        assert!(!selected(cx), "the header's drag selected nothing in the terminal under it");
         // Without a gesture, the header still focuses its pane as a click does.
         assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"));
+        // A drag in the content selects text and moves nothing.
+        let (was, content) = (rect(cx), view.update(cx, |this, _| this.bounds.borrow()["b"]).center());
+        moving = false;
+        drag(cx, content, -50.0, &mut moving);
+        assert_eq!((moving, rect(cx), doc_sets()), (false, was, 0), "the content isn't a handle");
+        assert!(selected(cx), "the content drag selected text");
+        // The top lane, above the header, resizes (by 60 px up: several rows).
+        let outer = view.update(cx, |this, _| this.bounds.borrow()["float-pane:b"]);
+        let lane = f32::from(crate::settings::z(super::float_mouse::LANE));
+        let top = point(outer.center().x, outer.top() + px(lane / 2.0));
+        drag(cx, top, -120.0, &mut moving);
+        let now = rect(cx);
+        assert!(now[1] < was[1] && now[3] > was[3] && (now[0] - was[0]).abs() < 0.002, "the top edge moved up, the rest stayed: {was:?} -> {now:?}");
+        assert_eq!(doc_sets(), 1);
     }
 
     #[test]
