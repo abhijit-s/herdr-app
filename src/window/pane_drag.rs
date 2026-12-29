@@ -22,6 +22,9 @@ fn drop_zone(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Option<Edge>> 
     Some((distance < 0.25).then_some(edge))
 }
 
+/// Where the drop target's outline was drawn, in the bounds map.
+pub(super) const PREVIEW: &str = "pane-drop-preview";
+
 /// The top row of a pane without a top header.
 const STRIP: f32 = 18.;
 
@@ -40,10 +43,23 @@ impl AppWindow {
         if tab.zoomed.is_some() || tab.tiled_count() < 2 || tab.tiled_pane(pane).is_none() {
             return false;
         }
+        self.tiled_movable(&tab.root, pane)
+    }
+
+    /// Whether the layout lets the tiled pane `pane` of `root` move: its
+    /// nearest explicit `movable`, else the tab block's, else yes.
+    fn tiled_movable(&self, root: &Node, pane: &str) -> bool {
         let owner = self.shown_chrome().visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Context { .. })));
-        inherited_movable(&tab.root, pane)
+        inherited_movable(root, pane)
             .or_else(|| owner.and_then(|n| inherited_movable(self.shown_chrome(), &n.id)))
             .unwrap_or(true)
+    }
+
+    /// Where a float moved with Shift held would dock: `drop_target`, on a
+    /// tiled pane the layout lets move (a swap or a dock rearranges it).
+    pub(super) fn float_dock_at(&self, tab: &str, pane: &str, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
+        let root = &self.model.tab(tab)?.root;
+        self.drop_target(tab, pane, at).filter(|(target, _)| self.tiled_movable(root, target))
     }
 
     pub(super) fn pane_grip(&self, pane: &str, header: Option<f32>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -102,9 +118,16 @@ impl AppWindow {
 
     fn pane_target(&self, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
         let d = self.pane_drag.as_ref()?;
-        let tab = self.model.active_tab().filter(|t| t.id == d.tab && t.zoomed.is_none())?;
+        self.drop_target(&d.tab, &d.pane, at)
+    }
+
+    /// The tiled pane of the shown tab `tab` under `at`, other than `pane`,
+    /// and the edge of it to drop beside (none: its middle, a swap). A
+    /// zoomed tab has none. Pane drag and Shift+drag of a float share it.
+    pub(super) fn drop_target(&self, tab: &str, pane: &str, at: Point<Pixels>) -> Option<(String, Option<Edge>)> {
+        let tab = self.model.active_tab().filter(|t| t.id == tab && t.zoomed.is_none())?;
         let bounds = self.bounds.borrow();
-        tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != d.pane)
+        tab.shown().visible_blocks().into_iter().filter(|n| n.is_pane() && n.id != pane)
             .find_map(|n| Some((n.id.clone(), drop_zone(*bounds.get(&n.id)?, at)?)))
     }
 
@@ -153,7 +176,8 @@ impl AppWindow {
     }
 
     pub(super) fn pane_drag_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let preview = self.pane_drag.as_ref().and_then(|d| d.target.as_ref()).and_then(|(id, edge)| {
+        let target = self.pane_drag.as_ref().and_then(|d| d.target.as_ref()).or_else(|| self.float_dock_target());
+        let preview = target.and_then(|(id, edge)| {
             let mut b = *self.bounds.borrow().get(id)?;
             match edge {
                 Some(Edge::Left) => b.size.width /= 2.,
@@ -162,9 +186,15 @@ impl AppWindow {
                 Some(Edge::Bottom) => { b.size.height /= 2.; b.origin.y += b.size.height; }
                 None => {}
             }
+            let (bounds, key) = (self.bounds.clone(), PREVIEW.to_owned());
             Some(div().absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height)
-                .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent")).into_any_element())
+                .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent"))
+                .child(canvas(move |b, _, _| { bounds.borrow_mut().insert(key, b); }, |_, _, _, _| {}).absolute().size_full())
+                .into_any_element())
         });
+        if preview.is_none() {
+            self.bounds.borrow_mut().remove(PREVIEW);
+        }
         let this = cx.entity().downgrade();
         div().id("pane-drag-layer").absolute().inset_0()
             .when(self.pane_drag.is_some(), |d| d.occlude().cursor(CursorStyle::ClosedHand))

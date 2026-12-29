@@ -8972,7 +8972,9 @@ impl Render for AppWindow {
                 }
             }))
             // Ctrl (Cmd) alone shows links in the pane under the pointer, focused or not.
-            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
+                // Shift pressed or let go mid-move shows or drops the dock targets at once.
+                this.aim_float_dock(ev.modifiers.shift, cx);
                 for t in this.terms.values() {
                     if t.view.read(cx).hovered() {
                         t.view.update(cx, |_, cx| cx.notify());
@@ -14496,6 +14498,263 @@ export default class Recent extends View {
         draw(cx);
         assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"), "b took the press, not d below it");
         assert_eq!(rect(cx), was, "a click moves nothing");
+    }
+
+    #[test]
+    fn shift_dragging_a_floating_pane_docks_it_on_a_drop_target() {
+        in_own_process("float_dock");
+    }
+
+    /// Tab t: a | d tiled, b floating over d with a top grip. Shift+drag of
+    /// b shows pane drag's drop targets: the middle of a swaps b and a, an
+    /// edge of d docks b on that side of d; nothing is written until the
+    /// release, which writes once and slides only with pane motion on. Esc
+    /// cancels with nothing written; no target, Shift let go mid-drag, or no
+    /// Shift at all leave a plain move; Shift pressed mid-drag aims at once.
+    #[gpui::test]
+    fn float_dock(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Axis, Edge, Node};
+        use crate::model::{Tab, pane};
+        use crate::settings::{PaneMotion, Settings};
+        use gpui::{Bounds, Modifiers, MouseButton, Pixels, Point, point, px};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        if !running_alone("float_dock") {
+            return;
+        }
+        let version = std::sync::Arc::new(AtomicU64::new(1));
+        let next = version.clone();
+        let (core, calls) = crate::hc::answering(move |method, _| match method {
+            "doc.set" => Ok(json!({ "version": next.fetch_add(1, Ordering::SeqCst) + 1 })),
+            _ => Err(json!({ "message": "not in this test" })),
+        });
+        let (view, cx) = open_window_on(core, cx, "unused", "", json!({ "id": "main", "type": "block", "content": { "tab": "active" } }));
+        let run = |cx: &mut gpui::VisualTestContext, command: &str, args: serde_json::Value| {
+            let reply = view.update_in(cx, |this, window, cx| this.run_as(command, args, false, window, cx));
+            assert!(reply.get("error").is_none(), "{command}: {reply}");
+            cx.run_until_parked();
+        };
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let doc_sets = || {
+            let mut calls = calls.lock().unwrap();
+            let before = calls.len();
+            calls.retain(|(m, _)| m != "doc.set");
+            before - calls.len()
+        };
+        let set = |f: &dyn Fn(&mut Settings)| {
+            let mut s = (*crate::settings::get()).clone();
+            f(&mut s);
+            crate::settings::set(s);
+        };
+        view.update_in(cx, |this, window, cx| {
+            let slot = this.documents.entry(String::new()).or_default();
+            (slot.connected, slot.available, slot.dirty, slot.version) = (true, true, false, 1);
+            this.documents_watching = true;
+            for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+                this.close_overlay(&id, window, cx);
+            }
+            let mut tab = Tab::new("t", "", "a", "ta");
+            tab.root = Node::container("t", Axis::Row, vec![pane("a", "ta"), pane("b", "tb"), pane("d", "td")]);
+            this.model.add_space("s", "", "/tmp", tab);
+            this.model.select_tab("t");
+            this.model.focus_pane("a");
+            for a in ["ta", "tb", "td"] {
+                this.live.insert(a.into(), json!({ "address": a, "keep": true, "labels": { "herdr.space": "s", "herdr.tab": "t" } }));
+            }
+        });
+        // b floats at its start rect again, whether it floats or was docked.
+        let float_b = |cx: &mut gpui::VisualTestContext| {
+            let floating = view.update(cx, |this, _| this.model.tab("t").unwrap().float("b").is_some());
+            run(cx, if floating { "pane.float_move" } else { "pane.float" }, json!({ "pane": "b", "rect": [0.6, 0.15, 0.3, 0.5] }));
+            draw(cx);
+            draw(cx);
+            doc_sets();
+        };
+        float_b(cx);
+        let bounds =|cx: &mut gpui::VisualTestContext, id: &str| view.update(cx, |this, _| this.bounds.borrow()[id]);
+        let floats = |cx: &mut gpui::VisualTestContext, id: &str| view.update(cx, |this, _| this.model.tab("t").unwrap().float(id).map(|f| f.rect));
+        let tiled = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| crate::arrange::reading_order(&this.model.tab("t").unwrap().root).iter().map(|n| n.id.clone()).collect::<Vec<_>>());
+        let aim = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_dock_target().cloned());
+        let gesture = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_gesture.is_some());
+        let preview = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.bounds.borrow().get(super::pane_drag::PREVIEW).copied());
+        // The outline is measured inside its 2 px border.
+        let near = |o: Bounds<Pixels>, [l, t, r, b]: [Pixels; 4]| [(o.left(), l), (o.top(), t), (o.right(), r), (o.bottom(), b)].iter().all(|(x, y)| (*x - *y).abs() <= px(3.0));
+        let none = Modifiers::none();
+        let shift = Modifiers { shift: true, ..Modifiers::none() };
+        let lane = f32::from(crate::settings::z(super::float_mouse::LANE));
+        let grip = |cx: &mut gpui::VisualTestContext| {
+            let b = bounds(cx, "float-pane:b");
+            point(b.center().x, b.top() + px(lane * 1.5))
+        };
+        // Press b's grip and move in steps to `to`, holding `mods`.
+        let drag = |cx: &mut gpui::VisualTestContext, to: Point<Pixels>, mods: Modifiers| {
+            let from = grip(cx);
+            cx.simulate_mouse_move(from, None, mods);
+            cx.simulate_mouse_down(from, MouseButton::Left, mods);
+            cx.run_until_parked();
+            for t in [0.25, 0.5, 1.0] {
+                cx.simulate_mouse_move(point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t), Some(MouseButton::Left), mods);
+                draw(cx);
+            }
+        };
+        let release = |cx: &mut gpui::VisualTestContext, at: Point<Pixels>| {
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            draw(cx);
+            draw(cx);
+        };
+        let middle = |b: Bounds<Pixels>| b.center();
+        let near_edge = |b: Bounds<Pixels>, edge: Edge| {
+            let (x, y) = (b.left() + b.size.width * 0.1, b.top() + b.size.height * 0.1);
+            let (r, d) = (b.right() - b.size.width * 0.1, b.bottom() - b.size.height * 0.1);
+            match edge {
+                Edge::Left => point(x, b.center().y),
+                Edge::Right => point(r, b.center().y),
+                Edge::Top => point(b.center().x, y),
+                Edge::Bottom => point(b.center().x, d),
+            }
+        };
+
+        // No Shift: dropped on a's middle, b only moves.
+        let was = floats(cx, "b").unwrap();
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, none);
+        assert_eq!(aim(cx), None, "no Shift, no target");
+        release(cx, to);
+        assert!(floats(cx, "b").is_some_and(|r| r != was), "a plain move");
+        assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
+        float_b(cx);
+
+        // Shift pressed mid-drag aims at once; let go, it is a move again, and so is the release.
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, none);
+        cx.simulate_modifiers_change(shift);
+        draw(cx);
+        assert_eq!(aim(cx), Some(("a".to_owned(), None)), "Shift pressed: a's middle");
+        let a = bounds(cx, "a");
+        assert!(preview(cx).is_some_and(|o| near(o, [a.left(), a.top(), a.right(), a.bottom()])), "the grip's outline, over all of a: {:?} {a:?}", preview(cx));
+        cx.simulate_modifiers_change(none);
+        draw(cx);
+        assert_eq!((aim(cx), preview(cx)), (None, None), "Shift let go");
+        release(cx, to);
+        assert!(floats(cx, "b").is_some(), "still floats");
+        assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
+        float_b(cx);
+
+        // Shift held, over no tiled pane: a plain move.
+        let tab_area = bounds(cx, "float-layer:t");
+        let outside = point(tab_area.left() - px(1.0), tab_area.top() - px(1.0));
+        assert!(view.update(cx, |this, _| this.drop_target("t", "b", outside)).is_none(), "nothing there");
+        let was = floats(cx, "b").unwrap();
+        drag(cx, outside, shift);
+        assert_eq!(aim(cx), None);
+        release(cx, outside);
+        assert!(floats(cx, "b").is_some_and(|r| r != was), "moved, not docked");
+        assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
+        float_b(cx);
+
+        // Esc: the target goes, b springs back, nothing is written.
+        let was = floats(cx, "b").unwrap();
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, shift);
+        assert_eq!(aim(cx), Some(("a".to_owned(), None)));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(!gesture(cx) && aim(cx).is_none() && preview(cx).is_none(), "Esc ends it and its outline");
+        release(cx, to);
+        assert_eq!((floats(cx, "b"), tiled(cx), doc_sets()), (Some(was), vec!["a".to_owned(), "d".to_owned()], 0));
+
+        // The middle of a: b and a swap, a floats where b was, one write; mid-drag the model is as it was.
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, shift);
+        assert_eq!(aim(cx), Some(("a".to_owned(), None)));
+        assert_eq!((floats(cx, "b"), doc_sets()), (Some(was), 0), "mid-drag nothing written");
+        release(cx, to);
+        assert_eq!((floats(cx, "a"), floats(cx, "b"), tiled(cx), doc_sets()), (Some(was), None, vec!["b".to_owned(), "d".to_owned()], 1));
+        assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"));
+        run(cx, "pane.swap", json!({ "pane": "a", "target": "b" }));
+        assert_eq!(tiled(cx), ["a", "d"]);
+        float_b(cx);
+        assert!(floats(cx, "a").is_none());
+
+        // Each edge of d: b docks on that side of d, once, and a stays where it is.
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let to = near_edge(bounds(cx, "d"), edge);
+            drag(cx, to, shift);
+            assert_eq!(aim(cx), Some(("d".to_owned(), Some(edge))), "{edge:?}");
+            let (d, outline) = (bounds(cx, "d"), preview(cx).expect("outlined"));
+            let half = match edge {
+                Edge::Left => [d.left(), d.top(), d.center().x, d.bottom()],
+                Edge::Right => [d.center().x, d.top(), d.right(), d.bottom()],
+                Edge::Top => [d.left(), d.top(), d.right(), d.center().y],
+                Edge::Bottom => [d.left(), d.center().y, d.right(), d.bottom()],
+            };
+            assert!(near(outline, half), "{edge:?}: the outline is d's {edge:?} half: {outline:?} {d:?}");
+            release(cx, to);
+            assert_eq!((floats(cx, "b"), doc_sets()), (None, 1), "{edge:?}: docked with one write");
+            let (b, d, a) = (bounds(cx, "b"), bounds(cx, "d"), bounds(cx, "a"));
+            let beside = match edge {
+                Edge::Left => b.right() <= d.left() + px(1.0) && b.left() >= a.right() - px(1.0),
+                Edge::Right => b.left() >= d.right() - px(1.0),
+                Edge::Top => b.bottom() <= d.top() + px(1.0) && (b.center().x - d.center().x).abs() < px(1.0),
+                Edge::Bottom => b.top() >= d.bottom() - px(1.0) && (b.center().x - d.center().x).abs() < px(1.0),
+            };
+            assert!(beside, "{edge:?}: b {b:?} d {d:?} a {a:?}");
+            float_b(cx);
+        }
+
+        // A layout that keeps its panes in place (`movable: false`) offers no targets: a plain move.
+        view.update(cx, |this, _| this.model.tab_mut("t").unwrap().root.movable = Some(false));
+        let to = middle(bounds(cx, "a"));
+        drag(cx, to, shift);
+        assert_eq!((aim(cx), preview(cx)), (None, None), "not movable");
+        release(cx, to);
+        assert!(floats(cx, "b").is_some());
+        assert_eq!((tiled(cx), doc_sets()), (vec!["a".to_owned(), "d".to_owned()], 1));
+        view.update(cx, |this, _| this.model.tab_mut("t").unwrap().root.movable = None);
+        float_b(cx);
+
+        // An arranged tab: an edge places b before or after d in reading order, and the mode lays the tab out.
+        run(cx, "pane.arrange", json!({ "mode": "columns" }));
+        draw(cx);
+        doc_sets();
+        let to = near_edge(bounds(cx, "d"), Edge::Bottom);
+        drag(cx, to, shift);
+        assert_eq!(aim(cx), Some(("d".to_owned(), Some(Edge::Bottom))));
+        release(cx, to);
+        assert_eq!((floats(cx, "b"), tiled(cx), doc_sets()), (None, vec!["a".to_owned(), "d".to_owned(), "b".to_owned()], 1));
+        assert_eq!(view.update(cx, |this, _| this.model.tab("t").unwrap().arrange), Some(crate::arrange::Mode::Columns), "still arranged");
+        let (b, d) = (bounds(cx, "b"), bounds(cx, "d"));
+        assert!(b.left() >= d.right() - px(1.0), "columns: b after d, {b:?} {d:?}");
+        run(cx, "pane.arrange", json!({ "mode": "off" }));
+        float_b(cx);
+
+        // Pane motion slides a dock as it slides a grip drop; Reduce motion doesn't.
+        set(&|s| s.pane_motion = PaneMotion::Basic);
+        for (reduce, slides) in [(false, true), (true, false)] {
+            cx.update(|_, cx| cx.set_reduce_motion(reduce));
+            let to = near_edge(bounds(cx, "d"), Edge::Bottom);
+            drag(cx, to, shift);
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(view.update(cx, |this, _| this.slide.is_some()), slides, "reduce motion {reduce}");
+            view.update(cx, |this, cx| this.land(cx));
+            draw(cx);
+            assert_eq!((floats(cx, "b"), doc_sets()), (None, 1), "reduce motion {reduce}: one write");
+            float_b(cx);
+        }
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        set(&|s| s.pane_motion = PaneMotion::None);
+        let to = near_edge(bounds(cx, "d"), Edge::Bottom);
+        drag(cx, to, shift);
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.update(cx, |this, _| this.slide.is_none()), "pane_motion none: no slide");
+        draw(cx);
+        assert_eq!((floats(cx, "b"), doc_sets()), (None, 1));
     }
 
     #[test]
