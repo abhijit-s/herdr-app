@@ -13,6 +13,7 @@ mod cursor_shapes;
 mod cursor_trail;
 mod trail_paint;
 mod floats;
+mod float_mouse;
 mod follow_mouse;
 mod pane_floats;
 mod movable;
@@ -835,6 +836,9 @@ pub struct AppWindow {
     /// looked at in place of its parent. Not saved; the pane keeps its own.
     swapped: HashMap<String, String>,
     float_drag: Option<floats::FloatDrag>,
+    /// A floating pane being moved or resized with the mouse, and one easing back from an Esc.
+    float_gesture: Option<float_mouse::FloatGesture>,
+    float_spring: Option<float_mouse::FloatSpring>,
     float_select: Option<floats::FloatSelection>,
     pane_drag: Option<pane_drag::PaneDrag>,
     /// Focus follows mouse: the wait for the pane under the pointer, and its timer.
@@ -1070,6 +1074,8 @@ impl AppWindow {
             agent_focused: None,
             swapped: HashMap::new(),
             float_drag: None,
+            float_gesture: None,
+            float_spring: None,
             float_select: None,
             pane_drag: None,
             follow: Default::default(),
@@ -8813,6 +8819,7 @@ impl AppWindow {
         }
         self.publish_focused_selection(window, cx);
         self.tick_floats(window);
+        self.tick_float_mouse(window, cx);
         self.watch_cursor_trail(window, cx);
         self.apply_titlebar(window);
         self.apply_blur(window);
@@ -8851,6 +8858,7 @@ impl AppWindow {
         self.divider_hover.retain(|key| rendered_dividers.contains(key));
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
+        let float_pane_tracker = self.float_gesture_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
         // Background mods render only when drawn: drawn at no size, out of sight.
         let background = self.copies.iter().filter(|(slot, _)| slot.starts_with(BACKGROUND_SLOT)).filter_map(|(_, c)| c.root.clone());
@@ -8861,6 +8869,7 @@ impl AppWindow {
             .children(overlays)
             .children(tracker)
             .children(win_tracker)
+            .children(float_pane_tracker)
             .child(pane_drag)
             .into_any_element()
     }
@@ -8961,7 +8970,10 @@ impl Render for AppWindow {
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 this.follow_mouse_keys(window);
                 if ev.keystroke.key == "escape" {
-                    if this.pane_drag.is_some() {
+                    if this.float_gesture_active() {
+                        this.cancel_float_gesture(true, cx);
+                        cx.stop_propagation();
+                    } else if this.pane_drag.is_some() {
                         this.cancel_pane_drag(cx);
                         cx.stop_propagation();
                     } else if cx.stop_active_drag(window) {
@@ -14226,6 +14238,332 @@ export default class Recent extends View {
             this.flush_documents(false, window, cx);
             assert!(this.documents[""].pending.is_none(), "a re-read at the same version writes nothing either");
         });
+    }
+
+    #[test]
+    fn floating_panes_move_and_resize_with_the_mouse() {
+        in_own_process("float_mouse");
+    }
+
+    /// Tab t: a | d tiled, b floating over d, no pane frame (so b has a top
+    /// grip). The grip and Alt move b 1:1 with the pointer; each lane resizes
+    /// it, down to 20 × 4 cells; a press in its content selects text instead;
+    /// mid-gesture nothing is written and its terminal keeps its size, unless a
+    /// resize is held still for 150 ms; a release writes the document once and
+    /// resizes the terminal at most once; Esc puts it back, springing with
+    /// pane motion on; `float_alt_drag: false` leaves Alt to the terminal; and
+    /// no press reaches d below.
+    #[gpui::test]
+    fn float_mouse(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Axis, Node};
+        use crate::model::{Tab, pane};
+        use crate::settings::{PaneMotion, Settings};
+        use gpui::{Bounds, Modifiers, MouseButton, Pixels, Point, point, px};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        if !running_alone("float_mouse") {
+            return;
+        }
+        let version = std::sync::Arc::new(AtomicU64::new(1));
+        let next = version.clone();
+        let (core, calls) = crate::hc::answering(move |method, _| match method {
+            "doc.set" => Ok(json!({ "version": next.fetch_add(1, Ordering::SeqCst) + 1 })),
+            _ => Err(json!({ "message": "not in this test" })),
+        });
+        let (view, cx) = open_window_on(core, cx, "unused", "", json!({ "id": "main", "type": "block", "content": { "tab": "active" } }));
+        let run = |cx: &mut gpui::VisualTestContext, command: &str, args: serde_json::Value| {
+            let reply = view.update_in(cx, |this, window, cx| this.run_as(command, args, false, window, cx));
+            assert!(reply.get("error").is_none(), "{command}: {reply}");
+            cx.run_until_parked();
+        };
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let doc_sets = || {
+            let mut calls = calls.lock().unwrap();
+            let before = calls.len();
+            calls.retain(|(m, _)| m != "doc.set");
+            before - calls.len()
+        };
+        let set = |f: &dyn Fn(&mut Settings)| {
+            let mut s = (*crate::settings::get()).clone();
+            f(&mut s);
+            crate::settings::set(s);
+        };
+        view.update_in(cx, |this, window, cx| {
+            let slot = this.documents.entry(String::new()).or_default();
+            (slot.connected, slot.available, slot.dirty, slot.version) = (true, true, false, 1);
+            this.documents_watching = true;
+            for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+                this.close_overlay(&id, window, cx);
+            }
+            let mut tab = Tab::new("t", "", "a", "ta");
+            tab.root = Node::container("t", Axis::Row, vec![pane("a", "ta"), pane("b", "tb"), pane("d", "td")]);
+            this.model.add_space("s", "", "/tmp", tab);
+            this.model.select_tab("t");
+            this.model.focus_pane("a");
+            for a in ["ta", "tb", "td"] {
+                this.live.insert(a.into(), json!({ "address": a, "keep": true, "labels": { "herdr.space": "s", "herdr.tab": "t" } }));
+            }
+        });
+        run(cx, "pane.float", json!({ "pane": "b", "rect": [0.6, 0.15, 0.3, 0.5] }));
+        draw(cx);
+        draw(cx);
+        doc_sets();
+        let outer = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.bounds.borrow()["float-pane:b"]);
+        let rect = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.tab("t").unwrap().float("b").unwrap().rect);
+        let resizes = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| this.terms["b"].view.read(cx).resizes());
+        let gesture = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.float_gesture.is_some());
+        let shift = |p: Point<Pixels>, dx: f32, dy: f32| point(p.x + px(dx), p.y + px(dy));
+        let none = Modifiers::none();
+        let alt = Modifiers { alt: true, ..Modifiers::none() };
+        // Press at `from`, move by (dx, dy) in steps (checking the float follows), and maybe release.
+        let drag = |cx: &mut gpui::VisualTestContext, from: Point<Pixels>, mods: Modifiers, dx: f32, dy: f32| {
+            cx.simulate_mouse_move(from, None, mods);
+            cx.simulate_mouse_down(from, MouseButton::Left, mods);
+            cx.run_until_parked();
+            for t in [0.25, 0.5, 1.0] {
+                cx.simulate_mouse_move(shift(from, dx * t, dy * t), Some(MouseButton::Left), mods);
+                draw(cx);
+            }
+        };
+        let release = |cx: &mut gpui::VisualTestContext, at: Point<Pixels>| {
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            draw(cx);
+        };
+        let lane = f32::from(crate::settings::z(super::float_mouse::LANE));
+        let edges = |b: Bounds<Pixels>| [b.left(), b.top(), b.right(), b.bottom()].map(f32::from);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.5);
+
+        // The grip: b follows the pointer, nothing is written or resized until the release.
+        let (start, was, sized) = (outer(cx), rect(cx), resizes(cx));
+        let grip = point(start.center().x, start.top() + px(lane * 1.5));
+        drag(cx, grip, none, -60.0, 40.0);
+        let moved = outer(cx);
+        let e = edges(start);
+        assert!(near(edges(moved), [e[0] - 60.0, e[1] + 40.0, e[2] - 60.0, e[3] + 40.0]), "1:1: {start:?} -> {moved:?}");
+        assert_eq!((rect(cx), doc_sets(), resizes(cx)), (was, 0, sized), "mid-drag: the model, the document and the terminal as they were");
+        release(cx, shift(grip, -60.0, 40.0));
+        let area = view.update(cx, |this, _| this.bounds.borrow()["float-layer:t"]);
+        let now = rect(cx);
+        assert!((now[0] - (was[0] - 60.0 / f64::from(f32::from(area.size.width)))).abs() < 0.002 && (now[1] - (was[1] + 40.0 / f64::from(f32::from(area.size.height)))).abs() < 0.002, "{was:?} -> {now:?}");
+        assert_eq!((doc_sets(), resizes(cx)), (1, sized), "one write, no resize for a move");
+        assert!(near(edges(outer(cx)), edges(moved)), "it stays where it was dropped");
+
+        // Alt+drag anywhere on it; off, Alt goes to the terminal and nothing moves.
+        let (start, was) = (outer(cx), rect(cx));
+        drag(cx, start.center(), alt, 30.0, 20.0);
+        release(cx, shift(start.center(), 30.0, 20.0));
+        assert!(rect(cx)[0] > was[0] && rect(cx)[1] > was[1], "Alt moved it");
+        assert_eq!(doc_sets(), 1);
+        set(&|s| s.float_alt_drag = false);
+        let was = rect(cx);
+        let c = outer(cx).center();
+        drag(cx, c, alt, 30.0, 20.0);
+        assert!(!gesture(cx));
+        release(cx, shift(c, 30.0, 20.0));
+        assert_eq!((rect(cx), doc_sets()), (was, 0), "float_alt_drag off");
+        set(&|s| s.float_alt_drag = true);
+
+        // A drag in the content selects text and moves nothing.
+        view.update(cx, |this, cx| {
+            let lines: String = (0..60).map(|i| format!("line {i} with some text to select across\r\n")).collect();
+            this.terms["b"].view.update(cx, |v, cx| v.ingest(vec![crate::hc::Stream::Data(lines.into_bytes())], cx));
+        });
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        draw(cx);
+        let c = outer(cx).center();
+        drag(cx, c, none, -50.0, 0.0);
+        assert!(!gesture(cx), "content presses start no gesture");
+        release(cx, shift(c, -50.0, 0.0));
+        assert_eq!((rect(cx), doc_sets()), (was, 0));
+        assert!(view.update(cx, |this, cx| this.terms["b"].view.read(cx).has_selection()), "the drag selected text");
+
+        // Each lane moves its edges and leaves the others; Esc (no motion) puts it back at once.
+        // [left, top, right, bottom]: which edges each lane moves.
+        let lanes = [[true, false, false, false], [false, false, true, false], [false, true, false, false], [false, false, false, true], [true, true, false, false], [false, true, true, false], [true, false, false, true], [false, false, true, true]];
+        let lane_at = |b: Bounds<Pixels>, l: f32, [left, top, right, bottom]: [bool; 4]| {
+            let x = if left { b.left() + px(l / 2.0) } else if right { b.right() - px(l / 2.0) } else { b.center().x };
+            let y = if top { b.top() + px(l / 2.0) } else if bottom { b.bottom() - px(l / 2.0) } else { b.center().y };
+            point(x, y)
+        };
+        for (i, moves) in lanes.into_iter().enumerate()
+        {
+            let (start, was, sized) = (outer(cx), rect(cx), resizes(cx));
+            let at = lane_at(start, lane, moves);
+            drag(cx, at, none, -16.0, -12.0);
+            let want: Vec<f32> = edges(start).iter().zip(moves).enumerate().map(|(k, (e, m))| if m { e + if k % 2 == 0 { -16.0 } else { -12.0 } } else { *e }).collect();
+            assert!(near(edges(outer(cx)), want.try_into().unwrap()), "lane {i}: {start:?} -> {:?}", outer(cx));
+            assert_eq!(resizes(cx), sized, "lane {i}: the terminal keeps its size mid-drag");
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert!(!gesture(cx), "lane {i}: Esc ends it");
+            release(cx, shift(at, -16.0, -12.0));
+            assert_eq!((rect(cx), doc_sets()), (was, 0), "lane {i}: back where it was, nothing written");
+            assert!(near(edges(outer(cx)), edges(start)), "lane {i}");
+            assert_eq!(resizes(cx), sized, "lane {i}: never resized");
+        }
+
+        // A resize: one terminal resize and one write on release.
+        let (start, sized) = (outer(cx), resizes(cx));
+        let right = point(start.right() - px(lane / 2.0), start.center().y);
+        drag(cx, right, none, 80.0, 0.0);
+        assert_eq!(resizes(cx), sized);
+        release(cx, shift(right, 80.0, 0.0));
+        assert_eq!((doc_sets(), resizes(cx)), (1, sized + 1));
+        assert!(outer(cx).size.width > start.size.width);
+
+        // A left-edge resize snaps to cells without moving the right edge.
+        let start = outer(cx);
+        let left = point(start.left() + px(lane / 2.0), start.center().y);
+        drag(cx, left, none, -47.0, 0.0);
+        release(cx, shift(left, -47.0, 0.0));
+        assert_eq!(doc_sets(), 1);
+        assert!((f32::from(outer(cx).right() - start.right())).abs() <= 0.5, "the right edge stays: {start:?} -> {:?}", outer(cx));
+        assert!(outer(cx).size.width > start.size.width);
+
+        // Held still for 150 ms: one interim resize, and the release adds none at the same cells.
+        let (start, sized) = (outer(cx), resizes(cx));
+        let bottom = point(start.center().x, start.bottom() - px(lane / 2.0));
+        drag(cx, bottom, none, 0.0, 60.0);
+        cx.executor().advance_clock(super::float_mouse::STILL / 2);
+        draw(cx);
+        assert_eq!(resizes(cx), sized, "not yet");
+        cx.executor().advance_clock(super::float_mouse::STILL);
+        draw(cx);
+        assert_eq!((resizes(cx), doc_sets()), (sized + 1, 0), "once, while still pressed");
+        release(cx, shift(bottom, 0.0, 60.0));
+        assert_eq!((doc_sets(), resizes(cx)), (1, sized + 1), "the release lands on the same cells");
+
+        // The smallest float: 20 × 4 cells.
+        let start = outer(cx);
+        let corner = point(start.left() + px(lane / 2.0), start.top() + px(lane / 2.0));
+        drag(cx, corner, none, 2000.0, 2000.0);
+        release(cx, shift(corner, 2000.0, 2000.0));
+        draw(cx);
+        assert_eq!(view.update(cx, |this, cx| this.terms["b"].view.read(cx).dimensions()), (20, 4));
+        assert_eq!(doc_sets(), 1);
+
+        // Esc with pane motion springs back; Reduce motion puts it back at once.
+        set(&|s| s.pane_motion = PaneMotion::Basic);
+        let (start, was) = (outer(cx), rect(cx));
+        let grip = point(start.center().x, start.top() + px(lane * 1.5));
+        drag(cx, grip, none, -120.0, 50.0);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(view.update(cx, |this, _| this.float_spring.is_some()), "it springs back");
+        let mid = outer(cx);
+        assert!(mid.left() < start.left(), "mid-spring it is on its way: {mid:?} {start:?}");
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        draw(cx);
+        draw(cx);
+        assert!(view.update(cx, |this, _| this.float_spring.is_none()));
+        assert!(near(edges(outer(cx)), edges(start)));
+        release(cx, shift(grip, -120.0, 50.0));
+        assert_eq!((rect(cx), doc_sets()), (was, 0));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        drag(cx, grip, none, -120.0, 50.0);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(view.update(cx, |this, _| this.float_spring.is_none()), "Reduce motion: no spring");
+        assert!(near(edges(outer(cx)), edges(start)));
+        release(cx, shift(grip, -120.0, 50.0));
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        set(&|s| s.pane_motion = PaneMotion::None);
+
+        // The lanes' outer half lies over d: a press there is b's, never d's.
+        run(cx, "pane.focus", json!({ "pane": "a" }));
+        doc_sets();
+        let start = outer(cx);
+        let d = view.update(cx, |this, _| this.bounds.borrow()["d"]);
+        let over_d = point(start.left() + px(1.0), start.center().y);
+        assert!(d.contains(&over_d), "the lane straddles d: {over_d:?} {d:?}");
+        cx.simulate_click(over_d, Modifiers::none());
+        draw(cx);
+        assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"), "b took the press, not d below it");
+        assert_eq!(rect(cx), was, "a click moves nothing");
+    }
+
+    #[test]
+    fn a_floating_panes_header_moves_it_and_its_buttons_still_click() {
+        in_own_process("float_mouse_header");
+    }
+
+    /// A framed layout whose pane header is a mod with one button: a drag on
+    /// the header's empty area moves the float, a click on the button runs
+    /// the button and moves nothing.
+    #[gpui::test]
+    fn float_mouse_header(cx: &mut gpui::TestAppContext) {
+        use crate::layout::{Axis, Node};
+        use crate::model::{Tab, pane};
+        use gpui::{Modifiers, MouseButton, point, px};
+        use serde_json::json;
+        if !running_alone("float_mouse_header") {
+            return;
+        }
+        let header = r##"
+import { View, div } from "gpui-kit";
+import { shared, setShared } from "herdr";
+export default class Head extends View {
+  render() {
+    return div().id("head").size_full().flex()
+      .child(div().id("probe-button").w(40).h(20).bg("#ff0000")
+        .on_click((_e, cx) => { cx.stop_propagation(); setShared("probe.clicks", (shared("probe.clicks") || 0) + 1); }))
+      .child(div().flex_1());
+  }
+}
+"##;
+        let (view, cx) = open_window(cx, "probe", header, json!({
+            "id": "main", "type": "block", "content": { "tab": "active", "pane": { "header": { "content": { "mod": "probe" } } } }
+        }));
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        view.update_in(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            for id in this.overlays.iter().map(|o| o.id.clone()).collect::<Vec<_>>() {
+                this.close_overlay(&id, window, cx);
+            }
+            let mut tab = Tab::new("t", "", "a", "ta");
+            tab.root = Node::container("t", Axis::Row, vec![pane("a", "ta"), pane("b", "tb")]);
+            this.model.add_space("s", "", "/tmp", tab);
+            this.model.select_tab("t");
+            for a in ["ta", "tb"] {
+                this.live.insert(a.into(), json!({ "address": a, "keep": true, "labels": { "herdr.space": "s", "herdr.tab": "t" } }));
+            }
+            assert!(this.run_as("pane.float", json!({ "pane": "b", "rect": [0.3, 0.2, 0.5, 0.6] }), false, window, cx).get("error").is_none());
+        });
+        draw(cx);
+        draw(cx);
+        let rect = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, _| this.model.tab("t").unwrap().float("b").unwrap().rect);
+        let pane_b = view.update(cx, |this, _| this.bounds.borrow()["b"]);
+        let was = rect(cx);
+        // The button: the header's first 40 px, under the frame's inset.
+        let button = point(pane_b.left() + px(20.0), pane_b.top() + px(8.0));
+        cx.simulate_click(button, Modifiers::none());
+        draw(cx);
+        assert_eq!(crate::mods::shared("probe.clicks"), Some(json!(1)), "the header's button still clicks");
+        assert_eq!(rect(cx), was, "and moves nothing");
+        // The header's empty area moves it.
+        let empty = point(pane_b.center().x, pane_b.top() + px(8.0));
+        cx.simulate_mouse_move(empty, None, Modifiers::none());
+        cx.simulate_mouse_down(empty, MouseButton::Left, Modifiers::none());
+        for dx in [10.0, 30.0, 60.0] {
+            cx.simulate_mouse_move(point(empty.x + px(dx), empty.y + px(dx / 2.0)), Some(MouseButton::Left), Modifiers::none());
+            draw(cx);
+        }
+        let moved = view.update(cx, |this, _| this.bounds.borrow()["b"]);
+        assert!((f32::from(moved.left() - pane_b.left()) - 60.0).abs() <= 0.5, "it follows the pointer: {pane_b:?} -> {moved:?}");
+        cx.simulate_mouse_up(point(empty.x + px(60.0), empty.y + px(30.0)), MouseButton::Left, Modifiers::none());
+        draw(cx);
+        assert!(rect(cx)[0] > was[0] && rect(cx)[1] > was[1], "{was:?} -> {:?}", rect(cx));
+        assert_eq!(crate::mods::shared("probe.clicks"), Some(json!(1)), "the drag clicked nothing");
+        // Without a gesture, the header still focuses its pane as a click does.
+        assert_eq!(view.update(cx, |this, _| this.model.focused_pane()).as_deref(), Some("b"));
     }
 
     #[test]

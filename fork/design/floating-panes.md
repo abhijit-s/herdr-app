@@ -235,6 +235,11 @@ flowchart TD
   - A resize held still for 150 ms sends an interim PTY resize, so a long drag still shows the program reflowing.
   - Esc cancels and springs back.
 - **Focus follows mouse:** a float counts as a pane for `focus_follows_mouse`. Hovering over a float focuses it without raising. Raising needs a press or a keyboard focus, so floats don't reshuffle while the pointer passes.
+- **As built (`src/window/float_mouse.rs`), where it differs:**
+  - Corner lanes are 12 px along each edge (twice the edge lanes), so a corner is easy to catch.
+  - The grip sits just under the top resize lane, not on it. A header with `reveal: "hover"` is no move handle: at the top it covers where the grip would be, so those floats move with Alt only; at the bottom the grip stays. A bottom header is a move handle too. A zoomed float draws no lanes or grip.
+  - The spring on Esc runs only when `pane_motion` is not `"none"` and macOS Reduce motion is off, the gates Pane slide uses. Dragging itself has no motion, and keyboard steps don't glide.
+  - A header button stops propagation on click, not on press, so a press on one that moves 4 px or more drags the float.
 
 ## Keyboard
 

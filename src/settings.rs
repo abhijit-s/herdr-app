@@ -1413,6 +1413,9 @@ pub struct Person {
     /// How long it rests there first, in ms (0 to 2000; read through `focus_follows_mouse_delay`).
     #[serde(skip_serializing_if = "is_follow_delay_default")]
     pub focus_follows_mouse_delay_ms: u32,
+    /// Alt+drag anywhere on a floating pane moves it (window/float_mouse.rs). On unless set to false.
+    #[serde(skip_serializing_if = "is_true")]
+    pub float_alt_drag: bool,
     /// The pane.arrange mode new tabs start in (read through `default_arrange`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_arrange: Option<String>,
@@ -2752,6 +2755,7 @@ impl Default for Person {
             notification_sticky: true,
             dock_bounce: false,
             dock_badge: true,
+            float_alt_drag: true,
             dock_bounce_on_wait: false,
             pane_auto_names: false,
             space_avatar: None,
@@ -2995,6 +2999,7 @@ pub struct Settings {
     pub dock_bounce: bool,
     pub dock_badge: bool,
     pub dock_bounce_on_wait: bool,
+    pub float_alt_drag: bool,
     pub pane_auto_names: bool,
     /// How mods draw space avatars: one of `SPACE_AVATARS`, `glyph` when
     /// unset or unknown. Always set once composed; None only in hand-built settings.
@@ -3130,6 +3135,7 @@ impl Default for Settings {
             notification_sticky: true,
             dock_bounce: false,
             dock_badge: true,
+            float_alt_drag: true,
             dock_bounce_on_wait: false,
             pane_auto_names: false,
             space_avatar: Some(SPACE_AVATAR_DEFAULT.into()),
@@ -3251,6 +3257,7 @@ impl Settings {
             notification_sticky: person.notification_sticky,
             dock_bounce: person.dock_bounce,
             dock_badge: person.dock_badge,
+            float_alt_drag: person.float_alt_drag,
             dock_bounce_on_wait: person.dock_bounce_on_wait,
             pane_auto_names: person.pane_auto_names,
             space_avatar: Some(person.space_avatar.clone().filter(|v| SPACE_AVATARS.contains(&v.as_str())).unwrap_or_else(|| SPACE_AVATAR_DEFAULT.into())),
@@ -5637,7 +5644,7 @@ mod tests {
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), line_height: Some(1.0), font_weight: Some(400), font_weight_bold: Some(550), font_thicken: Thicken::Off, font_thicken_strength: 30, ui_font_thicken: Thicken::On, ui_font_thicken_strength: 30, text_rendering: TextRendering::Subpixel, ui_text_rendering: TextRendering::Subpixel, subpixel_order: SubpixelOrder::Bgr, terminal_cell_width: 0.95, ui_font: Some(String::new()), ui_font_weight: 600, ui_zoom: 1.2, ui_text_scale: 1.1, telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, notifications: NotificationDelivery::System, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), system_notifications: SystemNotifications::Off, dock_bounce: true, dock_badge: false, dock_bounce_on_wait: true, resume_agents: ResumeAgents::Off, focus_follows_mouse: true, focus_follows_mouse_delay_ms: 300, default_arrange: Some("bsp".into()), unfocused_dim: 0.3, unfocused_dim_scope: DimScope::Text, unfocused_dim_color: Some("#4d4d4d".into()), sidebar_shade: SidebarShade::Active, panel_colors: PanelColors::Classic, toast_position: ToastPosition::TopLeft, toast_offset: Some(ToastOffset { x: 1.0, y: 2.0 }), toast_duration: ToastDuration::Long, toast_style: ToastStyle::Subtle, toast_corners: ToastCorners::Square, toast_mark: ToastMark::Dot, toast_design: ToastDesign::Pill, toast_progress: true, pane_zoom_keys: false, pane_auto_names: true, space_avatar: Some("glyph".into()), focus_border_width: Some(2.0), working_spinner: Some("braille".into()), agents_subagents: AgentsSubagents::Off, agents_subagent_click: AgentsSubagentClick::Transcript, pane_header_info: Some(String::new()), agents_card_info: Some(String::new()), cursor_style: CursorStyle::Beam, cursor_trail: CursorTrail::Panes, cursor_trail_style: TrailStyle::Warp, cursor_arrival: Arrival::Ripple, cursor_arrival_size: 1.5, cursor_arrival_intensity: 0.5, cursor_trail_settle_ms: 40, cursor_trail_min_cells: MinCells { x: 3, y: 1 }, cursor_trail_startup: TrailStartup::Every, cursor_trail_duration_ms: 300, cursor_trail_color: Some("#ff8800".into()), cursor_trail_motion_blur: true, cursor_trail_particles: Particles::Pixiedust, pane_motion: PaneMotion::Basic, pane_motion_ms: 200, pane_motion_max_panes: 8, layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
+        let all = Person { core: Some(String::new()), wsl: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), line_height: Some(1.0), font_weight: Some(400), font_weight_bold: Some(550), font_thicken: Thicken::Off, font_thicken_strength: 30, ui_font_thicken: Thicken::On, ui_font_thicken_strength: 30, text_rendering: TextRendering::Subpixel, ui_text_rendering: TextRendering::Subpixel, subpixel_order: SubpixelOrder::Bgr, terminal_cell_width: 0.95, ui_font: Some(String::new()), ui_font_weight: 600, ui_zoom: 1.2, ui_text_scale: 1.1, telemetry: false, clipboard_write: false, copy_on_select: false, appearance: Appearance::Light, updates: UpdateMode::Off, notifications: NotificationDelivery::System, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), system_notifications: SystemNotifications::Off, dock_bounce: true, dock_badge: false, dock_bounce_on_wait: true, resume_agents: ResumeAgents::Off, focus_follows_mouse: true, focus_follows_mouse_delay_ms: 300, float_alt_drag: false, default_arrange: Some("bsp".into()), unfocused_dim: 0.3, unfocused_dim_scope: DimScope::Text, unfocused_dim_color: Some("#4d4d4d".into()), sidebar_shade: SidebarShade::Active, panel_colors: PanelColors::Classic, toast_position: ToastPosition::TopLeft, toast_offset: Some(ToastOffset { x: 1.0, y: 2.0 }), toast_duration: ToastDuration::Long, toast_style: ToastStyle::Subtle, toast_corners: ToastCorners::Square, toast_mark: ToastMark::Dot, toast_design: ToastDesign::Pill, toast_progress: true, pane_zoom_keys: false, pane_auto_names: true, space_avatar: Some("glyph".into()), focus_border_width: Some(2.0), working_spinner: Some("braille".into()), agents_subagents: AgentsSubagents::Off, agents_subagent_click: AgentsSubagentClick::Transcript, pane_header_info: Some(String::new()), agents_card_info: Some(String::new()), cursor_style: CursorStyle::Beam, cursor_trail: CursorTrail::Panes, cursor_trail_style: TrailStyle::Warp, cursor_arrival: Arrival::Ripple, cursor_arrival_size: 1.5, cursor_arrival_intensity: 0.5, cursor_trail_settle_ms: 40, cursor_trail_min_cells: MinCells { x: 3, y: 1 }, cursor_trail_startup: TrailStartup::Every, cursor_trail_duration_ms: 300, cursor_trail_color: Some("#ff8800".into()), cursor_trail_motion_blur: true, cursor_trail_particles: Particles::Pixiedust, pane_motion: PaneMotion::Basic, pane_motion_ms: 200, pane_motion_max_panes: 8, layouts: serde_json::json!({"example":{"compact":true}}), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();
