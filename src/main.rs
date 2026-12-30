@@ -43,6 +43,7 @@ mod pane_names;
 mod mod_files;
 mod process_cwd;
 mod programs;
+mod project_mods;
 mod resume;
 mod remote_shell;
 mod rex_themes;

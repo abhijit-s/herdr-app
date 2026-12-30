@@ -8,7 +8,7 @@ use objc2::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 pub use objc2_quartz_core::CADisplayLink;
 use objc2_quartz_core::{CAFrameRateRange, CAFrameRateRangeDefault};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 struct DisplayLinkTargetIvars {
     callback: Box<dyn Fn()>,
@@ -52,7 +52,7 @@ impl DisplayLinkTarget {
 /// of queuing them for a `targetPresentationTimestamp` several refreshes ahead.
 pub struct DisplayLink {
     link: Retained<CADisplayLink>,
-    _target: Retained<DisplayLinkTarget>,
+    target: Retained<DisplayLinkTarget>,
     invalidated: Cell<bool>,
     _main_thread: MainThreadMarker,
 }
@@ -85,17 +85,38 @@ impl DisplayLink {
         callback: impl Fn() + 'static,
     ) -> Self {
         let target = DisplayLinkTarget::new(main_thread, callback);
-        let link = create(&target, sel!(displayLinkFired:));
-        link.setPaused(paused);
-        // SAFETY: `MainThreadMarker` confines `Self` to the main thread, and
-        // the main run loop outlives the link.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        let link = Self::attach(&target, paused, create);
         Self {
             link,
-            _target: target,
+            target,
             invalidated: Cell::new(false),
             _main_thread: main_thread,
         }
+    }
+
+    fn attach(
+        target: &DisplayLinkTarget,
+        paused: bool,
+        create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
+    ) -> Retained<CADisplayLink> {
+        let link = create(target, sel!(displayLinkFired:));
+        link.setPaused(paused);
+        // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
+        // main thread, and the main run loop outlives the link.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        link
+    }
+
+    // HERDR: from zed #67878 (rebuild the view's display link when its window becomes visible).
+    /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
+    /// callback and paused state. Does nothing once invalidated.
+    pub fn recreate(&mut self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        if self.is_invalidated() {
+            return;
+        }
+        let paused = self.is_paused();
+        self.link.invalidate();
+        self.link = Self::attach(&self.target, paused, create);
     }
 
     /// Starts delivering vsync ticks for the main display on iOS/iPadOS.
@@ -221,11 +242,10 @@ impl FrameDemand {
 /// Demand-driven `CADisplayLink` frame state shared with GPUI's frame waker so
 /// that waking a paused link does not need to acquire a platform window lock.
 ///
-/// The link is created once when the window opens and pauses after any tick in
-/// which GPUI neither presented nor asked for another frame, so an idle window
-/// receives no callbacks.
+/// The link pauses after any tick in which GPUI neither presented nor asked for
+/// another frame, so an idle window receives no callbacks.
 pub struct DisplayLinkFrames {
-    link: DisplayLink,
+    link: RefCell<DisplayLink>,
     demand: FrameDemand,
 }
 
@@ -236,26 +256,38 @@ impl DisplayLinkFrames {
         callback: impl Fn() + 'static,
     ) -> Self {
         Self {
-            link: DisplayLink::new_paused(main_thread, create, callback),
+            link: RefCell::new(DisplayLink::new_paused(main_thread, create, callback)),
             demand: FrameDemand::default(),
         }
     }
 
     pub fn resume(&self) {
         self.demand.active.set(true);
-        self.link.set_paused(false);
+        self.link.borrow().set_paused(false);
     }
 
     pub fn stop(&self) {
         self.demand.stop();
-        self.link.set_paused(true);
+        self.link.borrow().set_paused(true);
         // HERDR: display link capped at the animation pace.
         self.set_frame_rate_cap(None);
     }
 
     pub fn invalidate(&self) {
         self.demand.stop();
-        self.link.invalidate();
+        self.link.borrow().invalidate();
+    }
+
+    // HERDR: from zed #67878.
+    /// Replaces the `CADisplayLink` with a new one from `create`, keeping the
+    /// frame demand and paused state.
+    pub fn rebuild(&self, create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>) {
+        self.link.borrow_mut().recreate(create);
+        // HERDR: display link capped at the animation pace. A new link starts
+        // uncapped; the cap GPUI asked for carries over.
+        if let Some(fps) = self.demand.frame_rate_cap.get() {
+            self.link.borrow().set_frame_rate_cap(Some(fps));
+        }
     }
 
     pub fn wake(&self) {
@@ -264,10 +296,10 @@ impl DisplayLinkFrames {
         // capped one.
         if self.demand.wake_lifts_frame_rate_cap() {
             self.set_frame_rate_cap(None);
-            self.link.set_paused(true);
+            self.link.borrow().set_paused(true);
         }
         if self.demand.wake() {
-            self.link.set_paused(false);
+            self.link.borrow().set_paused(false);
         }
     }
 
@@ -304,7 +336,7 @@ impl DisplayLinkFrames {
         self.demand.end_frame();
         let pause = self.demand.should_pause_after_frame();
         if pause {
-            self.link.set_paused(true);
+            self.link.borrow().set_paused(true);
         }
         pause
     }
@@ -314,15 +346,15 @@ impl DisplayLinkFrames {
     /// the cap for `None`. The next wake from outside a tick lifts it too.
     pub fn set_frame_rate_cap(&self, max_fps: Option<f32>) {
         if let Some(max_fps) = self.demand.change_frame_rate_cap(max_fps) {
-            self.link.set_frame_rate_cap(max_fps);
+            self.link.borrow().set_frame_rate_cap(max_fps);
         }
     }
 
     pub fn debug_state(&self) -> DisplayLinkDebugState {
         DisplayLinkDebugState {
-            attached: !self.link.is_invalidated(),
+            attached: !self.link.borrow().is_invalidated(),
             active: self.demand.active.get(),
-            paused: self.link.is_paused(),
+            paused: self.link.borrow().is_paused(),
             woken: self.demand.woken.get(),
         }
     }
