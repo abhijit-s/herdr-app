@@ -15269,6 +15269,76 @@ export default class Head extends View {
     }
 
     #[test]
+    fn a_mod_pane_shows_its_grip_and_docks_like_a_terminal() {
+        in_own_process("mod_pane_grip");
+    }
+
+    /// Tab t: terminal a, then `pane.split` with a mod beside it, as the
+    /// palette's "Open calendar in a pane" does. Hovering the mod pane's top
+    /// centre shows its grip, and dragging the grip onto a's left edge docks
+    /// it there.
+    #[gpui::test]
+    fn mod_pane_grip(cx: &mut gpui::TestAppContext) {
+        use crate::model::Tab;
+        use gpui::{Modifiers, MouseButton, point, px};
+        use serde_json::json;
+        if !running_alone("mod_pane_grip") {
+            return;
+        }
+        let main_js = r#"import { View, div } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+const stop = (_e, cx) => cx.stop_propagation();
+export default class Probe extends View {
+  button(id) {
+    return div().id(id).p(5).rounded(5).flex_none().cursor_pointer().hover((s) => s.opacity(0.8)).on_mouse_down("left", stop).on_click(() => {}).tooltip(id).child("o");
+  }
+  render() {
+    const head = h_flex().h(40).flex_none().px(14).gap(4).items_center()
+      .child(div().flex_1().child("Probe")).child(this.button("one")).child(this.button("two"));
+    return v_flex().id("probe").size_full().child(head).child(div().id("body").flex_1().overflow_y_scrollbar().child("body"));
+  }
+}
+"#;
+        let head = crate::mods::app_dir().join("mods/head");
+        std::fs::create_dir_all(&head).unwrap();
+        std::fs::write(head.join("mod.json"), r#"{ "place": "none" }"#).unwrap();
+        std::fs::write(head.join("main.js"), "import { View, div } from \"gpui-kit\";\nexport default class Head extends View { render() { return div().id(\"head\").size_full().on_click(() => {}).child(\"pane\"); } }\n").unwrap();
+        // Framed panes under an always-shown header mod, whose clickable content covers the grip strip.
+        let pane = json!({ "header": { "content": { "mod": "head" }, "reveal": "always", "height": 30, "position": "top" },
+            "border": { "width": 1, "color": "border" }, "radius": 10, "gap": 6, "lone": true });
+        let layout = json!({ "id": "main", "type": "block", "content": { "tab": "active", "pane": pane } });
+        let (view, cx) = open_window(cx, "probe", main_js, layout);
+        view.update_in(cx, |this, window, cx| {
+            this.documents.entry(String::new()).or_default().available = true;
+            this.model.add_space("s", "", "/tmp", Tab::new("t", "", "a", "ta"));
+            this.model.select_tab("t");
+            this.model.focus_pane("a");
+            this.sync(window, cx);
+        });
+        cx.run_until_parked();
+        let reply = view.update_in(cx, |this, window, cx| this.run_as("pane.split", json!({ "direction": "right", "mod": "probe" }), false, window, cx));
+        let m = reply["pane"].as_str().unwrap_or_else(|| panic!("{reply}")).to_owned();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let loaded = view.update(cx, |this, _| this.copies.get(&m).map(|c| (c.root.is_some(), c.error.clone())));
+        assert!(matches!(loaded, Some((true, _))), "the mod loads: {loaded:?}");
+        let at = |cx: &mut gpui::VisualTestContext, p: &str| view.update(cx, |this, _| this.bounds.borrow()[p]);
+        let b = at(cx, &m);
+        let grip = point(b.center().x, b.top() + px(6.0));
+        cx.simulate_mouse_move(grip, None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.update(cx, |this, _| this.pane_grip_hover.clone()), Some(m.clone()), "the mod pane's top edge shows its grip");
+        let a = at(cx, "a");
+        let to = point(a.left() + px(4.0), a.center().y);
+        cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let order = view.update(cx, |this, _| this.model.tab("t").unwrap().root.panes().iter().map(|n| n.id.clone()).collect::<Vec<_>>());
+        assert_eq!(order, vec![m, "a".to_owned()], "dropped on a's left edge, the mod pane docks left of a");
+    }
+
+    #[test]
     fn arranging_panes_keeps_terminals_and_focus_and_cycles_modes() {
         in_own_process("arrange_panes");
     }
