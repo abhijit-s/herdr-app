@@ -334,6 +334,20 @@ pub fn clone_mod(name: &str, to: &str) -> std::io::Result<()> {
     clone_mod_at(&mods_dir(), name, to)
 }
 
+pub fn rewrite_mod(text: &str, from: &str, to: &str, assets: &str) -> String {
+    let mut text = text.replace(&format!("mods/{from}/"), &format!("mods/{assets}/"))
+        .replace(&format!("\"mods/{from}\""), &format!("\"mods/{assets}\""))
+        .replace(&format!("'mods/{from}'"), &format!("'mods/{assets}'"));
+    for key in ["mod", "\"mod\"", "'mod'"] {
+        for space in ["", " "] {
+            for quote in ["\"", "'"] {
+                text = text.replace(&format!("{key}:{space}{quote}{from}{quote}"), &format!("{key}:{space}{quote}{to}{quote}"));
+            }
+        }
+    }
+    text
+}
+
 fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
     if !valid_name(name) || !valid_name(to) {
         return Err(std::io::Error::other("names use letters, digits, - or _"));
@@ -355,16 +369,7 @@ fn clone_mod_at(mods: &Path, name: &str, to: &str) -> std::io::Result<()> {
                 let bytes = std::fs::read(entry.path())?;
                 std::fs::copy(entry.path(), &dest)?;
                 if let Ok(text) = std::str::from_utf8(&bytes) {
-                    let mut text = text.replace(&format!("mods/{from}/"), &format!("mods/{to}/"))
-                        .replace(&format!("\"mods/{from}\""), &format!("\"mods/{to}\""))
-                        .replace(&format!("'mods/{from}'"), &format!("'mods/{to}'"));
-                    for key in ["mod", "\"mod\"", "'mod'"] {
-                        for space in ["", " "] {
-                            for quote in ["\"", "'"] {
-                                text = text.replace(&format!("{key}:{space}{quote}{from}{quote}"), &format!("{key}:{space}{quote}{to}{quote}"));
-                            }
-                        }
-                    }
+                    let mut text = rewrite_mod(text, from, to, to);
                     // mod.json actions naming the mod's own commands follow it.
                     if entry.file_name() == "mod.json" {
                         text = text.replace(&format!("\"{from}."), &format!("\"{to}."));
@@ -724,6 +729,7 @@ fn runnable(mod_id: &str, entry: &Value, fillable: &[&'static str]) -> Result<(S
 
 /// What mods ask of the window.
 pub enum Request {
+    FromProject { owner: String, request: Box<Request> },
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
     CloseOverlay { id: String },
@@ -1751,7 +1757,13 @@ fn settings_frame_declarations() -> String {
     format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
 }
 
-fn module(inst: Instance, copy: u64) -> HostModule {
+fn module(inst: Instance, copy: u64, project: Option<String>) -> HostModule {
+    let send = move |req| match &project {
+        Some(owner) => request(Request::FromProject { owner: owner.clone(), request: Box::new(req) }),
+        None => request(req),
+    };
+    let run = send.clone();
+    let overlay = send.clone();
     let reads = Rc::new(RefCell::new(LiveReads::default()));
     LIVE_READS.with_borrow_mut(|copies| {
         copies.retain(|_, reads| reads.strong_count() > 0);
@@ -1916,7 +1928,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             crate::sound::play(a.string(0)?);
             Ok(HostValue::Null)
         })
-        .function("run", |a| {
+        .function("run", move |a| {
             let name = a.string(0)?.to_owned();
             let args = a.get(1).map(from_host).unwrap_or(Value::Null);
             if let Some(command) = crate::commands::find(&name) {
@@ -1928,7 +1940,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                     tracing::warn!("final terminal.kill: {error:#}");
                 }
             } else {
-                request(Request::Run { name, args });
+                run(Request::Run { name, args });
             }
             Ok(HostValue::Null)
         })
@@ -2041,7 +2053,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("modSchemas", |_| Ok(to_host(&crate::mod_settings::schemas(scan(&BTreeMap::new()).values()))))
         .function("toastLooks", |_| Ok(HostValue::Json(crate::settings::toast_looks())))
         .function("keys", |_| Ok(HostValue::Json(keys_part())))
-        .function("openOverlay", |a| {
+        .function("openOverlay", move |a| {
             let mut spec = from_host(a.value(0)?);
             if spec.get("mod").is_none()
                 && let Some(old) = spec.get("piece").cloned()
@@ -2052,17 +2064,17 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 return Err(HostError::new("openOverlay needs { mod: \"<folder>\" } or { layout: {...} }"));
             }
             let id = new_overlay_id();
-            request(Request::OpenOverlay { id: id.clone(), spec });
+            overlay(Request::OpenOverlay { id: id.clone(), spec });
             Ok(id.into())
         })
         .function("closeOverlay", |a| {
             request(Request::CloseOverlay { id: a.string(0)?.to_owned() });
             Ok(HostValue::Null)
         })
-        .function("notify", |a| {
+        .function("notify", move |a| {
             let id = new_overlay_id();
             let n = from_host(a.value(0)?);
-            request(Request::OpenOverlay { id: id.clone(), spec: json!({ "kind": "toast", "notification": n }) });
+            send(Request::OpenOverlay { id: id.clone(), spec: json!({ "kind": "toast", "notification": n }) });
             Ok(id.into())
         })
         .function("placement", {
@@ -2216,7 +2228,7 @@ pub fn install_check_policy() {
 pub fn install_policy() -> async_channel::Receiver<Request> {
     herdr_shell::policy::update_default(|p| {
         p.with_capabilities(capabilities())
-            .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0))
+            .with_host_module(module(Instance { name: String::new(), props: Value::Null }, 0, None))
             .expect("herdr module is valid")
     });
     let (tx, rx) = async_channel::unbounded();
@@ -2229,13 +2241,13 @@ pub fn install_policy() -> async_channel::Receiver<Request> {
 /// view a copy of the default, so each copy needs a fresh policy for its host
 /// module. Persistent storage is shared by path.
 /// Readies the next load of `inst`; returns the copy's number (for commands).
-pub fn prepare_load(inst: &Instance) -> u64 {
-    let (copy, policy) = mod_policy(inst);
+pub fn prepare_load(inst: &Instance, project: Option<String>) -> u64 {
+    let (copy, policy) = mod_policy(inst, project);
     herdr_shell::policy::set_default(policy);
     copy
 }
 
-fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
+fn mod_policy(inst: &Instance, project: Option<String>) -> (u64, herdr_shell::policy::Policy) {
     let copy = COPY_SEQ.with(|s| {
         s.set(s.get() + 1);
         s.get()
@@ -2247,7 +2259,7 @@ fn mod_policy(inst: &Instance) -> (u64, herdr_shell::policy::Policy) {
         // The shipped palette reads manifests even when the app home is outside the login home.
         .with_capabilities(capabilities_at(home(), app_dir(), inst.name == "frame-palette"))
         .with_shared_storage_path(path)
-        .with_host_module(module(inst.clone(), copy))
+        .with_host_module(module(inst.clone(), copy, project))
         .expect("herdr module is valid");
     (copy, policy)
 }
@@ -2272,7 +2284,7 @@ pub fn handle_link(
     cx: &mut App,
 ) -> impl std::future::Future<Output = anyhow::Result<String>> + use<> {
     use std::{future::{Future, poll_fn}, pin::pin, task::Poll};
-    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null });
+    let (_, policy) = mod_policy(&Instance { name: name.to_owned(), props: Value::Null }, None);
     let call = herdr_shell::ShellRuntime::call_module(dir, "link.js", "handleLink", click, Rc::new(policy), window, cx);
     let timeout = cx.background_executor().timer(Duration::from_secs(30));
     async move {
@@ -2755,8 +2767,8 @@ mod tests {
     fn a_theme_bump_refreshes_only_theme_readers() {
         std::thread::spawn(|| {
             let none = herdr_shell::HostArguments::new([]);
-            let themed = module(Instance { name: "themed".into(), props: Value::Null }, 101);
-            let other = module(Instance { name: "other".into(), props: Value::Null }, 102);
+            let themed = module(Instance { name: "themed".into(), props: Value::Null }, 101, None);
+            let other = module(Instance { name: "other".into(), props: Value::Null }, 102, None);
             themed.call("theme", &none).unwrap();
             other.call("spaces", &none).unwrap();
             assert!(!snapshot_changed(101) && !snapshot_changed(102));
@@ -2771,7 +2783,7 @@ mod tests {
     #[test]
     fn settings_hands_out_the_value_built_at_the_last_change() {
         std::thread::spawn(|| {
-            let host = module(Instance { name: "reader".into(), props: Value::Null }, 103);
+            let host = module(Instance { name: "reader".into(), props: Value::Null }, 103, None);
             let none = herdr_shell::HostArguments::new([]);
             match host.call("settings", &none).unwrap() {
                 HostValue::Json(v) => assert!(std::sync::Arc::ptr_eq(&v, &crate::settings::for_mods())),
@@ -3046,13 +3058,13 @@ mod tests {
     fn loading_copies_reclaims_closed_command_channels_without_dispatch() {
         std::thread::spawn(|| {
             let inst = Instance { name: "test".into(), props: Value::Null };
-            let live = module(inst.clone(), 1);
+            let live = module(inst.clone(), 1, None);
             for copy in 2..102 {
-                drop(module(inst.clone(), copy));
+                drop(module(inst.clone(), copy, None));
                 COMMANDS.with_borrow(|commands| assert!(commands.len() <= 2));
             }
             drop(live);
-            let last = module(inst, 102);
+            let last = module(inst, 102, None);
             COMMANDS.with_borrow(|commands| assert_eq!(commands.len(), 1));
             drop(last);
         }).join().unwrap();
