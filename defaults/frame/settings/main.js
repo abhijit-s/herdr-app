@@ -22,6 +22,16 @@ function accessLabel(member) {
   return member.outbound === "everyone" && !member.expires_at ? "Full access" : "Limited access";
 }
 
+const leaveKey = "network:leave";
+
+function leaveDescription({ admin, members = [] }) {
+  if (!admin) return "This computer will lose access to your herd. An admin will still need to remove it from the herd.";
+  const others = members.filter(m => !m.is_self);
+  if (others.some(m => m.admin)) return "This computer will remove itself from your herd and need a new invite to rejoin.";
+  if (others.length) return "This computer is the last admin. Make another device an admin first, or leave locally.";
+  return "This computer will lose access to your herd and need a new invite to rejoin.";
+}
+
 // What search leaves out of a page: a card skips it rather than drawing an empty row.
 const HIDDEN = new WeakSet();
 const hidden = () => {
@@ -953,9 +963,10 @@ export default class Settings extends View {
   // Esc backs out one step: a picker, a rename or a confirmation, a device's page, then the window.
   dismiss(cx) {
     if (this.picking) this.picking = null;
-    else if (this.machineEdit || this.herdConfirm) {
+    else if (this.machineEdit || this.herdConfirm || this.herdFailed === leaveKey) {
       this.machineEdit = null;
       this.herdConfirm = null;
+      this.cancelHerdLeave();
     } else if (this.herdDevice) {
       this.herdDevice = null;
       this.herdError = null;
@@ -3151,10 +3162,12 @@ export default class Settings extends View {
       .when(status?.joined && !status.admin, el => el.child(div().px(16).pb(12).text_size(12).text_color(t.muted).child("Limited access")));
   }
 
-  herdAction(args, cx) {
+  herdAction(args, cx, key = args.join(":")) {
     if (this.herdBusy) return;
     this.herdBusy = true;
     this.herdError = null;
+    this.herdFailed = null;
+    const run = this.herdRun = {};
     cx.notify();
     cx.spawn(async cx => {
       try {
@@ -3164,6 +3177,8 @@ export default class Settings extends View {
         await this.refreshMachines();
       } catch (error) {
         this.herdError = error.message;
+        // A cancel detaches the run, so a late failure can't offer local removal.
+        if (this.herdRun === run) this.herdFailed = key;
       } finally {
         this.herdBusy = false;
         cx.notify();
@@ -3257,7 +3272,7 @@ export default class Settings extends View {
     const confirming = this.herdConfirm === key;
     const buttons = h_flex().gap(6).flex_wrap();
     if (confirming) {
-      buttons.child(this.button(t, "st-herd-cancel", "Cancel", (_e, cx) => { this.herdConfirm = null; cx.notify(); }));
+      buttons.child(this.button(t, "st-herd-cancel", "Cancel", (_e, cx) => { this.cancelHerdLeave(); this.herdConfirm = null; cx.notify(); }));
       if (!this.herdBusy) buttons.child(this.button(t, "st-herd-confirm", title, (_e, cx) => {
         if (this.herdConfirm !== key) return;
         this.herdConfirm = null;
@@ -3266,9 +3281,23 @@ export default class Settings extends View {
     } else if (!this.herdBusy) {
       buttons.child(this.button(t, "st-herd-danger", title, (_e, cx) => { this.herdConfirm = key; cx.notify(); }).text_color(t.blocked));
     }
+    const failedLeave = key === leaveKey && this.herdFailed === key && !confirming && !this.herdBusy;
     return v_flex().mt(9).rounded(8).border_1().border_color(confirming ? t.blocked + "66" : t.border)
       .bg(confirming ? t.blocked + "12" : t.background)
-      .child(this.row(t, title, confirming ? about : "", buttons));
+      .child(this.row(t, title, confirming ? about : "", buttons))
+      .when(failedLeave, el => el.child(h_flex().px(16).pb(12)
+        .child(this.button(t, "st-herd-leave-local", "Remove from this computer anyway", (_e, cx) => {
+          if (this.herdFailed === key) this.herdAction([...args, "--local-only"], cx, key);
+        }).text_color(t.blocked))));
+  }
+
+  // Leaving a failed leave behind: detach a run in flight and drop the local-removal offer.
+  cancelHerdLeave() {
+    if (!this.herdRun && !this.herdFailed) return false;
+    if (this.herdFailed) this.herdError = null;
+    this.herdRun = null;
+    this.herdFailed = null;
+    return true;
   }
 
   machines(t) {
@@ -3340,7 +3369,7 @@ export default class Settings extends View {
       devices.length > 0 ? this.cardGroup(t, "Other devices", () =>
         devices.map(m => this.memberRow(t, m, allMachines, true)), "Phones & outbound-only peers · not shown in sidebar") : hidden(),
       herd && this.herd?.joined && !searching ? this.herdDanger(t, "Leave this herd",
-        "This computer will lose access to your herd and need a new invite to rejoin.", ["network", "leave"]) : hidden(),
+        leaveDescription(this.herd), ["network", "leave"]) : hidden(),
       this.herdError && !searching ? error : hidden(),
     ].filter(shows));
   }
